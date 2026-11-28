@@ -480,13 +480,25 @@ inferred_root_metadata_path(std::span<scan_source const> sources) {
   return std::nullopt;
 }
 
-file_stat make_synthetic_entry_stat(std::optional<file_stat::time_type> time) {
+void set_entry_timestamp(file_stat& st, parsed_timestamp const& time) {
+  if (!time.valid_for_metadata()) {
+    DWARFS_THROW(runtime_error, "invalid inode timestamp");
+  }
+
+  auto const ts = file_stat::timespec_type{
+      time.seconds.count(), static_cast<uint32_t>(time.fraction.count())};
+
+  st.set_atimespec(ts);
+  st.set_mtimespec(ts);
+  st.set_ctimespec(ts);
+}
+
+file_stat
+make_synthetic_entry_stat(std::optional<parsed_timestamp> const& time) {
   auto st = synthetic_root_stat();
 
   if (time) {
-    st.set_atime(*time);
-    st.set_mtime(*time);
-    st.set_ctime(*time);
+    set_entry_timestamp(st, *time);
   }
 
   return st;
@@ -1117,9 +1129,7 @@ scanner_<LoggerPolicy>::create_root(entry_storage& tree,
   }
 
   if (attrs.time) {
-    stat.set_atime(*attrs.time);
-    stat.set_mtime(*attrs.time);
-    stat.set_ctime(*attrs.time);
+    set_entry_timestamp(stat, *attrs.time);
   }
 
   return internal::provisional_entry(path, stat).commit(tree).as_dir();

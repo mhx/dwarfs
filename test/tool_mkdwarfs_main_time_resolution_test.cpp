@@ -21,7 +21,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <cstdint>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
 #include <gmock/gmock.h>
+
+#include <nlohmann/json.hpp>
 
 #include <dwarfs/reader/fsinfo_options.h>
 
@@ -37,6 +46,44 @@ using namespace std::literals::string_view_literals;
 using namespace dwarfs::binary_literals;
 
 using testing::HasSubstr;
+
+namespace {
+
+nlohmann::json raw_metadata(reader::filesystem_v2 const& fs) {
+  std::ostringstream oss;
+  fs.serialize_metadata_as_json(oss, false);
+  return nlohmann::json::parse(oss.str());
+}
+
+void expect_timestamp_base(reader::filesystem_v2 const& fs,
+                           file_stat::timespec_type expected) {
+  auto const md = raw_metadata(fs);
+  auto const& opts = md.at("options");
+  auto const sec = opts.value("time_resolution_sec", 1);
+
+  EXPECT_EQ(static_cast<uint64_t>(expected.sec) / sec,
+            md.at("timestamp_base").get<uint64_t>());
+
+  if (expected.nsec != 0) {
+    auto const nsec =
+        opts.at("subsecond_resolution_nsec_multiplier").get<uint32_t>();
+    ASSERT_GT(nsec, 0);
+    ASSERT_TRUE(md.contains("timestamp_base_subsec"));
+    EXPECT_EQ(expected.nsec / nsec,
+              md.at("timestamp_base_subsec").get<uint64_t>());
+  } else {
+    EXPECT_FALSE(md.contains("timestamp_base_subsec"));
+  }
+
+  for (auto const& inode : md.at("inodes")) {
+    for (auto const* field : {"atime_offset", "mtime_offset", "ctime_offset",
+                              "atime_subsec", "mtime_subsec", "ctime_subsec"}) {
+      EXPECT_EQ(0, inode.at(field).get<uint64_t>()) << field;
+    }
+  }
+}
+
+} // namespace
 
 TEST(mkdwarfs_test, time_resolution_default) {
   auto t = mkdwarfs_tester::create_empty();
@@ -113,6 +160,7 @@ TEST(mkdwarfs_test, subsecond_time_resolution) {
     image = t.get_file(image_file);
     auto fs = t.fs_from_file(image_file);
 
+    EXPECT_FALSE(raw_metadata(fs).contains("timestamp_base_subsec"));
     auto const info = fsinfo_json(fs, 2);
     EXPECT_FLOAT_EQ(1e-9f, info["time_resolution"].get<float>());
 
@@ -425,4 +473,260 @@ TEST(mkdwarfs_test, source_date_epoch_clamping_with_reproducible) {
   EXPECT_FALSE(info.contains("created_on"));
   ASSERT_EQ(info.at("history").size(), 1);
   EXPECT_FALSE(info["history"][0].contains("timestamp"));
+}
+
+TEST(mkdwarfs_test, set_time_subsecond_resolution) {
+  for (bool const keep_all_times : {false, true}) {
+    SCOPED_TRACE(keep_all_times);
+
+    for (auto const& [resolution, expected] : {
+             std::pair{"1s", make_ts(123, 0)},
+             std::pair{"10s", make_ts(120, 0)},
+             std::pair{"ms", make_ts(123, 123000000)},
+             std::pair{"ns", make_ts(123, 123456789)},
+         }) {
+      SCOPED_TRACE(resolution);
+
+      auto t = mkdwarfs_tester::create_empty();
+
+      t.os->add_dir("/");
+      t.os->add_file("/file", "data");
+
+      std::vector<std::string> args{
+          "-i",
+          "/",
+          "-o",
+          "-",
+          "-l1",
+          "--set-time=123.123456789",
+          "--time-resolution=" + std::string(resolution),
+      };
+
+      if (keep_all_times) {
+        args.emplace_back("--keep-all-times");
+      }
+
+      ASSERT_EQ(0, t.run(args)) << t.err();
+
+      auto fs = t.fs_from_stdout();
+
+      ASSERT_NO_FATAL_FAILURE(expect_timestamp_base(fs, expected));
+      ASSERT_NO_FATAL_FAILURE(
+          expect_attrs(fs, {
+                               {
+                                   "/",
+                                   {
+                                       .atimespec = expected,
+                                       .mtimespec = expected,
+                                       .ctimespec = expected,
+                                   },
+                               },
+                               {
+                                   "/file",
+                                   {
+                                       .atimespec = expected,
+                                       .mtimespec = expected,
+                                       .ctimespec = expected,
+                                   },
+                               },
+                           }));
+    }
+  }
+}
+
+TEST(mkdwarfs_test, rebuild_set_time_subsecond_resolution) {
+  for (auto const* old_resolution : {"ns", "5s"}) {
+    SCOPED_TRACE(old_resolution);
+
+    auto source = mkdwarfs_tester::create_empty();
+
+    source.os->add_dir("/", {
+                                .atim = make_ts(21, 100000000),
+                                .mtim = make_ts(22, 200000000),
+                                .ctim = make_ts(23, 300000000),
+                            });
+    source.os->add_file("/file", "data",
+                        {
+                            .atim = make_ts(31, 400000000),
+                            .mtim = make_ts(32, 500000000),
+                            .ctim = make_ts(33, 600000000),
+                        });
+
+    ASSERT_EQ(0,
+              source.run({"-i", "/", "-o", "-", "-l1", "--keep-all-times",
+                          "--time-resolution=" + std::string(old_resolution)}))
+        << source.err();
+
+    auto const image = source.out();
+
+    for (auto const& [resolution, expected] : {
+             std::pair{"ns", make_ts(123, 123456789)},
+             std::pair{"ms", make_ts(123, 123000000)},
+             std::pair{"10s", make_ts(120, 0)},
+             std::pair{"", std::string_view(old_resolution) == "ns"
+                               ? make_ts(123, 123456789)
+                               : make_ts(120, 0)},
+         }) {
+      SCOPED_TRACE(resolution);
+
+      for (bool const keep_all_times : {false, true}) {
+        SCOPED_TRACE(keep_all_times);
+
+        auto t = mkdwarfs_tester::create_with_image(image, "test.dwarfs");
+        std::vector<std::string> args{
+            "-i", "test.dwarfs",        "-o",
+            "-",  "--rebuild-metadata", "--set-time=123.123456789"};
+
+        if (*resolution) {
+          args.emplace_back("--time-resolution=" + std::string(resolution));
+        }
+
+        if (keep_all_times) {
+          args.emplace_back("--keep-all-times");
+        }
+
+        ASSERT_EQ(0, t.run(args)) << t.err();
+
+        auto fs = t.fs_from_stdout();
+
+        ASSERT_NO_FATAL_FAILURE(expect_timestamp_base(fs, expected));
+        ASSERT_NO_FATAL_FAILURE(
+            expect_attrs(fs, {
+                                 {
+                                     "/",
+                                     {
+                                         .atimespec = expected,
+                                         .mtimespec = expected,
+                                         .ctimespec = expected,
+                                     },
+                                 },
+                                 {
+                                     "/file",
+                                     {
+                                         .atimespec = expected,
+                                         .mtimespec = expected,
+                                         .ctimespec = expected,
+                                     },
+                                 },
+                             }));
+      }
+    }
+
+    // Setting an integral timestamp must also clear old subsecond fields.
+    auto t = mkdwarfs_tester::create_with_image(image, "test.dwarfs");
+
+    ASSERT_EQ(0, t.run({"-i", "test.dwarfs", "-o", "-", "--rebuild-metadata",
+                        "--keep-all-times", "--time-resolution=ns",
+                        "--set-time=123"}))
+        << t.err();
+
+    auto fs = t.fs_from_stdout();
+    auto const expected = make_ts(123, 0);
+
+    ASSERT_NO_FATAL_FAILURE(expect_timestamp_base(fs, expected));
+    ASSERT_NO_FATAL_FAILURE(expect_attrs(fs, {
+                                                 {
+                                                     "/",
+                                                     {
+                                                         .atimespec = expected,
+                                                         .mtimespec = expected,
+                                                         .ctimespec = expected,
+                                                     },
+                                                 },
+                                                 {
+                                                     "/file",
+                                                     {
+                                                         .atimespec = expected,
+                                                         .mtimespec = expected,
+                                                         .ctimespec = expected,
+                                                     },
+                                                 },
+                                             }));
+  }
+}
+
+TEST(mkdwarfs_test, rebuild_timestamp_base_subsec) {
+  auto source = mkdwarfs_tester::create_empty();
+
+  source.os->add_dir("/");
+  source.os->add_file("/file", "data");
+
+  ASSERT_EQ(0, source.run({"-i", "/", "-o", "-", "-l1", "--keep-all-times",
+                           "--set-time=123.123456789", "--time-resolution=ns"}))
+      << source.err();
+
+  auto const image = source.out();
+
+  struct test_case {
+    std::string_view resolution;
+    std::string_view set_time;
+    file_stat::timespec_type expected;
+  };
+
+  for (auto const& [resolution, set_time, expected] : {
+           test_case{"", "", make_ts(123, 123456789)},
+           test_case{"ns", "", make_ts(123, 123456789)},
+           test_case{"us", "", make_ts(123, 123456000)},
+           test_case{"ms", "", make_ts(123, 123000000)},
+           test_case{"s", "", make_ts(123, 0)},
+           test_case{"10s", "", make_ts(120, 0)},
+           test_case{"us", "456.987654321", make_ts(456, 987654000)},
+           test_case{"ns", "456", make_ts(456, 0)},
+           test_case{"ms", "456.000000001", make_ts(456, 0)},
+       }) {
+    SCOPED_TRACE(resolution);
+    SCOPED_TRACE(set_time);
+
+    for (bool const keep_all_times : {false, true}) {
+      SCOPED_TRACE(keep_all_times);
+
+      auto t = mkdwarfs_tester::create_with_image(image, "test.dwarfs");
+      std::vector<std::string> args{"-i", "test.dwarfs", "-o", "-",
+                                    "--rebuild-metadata"};
+
+      if (!resolution.empty()) {
+        args.emplace_back("--time-resolution=" + std::string(resolution));
+      }
+
+      if (!set_time.empty()) {
+        args.emplace_back("--set-time=" + std::string(set_time));
+      }
+
+      if (keep_all_times) {
+        args.emplace_back("--keep-all-times");
+      }
+
+      ASSERT_EQ(0, t.run(args)) << t.err();
+
+      auto fs = t.fs_from_stdout();
+
+      ASSERT_NO_FATAL_FAILURE(expect_timestamp_base(fs, expected));
+      ASSERT_NO_FATAL_FAILURE(
+          expect_attrs(fs, {
+                               {
+                                   "/",
+                                   {
+                                       .atimespec = expected,
+                                       .mtimespec = expected,
+                                       .ctimespec = expected,
+                                   },
+                               },
+                               {
+                                   "/file",
+                                   {
+                                       .atimespec = expected,
+                                       .mtimespec = expected,
+                                       .ctimespec = expected,
+                                   },
+                               },
+                           }));
+    }
+  }
+}
+
+TEST(mkdwarfs_test, set_time_rejects_pre_epoch) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.os->add_dir("/");
+  EXPECT_EQ(1, t.run({"-i", "/", "-o", "-", "--set-time=-0.000000001"}));
+  EXPECT_THAT(t.err(), HasSubstr("pre-epoch timestamps are not supported"));
 }

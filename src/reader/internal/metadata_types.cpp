@@ -1009,6 +1009,27 @@ global_metadata::Meta const& check_metadata(
     if (meta.dir_entries()) {
       DWARFS_THROW(runtime_error, "dir_entries present but options missing");
     }
+
+    if (meta.timestamp_base_subsec()) {
+      DWARFS_THROW(runtime_error,
+                   "timestamp_base_subsec present but options missing");
+    }
+  }
+
+  if (meta.timestamp_base_subsec()) {
+    // ensure the timestamp itself is valid
+    get_timestamp_base_nsec(meta);
+
+    auto const& layout = meta.inodes().itemLayout();
+
+    if (layout.mtime_subsec_layout().bits != 0 ||
+        layout.atime_subsec_layout().bits != 0 ||
+        layout.ctime_subsec_layout().bits != 0 ||
+        layout.btime_subsec_layout().bits != 0) {
+      DWARFS_THROW(
+          runtime_error,
+          "allocated inode subsecond field with timestamp_base_subsec");
+    }
   }
 
   if (auto history = meta.metadata_version_history()) {
@@ -1094,6 +1115,33 @@ T const& unbundled(frozen::Bundled<T> const& bundle) {
 }
 
 } // namespace
+
+uint32_t
+get_timestamp_base_nsec(frozen::View<thrift::metadata::metadata> meta) {
+  auto const subsec = meta.timestamp_base_subsec();
+
+  if (!subsec) {
+    return 0;
+  }
+
+  auto const opts = meta.options();
+  auto const multiplier =
+      opts ? opts->subsecond_resolution_nsec_multiplier().value_or(0) : 0;
+  constexpr uint32_t kNsecPerSec{1'000'000'000};
+
+  if (!opts || opts->time_resolution_sec().value_or(1) != 1 ||
+      multiplier == 0 || multiplier >= kNsecPerSec ||
+      kNsecPerSec % multiplier != 0) {
+    DWARFS_THROW(runtime_error,
+                 "timestamp_base_subsec requires a valid subsecond resolution");
+  }
+
+  if (*subsec >= kNsecPerSec / multiplier) {
+    DWARFS_THROW(runtime_error, "timestamp_base_subsec out of range");
+  }
+
+  return static_cast<uint32_t>(*subsec * multiplier);
+}
 
 global_metadata::global_metadata(logger& lgr, Meta const& meta)
     : meta_{meta}

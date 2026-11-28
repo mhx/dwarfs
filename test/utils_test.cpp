@@ -466,7 +466,6 @@ TEST(utils, parse_time_point_calendar) {
 
   for (auto const* str : {
            "",
-           "20200101",
            "2020-0101",
            "2020-00-01",
            "2020-13-01",
@@ -510,6 +509,32 @@ TEST(utils, parse_time_point_precision) {
             parse_time_point("1969-12-31T23:59:59.000000001"));
   EXPECT_THROW(parse_time_point("1970-01-01T00:00:00.1234567890"),
                dwarfs::runtime_error);
+}
+
+TEST(utils, parse_time_point_epoch_seconds) {
+  using namespace std::chrono_literals;
+
+  EXPECT_EQ((parsed_timestamp{0s, 0ns}), parse_time_point("0"));
+  EXPECT_EQ((parsed_timestamp{20200101s, 0ns}), parse_time_point("20200101"));
+  EXPECT_EQ((parsed_timestamp{123s, 100ms}), parse_time_point("123.1"));
+  EXPECT_EQ((parsed_timestamp{0s, 1ns}), parse_time_point("0.000000001"));
+  EXPECT_EQ((parsed_timestamp{123s, 123456789ns}),
+            parse_time_point("123.123456789"));
+  EXPECT_EQ((parsed_timestamp{-1s, 750ms}), parse_time_point("-0.25"));
+  EXPECT_EQ((parsed_timestamp{-2s, 500ms}), parse_time_point("-1.5"));
+  EXPECT_EQ((parsed_timestamp{-1s, 0ns}), parse_time_point("-1.0"));
+  EXPECT_EQ((parsed_timestamp{9223372036854775807s, 999999999ns}),
+            parse_time_point("9223372036854775807.999999999"));
+  EXPECT_EQ((parsed_timestamp{-9223372036854775807s - 1s, 0ns}),
+            parse_time_point("-9223372036854775808"));
+
+  for (auto const* str :
+       {".5", "1.", "1.1234567890", "1.2x", "1e3", "+1", "1.+2", "1.-2", " 1",
+        "1 ", "9223372036854775808", "18446744073709551615",
+        "-9223372036854775809", "-9223372036854775808.1"}) {
+    SCOPED_TRACE(str);
+    EXPECT_THROW(parse_time_point(str), dwarfs::runtime_error);
+  }
 }
 
 TEST(utils, parse_time_point_range) {

@@ -202,7 +202,7 @@ void basic_end_to_end_test(std::string const& compressor,
   }
 
   if (set_time) {
-    options.metadata.timestamp = 4711;
+    options.metadata.timestamp = parsed_timestamp{std::chrono::seconds{4711}};
   }
 
   test::test_logger lgr;
@@ -1521,6 +1521,43 @@ TEST(file_scanner, categorizer_scans_before_inode_finalization) {
   EXPECT_EQ(0u, probe->mismatched.load());
 }
 
+TEST(file_scanner, fractional_maximum_timestamp) {
+  using namespace std::chrono_literals;
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+  input->add_dir("/", {
+                          .atim = {{99, 999999999}},
+                          .mtim = {{100, 123456788}},
+                          .ctim = {{100, 123456789}},
+                      });
+  input->add_file(
+      "/file", "data",
+      {.atim = {{101, 0}}, .mtim = {{100, 123456790}}, .ctim = {{99, 1}}});
+
+  writer::scanner_options opts;
+  opts.metadata.keep_all_times = true;
+  opts.metadata.time_resolution = 1ns;
+  opts.metadata.max_file_timestamp = parsed_timestamp{100s, 123456789ns};
+
+  auto image = build_dwarfs(lgr, input, "null", {}, opts);
+  auto mm = test::make_mock_file_view(std::move(image));
+  reader::filesystem_v2 fs(lgr, *input, mm);
+
+  auto root = fs.find("/");
+  auto file = fs.find("/file");
+  ASSERT_TRUE(root);
+  ASSERT_TRUE(file);
+
+  auto const rst = fs.getattr(root->inode());
+  auto const fst = fs.getattr(file->inode());
+  EXPECT_EQ((file_stat::timespec_type{99, 999999999}), rst.atimespec());
+  EXPECT_EQ((file_stat::timespec_type{100, 123456788}), rst.mtimespec());
+  EXPECT_EQ((file_stat::timespec_type{100, 123456789}), rst.ctimespec());
+  EXPECT_EQ((file_stat::timespec_type{100, 123456789}), fst.atimespec());
+  EXPECT_EQ((file_stat::timespec_type{100, 123456789}), fst.mtimespec());
+  EXPECT_EQ((file_stat::timespec_type{99, 1}), fst.ctimespec());
+}
+
 TEST(file_scanner, multiple_sources_merge_and_keep_first) {
   test::test_logger lgr;
   auto input = std::make_shared<test::os_access_mock>();
@@ -1852,7 +1889,8 @@ TEST(file_scanner, input_list_interleaved_and_chained_hardlinks) {
     request.sources.push_back({
         .path = "/staging",
         .input_entries = std::make_unique<vector_reader>(std::move(entries)),
-        .synthetic_time = 4242,
+        .synthetic_time = parsed_timestamp{std::chrono::seconds{4242},
+                                           std::chrono::nanoseconds{123456789}},
     });
 
     writer::scanner_options opts;
@@ -1908,15 +1946,16 @@ TEST(file_scanner, input_list_interleaved_and_chained_hardlinks) {
     auto root = fs.find("/");
     ASSERT_TRUE(root);
     auto const root_st = fs.getattr(root->inode());
-    EXPECT_EQ((file_stat::timespec_type{4242, 0}), root_st.atimespec());
+    EXPECT_EQ((file_stat::timespec_type{4242, 123456789}), root_st.atimespec());
     EXPECT_EQ((file_stat::timespec_type{5151, 51515}), root_st.mtimespec());
-    EXPECT_EQ((file_stat::timespec_type{4242, 0}), root_st.ctimespec());
+    EXPECT_EQ((file_stat::timespec_type{4242, 123456789}), root_st.ctimespec());
 
     auto nested = fs.find("/nested");
     ASSERT_TRUE(nested);
     auto const nested_st = fs.getattr(nested->inode());
     EXPECT_EQ((file_stat::timespec_type{111, 1111}), nested_st.atimespec());
-    EXPECT_EQ((file_stat::timespec_type{4242, 0}), nested_st.mtimespec());
+    EXPECT_EQ((file_stat::timespec_type{4242, 123456789}),
+              nested_st.mtimespec());
     EXPECT_EQ((file_stat::timespec_type{333, 3333}), nested_st.ctimespec());
 
     auto sym = fs.find("/sym");

@@ -27,6 +27,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 #include <fmt/format.h>
@@ -633,6 +634,36 @@ TEST(mkdwarfs_input_list, gen_init_cpio_implicit_root_uses_synthetic_time) {
   EXPECT_EQ(1234, fs.getattr(etc->inode()).mtime());
 }
 
+TEST(mkdwarfs_input_list, subsecond_root_and_synthetic_time) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.os->add_dir("/");
+  auto const input =
+      t.set_input_list(input_mode::from_stdin, "dir /etc 0750 11 12\n");
+
+  ASSERT_EQ(0,
+            t.run({"--input-list", input, "--input-list-format=gen_init_cpio",
+                   "--time-resolution=ns", "--keep-all-times",
+                   "--synthetic-time=1234.123456789",
+                   "--root-time=1970-01-01T01:34:38.000000001", "-l1", "-o",
+                   "root.dwarfs"}))
+      << t.err();
+
+  auto fs = t.fs_from_file("root.dwarfs");
+
+  for (auto const& [path, expected] : {
+           std::pair{"/", file_stat::timespec_type{5678, 1}},
+           std::pair{"/etc", file_stat::timespec_type{1234, 123456789}},
+       }) {
+    SCOPED_TRACE(path);
+    auto const entry = fs.find(path);
+    ASSERT_TRUE(entry);
+    auto const st = fs.getattr(entry->inode());
+    EXPECT_EQ(expected, st.atimespec());
+    EXPECT_EQ(expected, st.mtimespec());
+    EXPECT_EQ(expected, st.ctimespec());
+  }
+}
+
 TEST(mkdwarfs_input_list, plain_root_retains_physical_metadata) {
   auto t = mkdwarfs_tester::create_empty();
   t.os->add_dir("/");
@@ -654,11 +685,11 @@ TEST(mkdwarfs_input_list, file_manifest_mtime_defaults_synthetic_time) {
   auto const input =
       t.set_input_list(input_mode::from_file, "dir /etc 0755 0 0\n");
   t.os->add_file(input, "dir /etc 0755 0 0\n",
-                 {.mtim = file_stat::timespec_type{98765, 0}});
+                 {.mtim = file_stat::timespec_type{98765, 123456789}});
 
   ASSERT_EQ(0,
             t.run({"--input-list", input, "--input-list-format=gen_init_cpio",
-                   "-l1", "-o", "file-list.dwarfs"}))
+                   "--time-resolution=ns", "-l1", "-o", "file-list.dwarfs"}))
       << t.err();
 
   auto fs = t.fs_from_file("file-list.dwarfs");
@@ -667,8 +698,9 @@ TEST(mkdwarfs_input_list, file_manifest_mtime_defaults_synthetic_time) {
 
   ASSERT_TRUE(root);
   ASSERT_TRUE(etc);
-  EXPECT_EQ(98765, fs.getattr(root->inode()).mtime());
-  EXPECT_EQ(98765, fs.getattr(etc->inode()).mtime());
+  file_stat::timespec_type const expected{98765, 123456789};
+  EXPECT_EQ(expected, fs.getattr(root->inode()).mtimespec());
+  EXPECT_EQ(expected, fs.getattr(etc->inode()).mtimespec());
 }
 
 TEST(mkdwarfs_input_list, reproducible_stdin_synthetic_timestamp_is_zero) {
@@ -777,6 +809,18 @@ TEST(mkdwarfs_input_list, invalid_synthetic_time) {
             t.run({"--input-list", input, "--input-list-format=gen_init_cpio",
                    "--synthetic-time=invalid", "-o", "test.dwarfs"}));
   EXPECT_THAT(t.err(), testing::HasSubstr("invalid --synthetic-time"));
+}
+
+TEST(mkdwarfs_input_list, synthetic_time_rejects_pre_epoch) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.os->add_dir("/");
+  auto const input =
+      t.set_input_list(input_mode::from_stdin, "dir / 0755 0 0\n");
+  EXPECT_EQ(1,
+            t.run({"--input-list", input, "--input-list-format=gen_init_cpio",
+                   "--synthetic-time=-0.1", "-o", "test.dwarfs"}));
+  EXPECT_THAT(t.err(),
+              testing::HasSubstr("pre-epoch timestamps are not supported"));
 }
 
 TEST(mkdwarfs_input_list, root_like_overrides_manifest_root) {

@@ -547,4 +547,9 @@ struct metadata {
    // be set to prevent older binaries from reading the image.
    // Lookup by `inode - device_inode_offset`.
   38: optional list<device_id>  devices
+
+   // Common subsecond component of all inode timestamps, in units
+   // of options.subsecond_resolution_nsec_multiplier. When present,
+   // all valid inode subsecond fields must be zero.
+  39: optional UInt64           timestamp_base_subsec
 }

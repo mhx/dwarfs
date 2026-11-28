@@ -21,10 +21,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <span>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -576,8 +578,6 @@ TEST_F(global_metadata_test, check_metadata) {
   raw.uids()->resize(1);
   raw.gids()->resize(1);
   raw.names()->resize(1);
-  raw.dir_entries().emplace();
-  raw.dir_entries()->resize(2);
   raw.block_size() = 1024;
 
   auto& ds = *raw.directories();
@@ -589,6 +589,19 @@ TEST_F(global_metadata_test, check_metadata) {
   raw.inodes()->resize(2);
   raw.inodes()->at(0).mode_index() = 0;
   raw.inodes()->at(1).mode_index() = 0;
+
+  raw.entry_table_v2_2()->push_back(0);
+  raw.timestamp_base_subsec() = 0;
+
+  EXPECT_THAT(
+      [&] { check(raw); },
+      throws_error("timestamp_base_subsec present but options missing"));
+
+  raw.entry_table_v2_2()->clear();
+  raw.timestamp_base_subsec().reset();
+
+  raw.dir_entries().emplace();
+  raw.dir_entries()->resize(2);
 
   EXPECT_THAT([&] { check(raw); },
               throws_error("dir_entries present but options missing"));
@@ -878,6 +891,114 @@ TEST(generated_metadata_packed_vectors, analyzer_field_details) {
                        testing::Not(testing::HasSubstr("ctime_subsec [")),
                        testing::Not(testing::HasSubstr("category_names"))));
   }
+}
+
+TEST(generated_metadata_packed_vectors, common_timestamp_base_subsec) {
+  metadata raw;
+  raw.options().emplace().subsecond_resolution_nsec_multiplier() = 1;
+  raw.timestamp_base() = 123;
+  raw.inodes()->resize(1024);
+
+  for (auto&& inode : *raw.inodes()) {
+    inode.mtime_subsec() = 123456789;
+    inode.atime_subsec() = 123456789;
+    inode.ctime_subsec() = 123456789;
+  }
+
+  auto const size_with_inode_subsec = frozenSize(raw);
+
+  raw.timestamp_base_subsec() = 123456789;
+
+  for (auto&& inode : *raw.inodes()) {
+    inode.mtime_subsec() = 0;
+    inode.atime_subsec() = 0;
+    inode.ctime_subsec() = 0;
+  }
+
+  auto frozen = freeze(raw);
+  auto const& inode_layout = frozen.inodes().itemLayout();
+  EXPECT_EQ(0, inode_layout.mtime_subsec_layout().bits);
+  EXPECT_EQ(0, inode_layout.atime_subsec_layout().bits);
+  EXPECT_EQ(0, inode_layout.ctime_subsec_layout().bits);
+  EXPECT_EQ(0, inode_layout.btime_subsec_layout().bits);
+  EXPECT_LT(frozenSize(raw), size_with_inode_subsec);
+  EXPECT_EQ(raw, frozen.thaw());
+}
+
+TEST_F(global_metadata_test, check_timestamp_base_subsec) {
+  auto raw = make_valid_metadata();
+  raw.timestamp_base_subsec() = 123;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("timestamp_base_subsec requires a valid "
+                           "subsecond resolution"));
+
+  raw.options()->subsecond_resolution_nsec_multiplier() = 3;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("timestamp_base_subsec requires a valid "
+                           "subsecond resolution"));
+
+  raw.options()->subsecond_resolution_nsec_multiplier() = 1'000'000;
+  EXPECT_NO_THROW(check(raw));
+
+  raw.options()->time_resolution_sec() = 2;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("timestamp_base_subsec requires a valid "
+                           "subsecond resolution"));
+  raw.options()->time_resolution_sec().reset();
+
+  raw.timestamp_base_subsec() = 999;
+  EXPECT_NO_THROW(check(raw));
+  raw.timestamp_base_subsec() = 1000;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("timestamp_base_subsec out of range"));
+  raw.timestamp_base_subsec() = std::numeric_limits<uint64_t>::max();
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("timestamp_base_subsec out of range"));
+
+  raw.timestamp_base_subsec() = 123;
+  auto inode = raw.inodes()->at(0);
+  inode.mtime_subsec() = 1;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("allocated inode subsecond field with "
+                           "timestamp_base_subsec"));
+  inode.mtime_subsec() = 0;
+  inode.atime_subsec() = 1;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("allocated inode subsecond field with "
+                           "timestamp_base_subsec"));
+  inode.atime_subsec() = 0;
+  inode.ctime_subsec() = 1;
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("allocated inode subsecond field with "
+                           "timestamp_base_subsec"));
+  inode.ctime_subsec() = 0;
+  EXPECT_NO_THROW(check(raw));
+}
+
+TEST_F(global_metadata_test,
+       check_timestamp_base_subsec_allocated_zero_values) {
+  auto raw = make_valid_metadata();
+  raw.options()->subsecond_resolution_nsec_multiplier() = 1;
+  raw.timestamp_base_subsec() = 123;
+  raw.inodes()->at(0).mtime_subsec() = 1;
+
+  Layout<metadata> layout;
+  std::vector<uint8_t> data(LayoutRoot::layout(raw, layout));
+  raw.inodes()->at(0).mtime_subsec() = 0;
+
+  auto write = std::span(data);
+  global_metadata::Meta meta(ByteRangeFreezer::freeze(layout, raw, write));
+  ASSERT_EQ(1, meta.inodes().itemLayout().mtime_subsec_layout().bits);
+
+  for (auto const& inode : meta.inodes()) {
+    ASSERT_EQ(0, inode.mtime_subsec());
+  }
+
+  std::array<std::optional<size_t>, 1> block_sizes{1};
+  EXPECT_THAT(
+      [&] { global_metadata::check_consistency(lgr, meta, block_sizes); },
+      throws_error(
+          "allocated inode subsecond field with timestamp_base_subsec"));
 }
 
 TEST_F(global_metadata_test, check_options_in_history) {

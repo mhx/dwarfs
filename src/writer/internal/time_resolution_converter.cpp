@@ -28,6 +28,8 @@
 #include <dwarfs/error_fmt.h>
 #include <dwarfs/util.h>
 
+#include <dwarfs/parsed_timestamp.h>
+
 #include <dwarfs/writer/internal/time_resolution_converter.h>
 
 namespace dwarfs::writer::internal {
@@ -150,8 +152,22 @@ time_resolution_converter::time_resolution_converter(
 
 time_resolution_converter::time_resolution_converter(
     std::optional<std::chrono::nanoseconds> resolution,
-    time_conversion_factors const& old_conv)
-    : time_resolution_converter{init_data{resolution, old_conv}} {}
+    time_conversion_factors const& old_conv, bool replace_timestamps)
+    : time_resolution_converter{init_data{
+          resolution, replace_timestamps && resolution
+                          ? time_conversion_factors{.sec = 1, .nsec = 1}
+                          : old_conv}} {}
+
+encoded_timestamp
+time_resolution_converter::encode_timestamp(parsed_timestamp const& ts) const {
+  if (!ts.valid_for_metadata()) {
+    DWARFS_THROW(runtime_error, "invalid inode timestamp");
+  }
+  auto const sec = static_cast<uint64_t>(ts.seconds.count());
+  auto const nsec = static_cast<uint64_t>(ts.fraction.count());
+  return {sec / new_conv_.sec.value_or(1),
+          new_conv_.nsec ? nsec / *new_conv_.nsec : 0};
+}
 
 time_resolution_converter::time_resolution_converter(init_data const& data)
     : conv_sec_{data.conv_sec}

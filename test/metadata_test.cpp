@@ -22,6 +22,7 @@
  */
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <set>
 #include <string_view>
@@ -215,7 +216,7 @@ TEST(metadata_options, output_stream) {
   metadata_options opts;
   opts.uid = 1000;
   opts.gid = 1000;
-  opts.timestamp = 1234567890;
+  opts.timestamp = parsed_timestamp{std::chrono::seconds{1234567890}};
   opts.keep_all_times = true;
   opts.time_resolution = std::chrono::seconds(1);
   opts.pack_chunk_table = true;
@@ -242,6 +243,26 @@ TEST(metadata_options, output_stream) {
       "pack_names_index, plain_symlinks_table, pack_symlinks, "
       "pack_symlinks_index, force_pack_string_tables, no_create_timestamp, "
       "inode_size_cache_min_chunk_count: 1000}");
+}
+
+TEST(metadata_options, fractional_timestamp) {
+  using namespace std::chrono_literals;
+  using namespace dwarfs::writer;
+
+  metadata_options opts;
+  opts.timestamp = parsed_timestamp{123s, 456ns};
+  EXPECT_NO_THROW(metadata_options::validate(opts));
+
+  std::ostringstream oss;
+  oss << opts;
+  EXPECT_THAT(oss.str(), testing::HasSubstr("timestamp: 123.000000456"));
+
+  opts.timestamp = parsed_timestamp{-1s, 999ms};
+  EXPECT_THROW(metadata_options::validate(opts), dwarfs::runtime_error);
+
+  opts.timestamp.reset();
+  opts.max_file_timestamp = parsed_timestamp{0s, 1s};
+  EXPECT_THROW(metadata_options::validate(opts), dwarfs::runtime_error);
 }
 
 TEST(metadata, handle_empty_named_dir_entries_gh370) {

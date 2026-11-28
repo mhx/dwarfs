@@ -34,6 +34,7 @@
 #include <dwarfs/file_stat.h>
 #include <dwarfs/fs_source_os.h>
 #include <dwarfs/history_config.h>
+#include <dwarfs/parsed_timestamp.h>
 #include <dwarfs/writer/inode_options.h>
 
 namespace dwarfs::writer {
@@ -41,7 +42,7 @@ namespace dwarfs::writer {
 struct metadata_options {
   std::optional<file_stat::uid_type> uid{};
   std::optional<file_stat::gid_type> gid{};
-  std::optional<uint64_t> timestamp{};
+  std::optional<parsed_timestamp> timestamp{};
   bool keep_all_times{false};
   std::optional<std::chrono::nanoseconds> time_resolution{};
   std::string_view chmod_specifiers{};
@@ -58,7 +59,7 @@ struct metadata_options {
   bool force_pack_string_tables{false};
   bool no_create_timestamp{false};
   std::optional<std::uint64_t> create_timestamp{};
-  std::optional<file_stat::time_type> max_file_timestamp{};
+  std::optional<parsed_timestamp> max_file_timestamp{};
   bool no_category_names{false};
   bool no_category_metadata{false};
   bool no_metadata_version_history{false};

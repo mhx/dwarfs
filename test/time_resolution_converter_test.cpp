@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include <dwarfs/error.h>
+#include <dwarfs/parsed_timestamp.h>
 
 #include <dwarfs/writer/internal/time_resolution_converter.h>
 
@@ -148,4 +149,44 @@ TEST(time_resolution_converter, convert_old_to_new) {
     EXPECT_EQ(12, t.convert_subsec(1'234));
     EXPECT_EQ(47, t.convert_subsec(4'711));
   }
+}
+
+TEST(time_resolution_converter, encode_absolute_timestamp) {
+  parsed_timestamp const ts{123s, 123456789ns};
+
+  {
+    time_resolution_converter t(std::nullopt);
+    auto const encoded = t.encode_timestamp(ts);
+    EXPECT_EQ(123, encoded.seconds);
+    EXPECT_EQ(0, encoded.subsecond);
+  }
+  {
+    time_resolution_converter t(std::nullopt, {5, 0});
+    auto const encoded = t.encode_timestamp(ts);
+    EXPECT_EQ(24, encoded.seconds);
+    EXPECT_EQ(0, encoded.subsecond);
+  }
+  {
+    time_resolution_converter t(10s, {5, 0});
+    auto const encoded = t.encode_timestamp(ts);
+    EXPECT_EQ(12, encoded.seconds);
+    EXPECT_EQ(0, encoded.subsecond);
+  }
+  {
+    time_resolution_converter t(10ms, {1, 100'000});
+    auto const encoded = t.encode_timestamp(ts);
+    EXPECT_EQ(123, encoded.seconds);
+    EXPECT_EQ(12, encoded.subsecond);
+  }
+  {
+    time_resolution_converter t(1ns, {5, 0}, true);
+    auto const encoded = t.encode_timestamp(ts);
+    EXPECT_EQ(123, encoded.seconds);
+    EXPECT_EQ(123456789, encoded.subsecond);
+  }
+
+  time_resolution_converter t(1ns);
+  EXPECT_THROW(t.encode_timestamp({-1s, 999ms}), runtime_error);
+  EXPECT_THROW(t.encode_timestamp({0s, -1ns}), runtime_error);
+  EXPECT_THROW(t.encode_timestamp({0s, 1s}), runtime_error);
 }

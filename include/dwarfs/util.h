@@ -45,6 +45,7 @@
 #include <type_traits>
 #include <unordered_map>
 
+#include <dwarfs/parsed_timestamp.h>
 #include <dwarfs/types.h>
 
 namespace dwarfs {
@@ -91,15 +92,6 @@ std::string
 ratio_to_string(std::uint64_t num, std::uint64_t den, int precision = 3);
 file_size_t parse_size_with_unit(std::string const& str);
 std::chrono::nanoseconds parse_time_with_unit(std::string const& str);
-
-// seconds since the Unix epoch, plus a nonnegative, subsecond fraction
-struct parsed_timestamp {
-  std::chrono::seconds seconds{};
-  std::chrono::nanoseconds fraction{};
-
-  friend constexpr bool
-  operator==(parsed_timestamp const&, parsed_timestamp const&) = default;
-};
 
 parsed_timestamp parse_time_point(std::string const& str);
 

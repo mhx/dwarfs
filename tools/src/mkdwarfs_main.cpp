@@ -26,6 +26,7 @@
 #include <bit>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -420,18 +421,20 @@ void log_mem_usage(time_value_tsv_logger const& lgr, memory_usage const& mem) {
           mem.swap.value_or(0), get_allocated_memory().value_or(0));
 };
 
-std::uint64_t parse_timestamp(std::string const& value) {
-  if (value == "now") {
-    return std::time(nullptr);
-  }
-  if (auto const val = try_to<std::uint64_t>(value)) {
-    return *val;
-  }
-  auto [seconds, fraction] = parse_time_point(value);
-  if (seconds.count() < 0) {
+parsed_timestamp current_timestamp() {
+  using namespace std::chrono;
+  auto const now = system_clock::now().time_since_epoch();
+  auto const whole = floor<seconds>(now);
+  return {whole, duration_cast<nanoseconds>(now - whole)};
+}
+
+parsed_timestamp parse_timestamp(std::string const& value) {
+  auto const ts =
+      value == "now" ? current_timestamp() : parse_time_point(value);
+  if (ts.seconds.count() < 0) {
     throw std::invalid_argument("pre-epoch timestamps are not supported");
   }
-  return static_cast<std::uint64_t>(seconds.count());
+  return ts;
 }
 
 } // namespace
@@ -678,20 +681,21 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   opts.flag("no-create-timestamp", options.metadata.no_create_timestamp,
             "don't add create timestamp to file system");
   opts.add("set-time", timestamp,
-           "set timestamp for whole file system (unixtime or 'now')");
+           "set timestamp for whole file system (Unix seconds, ISO 8601 or "
+           "'now')");
   opts.flag("keep-all-times", options.metadata.keep_all_times,
             "save atime and ctime in addition to mtime");
   opts.add("time-resolution", time_resolution,
            "resolution of inode timestamps (default: 1s)");
   opts.add("synthetic-time", synthetic_time_str,
-           "default timestamp for synthetic input-list entries (unixtime or "
-           "'now')");
+           "default timestamp for synthetic input-list entries (Unix seconds, "
+           "ISO 8601 or 'now')");
   opts.add("root-mode", root_mode_str,
            "set root directory permissions (octal)");
   opts.add("root-owner", root_uid, "set root directory owner (uid)");
   opts.add("root-group", root_gid, "set root directory group (gid)");
   opts.add("root-time", root_time_str,
-           "set root directory timestamps (unixtime or 'now')");
+           "set root directory timestamps (Unix seconds, ISO 8601 or 'now')");
   opts.add("root-like", root_like_str,
            "take root directory metadata from an existing directory");
   opts.flag("no-category-names", options.metadata.no_category_names,
@@ -936,19 +940,14 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
 
   if (opts.contains("root-time")) {
     try {
-      auto const time = parse_timestamp(root_time_str);
-      if (!std::in_range<file_stat::time_type>(time)) {
-        iol.err << "error: --root-time is out of range\n";
-        return 1;
-      }
-      root_attributes.time = static_cast<file_stat::time_type>(time);
+      root_attributes.time = parse_timestamp(root_time_str);
     } catch (std::exception const& e) {
       iol.err << "error: invalid --root-time: " << e.what() << "\n";
       return 1;
     }
   }
 
-  std::optional<file_stat::time_type> explicit_synthetic_time;
+  std::optional<parsed_timestamp> explicit_synthetic_time;
 
   if (opts.contains("synthetic-time")) {
     if (!opts.contains("input-list")) {
@@ -957,12 +956,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     }
 
     try {
-      auto const time = parse_timestamp(synthetic_time_str);
-      if (!std::in_range<file_stat::time_type>(time)) {
-        iol.err << "error: --synthetic-time is out of range\n";
-        return 1;
-      }
-      explicit_synthetic_time = static_cast<file_stat::time_type>(time);
+      explicit_synthetic_time = parse_timestamp(synthetic_time_str);
     } catch (std::exception const& e) {
       iol.err << "error: invalid --synthetic-time: " << e.what() << "\n";
       return 1;
@@ -1305,7 +1299,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     try {
       options.metadata.timestamp = parse_timestamp(timestamp);
     } catch (std::exception const& e) {
-      iol.err << "error: " << e.what() << "\n";
+      iol.err << "error: invalid --set-time: " << e.what() << "\n";
       return 1;
     }
   }
@@ -1447,19 +1441,20 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       options.metadata.create_timestamp = epoch;
 
       if (!opts.contains("set-time")) {
-        options.metadata.max_file_timestamp =
-            static_cast<file_stat::time_type>(epoch);
+        options.metadata.max_file_timestamp = parsed_timestamp{
+            std::chrono::seconds{static_cast<file_stat::time_type>(epoch)}};
       }
     }
   }
 
-  std::optional<file_stat::time_type> synthetic_time;
+  std::optional<parsed_timestamp> synthetic_time;
 
   if (opts.contains("input-list")) {
     if (explicit_synthetic_time) {
       synthetic_time = explicit_synthetic_time;
     } else if (source_date_epoch) {
-      synthetic_time = static_cast<file_stat::time_type>(*source_date_epoch);
+      synthetic_time = parsed_timestamp{std::chrono::seconds{
+          static_cast<file_stat::time_type>(*source_date_epoch)}};
     } else if (std::filesystem::path{input_list_str} != "-") {
       try {
         auto const list_path = iol.os->canonical(input_list_str);
@@ -1467,7 +1462,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         if (auto ec = st.error()) {
           throw std::system_error(ec, list_path.string());
         }
-        synthetic_time = st.mtime();
+        auto const [sec, nsec] = st.mtimespec();
+        synthetic_time = parsed_timestamp{std::chrono::seconds{sec},
+                                          std::chrono::nanoseconds{nsec}};
       } catch (std::system_error const& e) {
         LOG_WARN << "cannot determine input-list file timestamp: "
                  << exception_str(e);
@@ -1475,8 +1472,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     }
 
     if (!synthetic_time) {
-      synthetic_time =
-          reproducible ? file_stat::time_type{0} : std::time(nullptr);
+      synthetic_time = reproducible ? parsed_timestamp{} : current_timestamp();
     }
   }
 

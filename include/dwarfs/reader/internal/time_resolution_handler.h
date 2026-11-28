@@ -56,9 +56,11 @@ class time_resolution_handler {
 
  private:
   template <typename T>
-  time_resolution_handler(T const& obj, uint64_t timebase);
+  time_resolution_handler(T const& obj, uint64_t timebase,
+                          uint32_t timebase_nsec);
 
   uint64_t const timebase_{0};
+  uint32_t const timebase_nsec_{0};
   uint32_t const resolution_{1};
   uint32_t const nsec_multiplier_{0};
   bool const mtime_only_{false};

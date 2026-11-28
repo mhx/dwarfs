@@ -34,6 +34,7 @@
 
 #include <dwarfs/container/string_like_hash.h>
 #include <dwarfs/file_stat.h>
+#include <dwarfs/writer/internal/time_resolution_converter.h>
 
 #include <dwarfs/gen-cpp-lite/metadata_types.h>
 
@@ -42,8 +43,6 @@ namespace dwarfs::writer {
 struct metadata_options;
 
 namespace internal {
-
-class time_resolution_converter;
 
 class global_entry_data {
  public:
@@ -78,7 +77,8 @@ class global_entry_data {
 
   std::vector<std::string> get_symlinks() const;
 
-  uint64_t get_timestamp_base() const;
+  encoded_timestamp
+  get_timestamp_base(time_resolution_converter const& timeres) const;
 
   void pack_inode_stat(
       thrift::metadata::metadata::inodes_member_type::reference inode,

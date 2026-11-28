@@ -70,34 +70,40 @@ get_nsec_multiplier(auto const& meta, uint32_t resolution [[maybe_unused]]) {
 
 template <typename T>
 time_resolution_handler::time_resolution_handler(T const& obj,
-                                                 uint64_t const timebase)
+                                                 uint64_t const timebase,
+                                                 uint32_t const timebase_nsec)
     : timebase_{timebase}
+    , timebase_nsec_{timebase_nsec}
     , resolution_{get_resolution(obj)}
     , nsec_multiplier_{get_nsec_multiplier(obj, resolution_)}
     , mtime_only_{obj.options() && obj.options()->mtime_only()} {}
 
 time_resolution_handler::time_resolution_handler(
     ::apache::thrift::frozen::View<thrift::metadata::metadata> meta)
-    : time_resolution_handler(meta, meta.timestamp_base()) {}
+    : time_resolution_handler(meta, meta.timestamp_base(),
+                              get_timestamp_base_nsec(meta)) {}
 
 time_resolution_handler::time_resolution_handler(
     ::apache::thrift::frozen::View<thrift::metadata::history_entry> hist)
-    : time_resolution_handler(hist, 0) {}
+    : time_resolution_handler(hist, 0, 0) {}
 
 void time_resolution_handler::fill_stat_timevals(
     file_stat& st, inode_view_impl const& ivr) const {
+  auto const per_inode_subsec = nsec_multiplier_ > 0 && timebase_nsec_ == 0;
   auto const mtime_nsec =
-      nsec_multiplier_ > 0 ? ivr.mtime_subsec() * nsec_multiplier_ : 0;
+      per_inode_subsec ? ivr.mtime_subsec() * nsec_multiplier_ : timebase_nsec_;
   st.set_mtimespec(resolution_ * (timebase_ + ivr.mtime_offset()), mtime_nsec);
 
   if (mtime_only_) {
     st.set_atimespec(st.mtimespec_unchecked());
     st.set_ctimespec(st.mtimespec_unchecked());
   } else {
-    auto const atime_nsec =
-        nsec_multiplier_ > 0 ? ivr.atime_subsec() * nsec_multiplier_ : 0;
-    auto const ctime_nsec =
-        nsec_multiplier_ > 0 ? ivr.ctime_subsec() * nsec_multiplier_ : 0;
+    auto const atime_nsec = per_inode_subsec
+                                ? ivr.atime_subsec() * nsec_multiplier_
+                                : timebase_nsec_;
+    auto const ctime_nsec = per_inode_subsec
+                                ? ivr.ctime_subsec() * nsec_multiplier_
+                                : timebase_nsec_;
     st.set_atimespec(resolution_ * (timebase_ + ivr.atime_offset()),
                      atime_nsec);
     st.set_ctimespec(resolution_ * (timebase_ + ivr.ctime_offset()),

@@ -770,13 +770,17 @@ class packed_entry_data {
       , keep_uid_{!options.uid.has_value()}
       , keep_gid_{!options.gid.has_value()}
       , keep_mtime_{!options.timestamp.has_value()}
-      , keep_atime_{options.keep_all_times}
-      , keep_ctime_{options.keep_all_times}
+      , keep_atime_{keep_mtime_ && options.keep_all_times}
+      , keep_ctime_{keep_mtime_ && options.keep_all_times}
       , keep_subsecond_{options.time_resolution.value_or(
                             std::chrono::seconds(1)) < std::chrono::seconds(1)}
       , max_file_timestamp_{options.max_file_timestamp}
       , chmod_xfm_{chmod_transformer::build_chain(options.chmod_specifiers,
-                                                  options.umask)} {}
+                                                  options.umask)} {
+    if (max_file_timestamp_ && !max_file_timestamp_->valid_for_metadata()) {
+      DWARFS_THROW(runtime_error, "invalid maximum inode timestamp");
+    }
+  }
 
   static constexpr std::size_t kNlinkMinusOneField = 0;
   static constexpr std::size_t kModeIndexField = 1;
@@ -828,6 +832,8 @@ class packed_entry_data {
   }
 
   void dump(std::ostream& os, std::string_view name) const;
+
+  void validate_stat(file_stat const& st) const;
 
   add_entry_result
   add_entry_common(shared_entry_data& shared, entry_type type,
@@ -1147,7 +1153,7 @@ class packed_entry_data {
   bool const keep_atime_{false};
   bool const keep_ctime_{false};
   bool const keep_subsecond_{false};
-  std::optional<file_stat::time_type> const max_file_timestamp_{};
+  std::optional<parsed_timestamp> const max_file_timestamp_{};
 
   std::vector<chmod_transformer> chmod_xfm_;
 
@@ -1711,18 +1717,26 @@ void packed_inode_data::dump(std::ostream& os) const {
   d.dump(os, "inodes", inode_num_.size());
 }
 
-auto packed_entry_data::add_entry_common(shared_entry_data& shared,
-                                         entry_type type, fs::path const& path,
-                                         file_stat const& st,
-                                         dir_id const parent,
-                                         std::size_t const physical_mapping)
-    -> add_entry_result {
+void packed_entry_data::validate_stat(file_stat const& st) const {
   st.ensure_valid(
       file_stat::nlink_valid | file_stat::mode_valid | file_stat::uid_valid |
       file_stat::gid_valid | file_stat::atime_valid | file_stat::mtime_valid |
       file_stat::ctime_valid | file_stat::dev_valid | file_stat::ino_valid |
       file_stat::size_valid | file_stat::allocated_size_valid);
 
+  if ((keep_mtime_ && st.mtime_unchecked() < 0) ||
+      (keep_atime_ && st.atime_unchecked() < 0) ||
+      (keep_ctime_ && st.ctime_unchecked() < 0)) {
+    DWARFS_THROW(runtime_error, "pre-epoch timestamps are not supported");
+  }
+}
+
+auto packed_entry_data::add_entry_common(shared_entry_data& shared,
+                                         entry_type type, fs::path const& path,
+                                         file_stat const& st,
+                                         dir_id const parent,
+                                         std::size_t const physical_mapping)
+    -> add_entry_result {
   bool const is_root = !parent.valid();
   DWARFS_CHECK(!is_root || physical_mapping == 0,
                "root directory must use physical mapping 0");
@@ -1777,10 +1791,13 @@ auto packed_entry_data::add_entry_common(shared_entry_data& shared,
       auto sec = time::sec(st);
       auto nsec = this->keep_subsecond_ ? time::nsec(st) : 0;
 
-      if (max_file_timestamp_ && (sec > *max_file_timestamp_ ||
-                                  (sec == *max_file_timestamp_ && nsec > 0))) {
-        sec = *max_file_timestamp_;
-        nsec = 0;
+      if (max_file_timestamp_) {
+        auto const max_sec = max_file_timestamp_->seconds.count();
+        auto const max_nsec = max_file_timestamp_->fraction.count();
+        if (sec > max_sec || (sec == max_sec && nsec > max_nsec)) {
+          sec = max_sec;
+          nsec = keep_subsecond_ ? max_nsec : 0;
+        }
       }
 
       std::get<time::sec_field>(tmp) = sec;
@@ -2001,6 +2018,7 @@ class entry_storage_ final : public entry_storage::entry_impl {
             fs::path const& path, file_stat const& st, dir_id const parent,
             physical_mapping_type const& mapping) {
     if constexpr (is_mutable) {
+      data.validate_stat(st);
       auto const physical_mapping = [&] {
         auto const* physical_path = std::get_if<fs::path>(&mapping);
         if (physical_path ||

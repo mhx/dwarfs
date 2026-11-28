@@ -59,6 +59,9 @@ namespace reader::internal {
 
 class metadata_v2_data;
 
+uint32_t get_timestamp_base_nsec(
+    ::apache::thrift::frozen::View<thrift::metadata::metadata> meta);
+
 class global_metadata {
  public:
   using Meta =

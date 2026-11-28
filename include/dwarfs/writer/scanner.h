@@ -32,6 +32,7 @@
 #include <vector>
 
 #include <dwarfs/file_stat.h>
+#include <dwarfs/parsed_timestamp.h>
 #include <dwarfs/writer/input_entry_reader.h>
 
 namespace dwarfs {
@@ -61,14 +62,14 @@ struct scan_source {
   std::filesystem::path path;
   std::unique_ptr<input_entry_reader> input_entries{};
   scan_source_mode mode{scan_source_mode::contents};
-  std::optional<file_stat::time_type> synthetic_time{};
+  std::optional<parsed_timestamp> synthetic_time{};
 };
 
 struct scan_root_attributes {
   std::optional<file_stat::mode_type> mode{};
   std::optional<file_stat::uid_type> uid{};
   std::optional<file_stat::gid_type> gid{};
-  std::optional<file_stat::time_type> time{};
+  std::optional<parsed_timestamp> time{};
 };
 
 struct scan_request {

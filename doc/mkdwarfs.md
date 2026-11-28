@@ -397,11 +397,18 @@ Most other options are concerned with compression tuning:
 - `--set-time=now`|*iso-8601-string*|*unix-timestamp*:
   Set the time stamps for all entities to this value. This can significantly
   reduce the size of the file system. You can pass the string `now` for the
-  current time, an ISO 8601 string, or a unix timestamp (seconds since epoch).
+  current time, an ISO 8601 string (UTC), or a Unix timestamp (seconds since
+  the epoch). Both the ISO 8601 seconds field and the Unix timestamp may have
+  a fractional part of up to nine digits, e.g. `2020-01-01T01:02:03.123456789`
+  or `1577840523.1234`. Use `--time-resolution` if you need to preserve those
+  sub-second digits. Older DwarFS versions (before v0.16.0) will ignore the
+  sub-second part of the timestamp specified with `--set-time`. Timestamps
+  before the Unix epoch are not supported.
   The ISO 8601 string supports a space character instead of the `T` between
   date and time and supports dashes as separators. Seconds or the full time
   part may be omitted as long as this doesn't turn the whole string into a
-  single number (i.e. `2008-03-17` is supported, but `20080317` is not).
+  single number (i.e. `2008-03-17` is a date, but `20080317` is interpreted as
+  Unix seconds).
 
 - `--keep-all-times`:
   As of release 0.3.0, by default, `mkdwarfs` will only save the contents of
@@ -423,7 +430,11 @@ Most other options are concerned with compression tuning:
   e.g. you cannot go from minute to second resolution. Also, changing
   the resolution requires that the new resolution is an integer multiple
   of the old resolution, e.g. you can go from 15 second to 30 second
-  resolution, but not from 15 second to 20 second resolution.
+  resolution, but not from 15 second to 20 second resolution. The only
+  exception is that when `--set-time` replaces all inode timestamps, any
+  supported resolution can then be specified, including a finer resolution.
+  Without an explicit `--time-resolution`, rebuilding preserves the existing
+  resolution.
 
 - `--chmod=`*mode*[`,`*mode*]...|`norm`:
   Recursively changes the mode bits of all entries in the generated file system.
@@ -441,7 +452,8 @@ Most other options are concerned with compression tuning:
   from stdin, or zero for when reading from stdin and `--reproducible` is
   given on the command line as well. A synthetic root also uses this value
   unless overridden by `--root-like` or `--root-time`. See `--set-time` for
-  supported formats.
+  supported formats. Fractional timestamps, including the input-list file's
+  modification time and `now`, are preserved according to `--time-resolution`.
 
 - `--root-mode=`*mode*:
   Set the synthetic root directory permissions when using *sources* (octal).
@@ -458,7 +470,8 @@ Most other options are concerned with compression tuning:
 - `--root-time=now`|*iso-8601-string*|*unix-timestamp*:
   Set the synthetic root directory timestamps explicitly. Without this option,
   timestamps follow the [root metadata defaults](#root-metadata-defaults).
-  See `--set-time` for details on the supported formats.
+  See `--set-time` for details on the supported formats. Fractional timestamps
+  are preserved according to `--time-resolution`.
 
 - `--root-like=`*directory*:
   Take the root directory metadata (permissions, owner, group, and timestamps)
@@ -1095,8 +1108,8 @@ different processor count to be bit-identical, you should explicitly
 set the number of segmenter workers.
 
 For fresh filesystem builds, the `SOURCE_DATE_EPOCH` environment variable
-can specify a non-negative Unix timestamp (in seconds) to be used instead
-of the current system time for the filesystem creation timestamp and new
+can specify a non-negative integer Unix timestamp (in seconds) to be used
+instead of the current system time for the filesystem creation timestamp and new
 history entries. It also clamps timestamps (mtime, atime, ctime) in the
 input to this epoch if they refer to a later time. Older timestamps are
 preserved. An explicit `--set-time` overrides this clamping. The behaviour
@@ -1398,7 +1411,10 @@ The optional `mode`, `uid`, and `gid` fields override the corresponding
 attributes. `mode` is a string containing octal permissions, such as
 `"0644"`. The optional `atime`, `mtime`, and `ctime` fields override timestamps.
 Each timestamp accepts integer Unix seconds, floating-point Unix seconds,
-`[seconds, nanoseconds]`, or a date/time string such as `"2026-11-12T12:34:56"`.
+`[seconds, nanoseconds]`, or a string in one of the formats described for
+`--set-time` (except for `now`). Decimal strings and the two-integer array
+form allow exact nanosecond values without floating-point rounding. Pre-epoch
+values cannot be stored in the filesystem and are not supported.
 To store atime and ctime, use `--keep-all-times`. To retain subsecond
 timestamps, set `--time-resolution` to the desired resolution.
 

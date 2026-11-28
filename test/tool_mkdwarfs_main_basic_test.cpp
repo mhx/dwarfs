@@ -681,6 +681,7 @@ TEST(mkdwarfs_test, root_time_epoch_string) {
   EXPECT_EQ(expected, st.mtime());
   EXPECT_EQ(expected, st.atime());
   EXPECT_EQ(expected, st.ctime());
+  EXPECT_EQ((file_stat::timespec_type{expected, 0}), st.mtimespec());
 }
 
 TEST(mkdwarfs_test, root_time_rejects_pre_epoch) {
@@ -751,7 +752,7 @@ TEST(mkdwarfs_test, positional_source_errors) {
   EXPECT_THAT(t.err(), ::testing::HasSubstr("cannot parse time point"));
   EXPECT_NE(0,
             t.run({"-o", "-", "/other/", "--root-time=18446744073709551615"}));
-  EXPECT_THAT(t.err(), ::testing::HasSubstr("--root-time is out of range"));
+  EXPECT_THAT(t.err(), ::testing::HasSubstr("timestamp seconds out of range"));
 }
 
 TEST(mkdwarfs_test, missing_input_or_output_is_an_error) {

@@ -548,6 +548,19 @@ and it must be a whole divisor of one second (i.e. of 1,000,000,000
 nanoseconds). If the multiplier is not set, the subsecond fields are
 unused.
 
+If all inode timestamps have the same subsecond component (e.g. when
+created with `--set-time`), `metadata.timestamp_base_subsec` may be set
+instead of storing that component for each inode. It uses the same units
+as the per-inode subsecond fields and requires a subsecond multiplier.
+When present, all valid per-inode subsecond fields must have zero allocated
+bits in the Frozen layout, and the nanosecond component of each valid
+timestamp is computed as:
+
+    time_nsec = subsecond_resolution_nsec_multiplier * timestamp_base_subsec
+
+The result must be less than one second. Older readers ignore this
+optional field and report only the whole seconds of these timestamps.
+
 If `options.mtime_only` is set, only the mtime fields are valid, and
 readers should report the mtime value for atime and ctime as well.
 

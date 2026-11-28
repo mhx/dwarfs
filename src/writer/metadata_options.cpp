@@ -23,6 +23,9 @@
 
 #include <ostream>
 
+#include <fmt/format.h>
+
+#include <dwarfs/error.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/internal/chmod_transformer.h>
 #include <dwarfs/writer/metadata_options.h>
@@ -30,6 +33,13 @@
 namespace dwarfs::writer {
 
 void metadata_options::validate(metadata_options const& opts) {
+  if (opts.timestamp && !opts.timestamp->valid_for_metadata()) {
+    DWARFS_THROW(runtime_error, "invalid inode timestamp");
+  }
+  if (opts.max_file_timestamp &&
+      !opts.max_file_timestamp->valid_for_metadata()) {
+    DWARFS_THROW(runtime_error, "invalid maximum inode timestamp");
+  }
   internal::chmod_transformer::build_chain(opts.chmod_specifiers, opts.umask);
 }
 
@@ -42,7 +52,11 @@ std::ostream& operator<<(std::ostream& os, metadata_options const& opts) {
     os << "gid: " << *opts.gid << ", ";
   }
   if (opts.timestamp) {
-    os << "timestamp: " << *opts.timestamp << ", ";
+    os << "timestamp: " << opts.timestamp->seconds.count();
+    if (opts.timestamp->fraction.count() != 0) {
+      os << fmt::format(".{:09}", opts.timestamp->fraction.count());
+    }
+    os << ", ";
   }
   if (opts.keep_all_times) {
     os << "keep_all_times, ";

@@ -274,7 +274,8 @@ class metadata_builder_ final : public metadata_builder::impl {
       , history_{&hist}
       , old_block_size_{md_.block_size().value()}
       , timeres_{options.time_resolution,
-                 get_conversion_factors(orig_fs_options)}
+                 get_conversion_factors(orig_fs_options),
+                 options.timestamp.has_value()}
       , detected_source_os_{try_detect_source_os(lgr, md_, hist, options)} {
     if (auto const feat = md_.features()) {
       features_.set(*feat);
@@ -390,6 +391,7 @@ class metadata_builder_ final : public metadata_builder::impl {
 
   bool is_rebuild() const { return history_ != nullptr; }
 
+  void set_timestamp_base(encoded_timestamp timestamp);
   void update_inodes();
   void update_nlink();
   void update_totals_and_size_cache();
@@ -513,7 +515,7 @@ void metadata_builder_<LoggerPolicy>::gather_global_entry_data(
 
   md_.modes() = ge_data.get_modes();
 
-  md_.timestamp_base() = timeres_.convert_offset(ge_data.get_timestamp_base());
+  set_timestamp_base(ge_data.get_timestamp_base(timeres_));
 }
 
 template <typename LoggerPolicy>
@@ -680,6 +682,17 @@ void metadata_builder_<LoggerPolicy>::remap_blocks(
 }
 
 template <typename LoggerPolicy>
+void metadata_builder_<LoggerPolicy>::set_timestamp_base(
+    encoded_timestamp timestamp) {
+  md_.timestamp_base() = timestamp.seconds;
+  if (timestamp.subsecond != 0) {
+    md_.timestamp_base_subsec() = timestamp.subsecond;
+  } else {
+    md_.timestamp_base_subsec().reset();
+  }
+}
+
+template <typename LoggerPolicy>
 void metadata_builder_<LoggerPolicy>::update_inodes() {
   bool const update_uid{options_.uid.has_value()};
   bool const update_gid{options_.gid.has_value()};
@@ -695,8 +708,11 @@ void metadata_builder_<LoggerPolicy>::update_inodes() {
     return;
   }
 
+  auto const timestamp = options_.timestamp
+                             ? timeres_.encode_timestamp(*options_.timestamp)
+                             : encoded_timestamp{};
   auto const tb_adjust =
-      update_resolution
+      update_resolution && !set_timestamp
           ? timeres_.offset_conversion_remainder(md_.timestamp_base().value())
           : 0;
 
@@ -711,6 +727,7 @@ void metadata_builder_<LoggerPolicy>::update_inodes() {
 
     if (set_timestamp) {
       inode.mtime_offset() = 0;
+      inode.mtime_subsec() = 0;
     } else if (update_resolution) {
       inode.mtime_offset() =
           timeres_.convert_offset(inode.mtime_offset().value() + tb_adjust);
@@ -721,6 +738,8 @@ void metadata_builder_<LoggerPolicy>::update_inodes() {
     if (set_timestamp || remove_atime_ctime) {
       inode.atime_offset() = 0;
       inode.ctime_offset() = 0;
+      inode.atime_subsec() = 0;
+      inode.ctime_subsec() = 0;
     } else if (update_resolution) {
       inode.atime_offset() =
           timeres_.convert_offset(inode.atime_offset().value() + tb_adjust);
@@ -744,10 +763,11 @@ void metadata_builder_<LoggerPolicy>::update_inodes() {
   }
 
   if (set_timestamp) {
-    md_.timestamp_base() = timeres_.convert_offset(*options_.timestamp);
+    set_timestamp_base(timestamp);
   } else if (update_resolution) {
-    md_.timestamp_base() =
-        timeres_.convert_offset(md_.timestamp_base().value());
+    set_timestamp_base(
+        {timeres_.convert_offset(md_.timestamp_base().value()),
+         timeres_.convert_subsec(md_.timestamp_base_subsec().value_or(0))});
   }
 }
 
@@ -1424,6 +1444,7 @@ void metadata_builder_<LoggerPolicy>::upgrade_from_pre_v2_2() {
   newmd.names().copy_from(md_.names());
   newmd.symlinks().copy_from(md_.symlinks());
   newmd.timestamp_base().copy_from(md_.timestamp_base());
+  newmd.timestamp_base_subsec().copy_from(md_.timestamp_base_subsec());
   newmd.block_size().copy_from(md_.block_size());
   newmd.total_fs_size().copy_from(md_.total_fs_size());
   newmd.devices_v1().copy_from(md_.devices_v1());

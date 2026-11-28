@@ -133,8 +133,12 @@ auto global_entry_data::get_symlinks() const -> std::vector<std::string> {
 
 void global_entry_data::update_index() { sort_and_index_map(symlinks_); }
 
-uint64_t global_entry_data::get_timestamp_base() const {
-  return options_.timestamp ? *options_.timestamp : timestamp_base_;
+encoded_timestamp global_entry_data::get_timestamp_base(
+    time_resolution_converter const& timeres) const {
+  if (options_.timestamp) {
+    return timeres.encode_timestamp(*options_.timestamp);
+  }
+  return {timeres.convert_offset(timestamp_base_), 0};
 }
 
 void global_entry_data::pack_inode_stat(

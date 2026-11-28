@@ -476,7 +476,7 @@ TEST(input_entry_reader, jsonl_streaming_and_metadata) {
 {"type":"block","path":"dev/loop0","major":7,"minor":0}
 {"type":"fifo","path":"a fifo"}
 {"type":"socket","path":"a socket"}
-{"type":"dir","path":"root-time","mtime":1762941600}
+{"type":"dir","path":"root-time","mtime":1762941600,"atime":"1762941600.123456789"}
 )"};
   auto reader = writer::input_entry_reader_factory::create("jsonl", lgr, *os,
                                                            &list, "/staging");
@@ -548,6 +548,8 @@ TEST(input_entry_reader, jsonl_streaming_and_metadata) {
   ASSERT_TRUE(final);
   EXPECT_EQ((file_stat::timespec_type{1762941600, 0}),
             final->spec->attributes.mtime);
+  EXPECT_EQ((file_stat::timespec_type{1762941600, 123456789}),
+            final->spec->attributes.atime);
   EXPECT_FALSE(reader->next());
   EXPECT_EQ(0, reader->error_count());
 }

@@ -24,14 +24,24 @@
 #pragma once
 
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <optional>
 
-namespace dwarfs::writer::internal {
+namespace dwarfs {
+
+struct parsed_timestamp;
+
+namespace writer::internal {
 
 struct time_conversion_factors {
   std::optional<uint32_t> sec;
   std::optional<uint32_t> nsec;
+};
+
+struct encoded_timestamp {
+  uint64_t seconds;
+  uint64_t subsecond;
 };
 
 class time_resolution_converter {
@@ -39,7 +49,10 @@ class time_resolution_converter {
   explicit time_resolution_converter(
       std::optional<std::chrono::nanoseconds> resolution);
   time_resolution_converter(std::optional<std::chrono::nanoseconds> resolution,
-                            time_conversion_factors const& old_conv);
+                            time_conversion_factors const& old_conv,
+                            bool replace_timestamps = false);
+
+  encoded_timestamp encode_timestamp(parsed_timestamp const& ts) const;
 
   bool requires_conversion() const;
 
@@ -74,4 +87,5 @@ class time_resolution_converter {
   time_conversion_factors const new_conv_;
 };
 
-} // namespace dwarfs::writer::internal
+} // namespace writer::internal
+} // namespace dwarfs

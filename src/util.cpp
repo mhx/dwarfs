@@ -39,6 +39,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <locale>
 #include <mutex>
 #include <optional>
@@ -741,6 +742,70 @@ std::chrono::nanoseconds parse_time_with_unit(std::string const& str) {
 
 namespace {
 
+std::optional<std::chrono::nanoseconds>
+parse_timestamp_fraction(std::string_view str) {
+  if (str.empty() || str.size() > 9) {
+    return std::nullopt;
+  }
+
+  uint32_t ns{0};
+  auto const [end, ec] =
+      std::from_chars(str.data(), str.data() + str.size(), ns);
+
+  if (ec != std::errc{} || end != str.data() + str.size()) {
+    return std::nullopt;
+  }
+
+  for (auto n = str.size(); n < 9; ++n) {
+    ns *= 10;
+  }
+
+  return std::chrono::nanoseconds{ns};
+}
+
+std::optional<parsed_timestamp> try_parse_epoch(std::string_view str) {
+  using namespace std::chrono;
+
+  auto const dot = str.find('.');
+  auto const whole = str.substr(0, dot);
+
+  if (whole.empty()) {
+    return std::nullopt;
+  }
+
+  int64_t sec{0};
+  auto const [end, ec] =
+      std::from_chars(whole.data(), whole.data() + whole.size(), sec);
+
+  if (end != whole.data() + whole.size() || ec == std::errc::invalid_argument) {
+    return std::nullopt;
+  }
+
+  nanoseconds fraction{};
+
+  if (dot != std::string_view::npos) {
+    auto const ns = parse_timestamp_fraction(str.substr(dot + 1));
+    if (!ns) {
+      return std::nullopt;
+    }
+    fraction = *ns;
+  }
+
+  if (ec == std::errc::result_out_of_range) {
+    DWARFS_THROW(runtime_error, "timestamp seconds out of range");
+  }
+
+  if (whole.front() == '-' && fraction != nanoseconds{0}) {
+    if (sec == std::numeric_limits<int64_t>::min()) {
+      DWARFS_THROW(runtime_error, "timestamp seconds out of range");
+    }
+    --sec;
+    fraction = seconds{1} - fraction;
+  }
+
+  return parsed_timestamp{seconds{sec}, fraction};
+}
+
 std::optional<parsed_timestamp> try_parse_time_point(std::string_view str) {
   using namespace std::chrono;
 
@@ -834,22 +899,12 @@ std::optional<parsed_timestamp> try_parse_time_point(std::string_view str) {
       whole += seconds{sec};
 
       if (consume('.')) {
-        if (str.empty() || str.size() > 9) {
+        auto const ns = parse_timestamp_fraction(str);
+        if (!ns) {
           return std::nullopt;
         }
-
-        auto n = str.size();
-        auto ns = read_digits(n);
-
-        if (ns < 0) {
-          return std::nullopt;
-        }
-
-        for (; n < 9; ++n) {
-          ns *= 10;
-        }
-
-        fraction = nanoseconds{ns};
+        fraction = *ns;
+        str = {};
       }
     }
   }
@@ -864,6 +919,10 @@ std::optional<parsed_timestamp> try_parse_time_point(std::string_view str) {
 } // namespace
 
 parsed_timestamp parse_time_point(std::string const& str) {
+  if (auto tp = try_parse_epoch(str)) {
+    return *tp;
+  }
+
   if (auto tp = try_parse_time_point(str)) {
     return *tp;
   }
