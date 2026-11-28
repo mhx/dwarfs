@@ -1599,10 +1599,16 @@ TEST(tools_test, mkdwarfs_invalid_utf8_filename) {
   fs::copy_file(valid, invalid1);
   auto output1 = td / "test1.dwarfs";
 
+  tool_helper mkdwarfs{tool_type::mkdwarfs};
+  tool_helper dwarfsextract{tool_type::dwarfsextract};
+
+  GTEST_REQUIRES_HELPER(mkdwarfs);
+  GTEST_REQUIRES_HELPER(dwarfsextract);
+
   {
     auto [out, err, ec] =
-        subprocess::run(DWARFS_ARG_EMULATOR_ mkdwarfs_bin, "-i", input.string(),
-                        "-o", output1.string());
+        subprocess::run(DWARFS_ARG_EMULATOR_ mkdwarfs.path(), mkdwarfs.args(),
+                        "-i", input.string(), "-o", output1.string());
     EXPECT_EQ(2, ec);
     EXPECT_THAT(err, ::testing::HasSubstr("storing as \"invalid\ufffd.txt\""));
   }
@@ -1613,8 +1619,8 @@ TEST(tools_test, mkdwarfs_invalid_utf8_filename) {
 
   {
     auto [out, err, ec] =
-        subprocess::run(DWARFS_ARG_EMULATOR_ mkdwarfs_bin, "-i", input.string(),
-                        "-o", output2.string());
+        subprocess::run(DWARFS_ARG_EMULATOR_ mkdwarfs.path(), mkdwarfs.args(),
+                        "-i", input.string(), "-o", output2.string());
     EXPECT_EQ(2, ec);
     EXPECT_THAT(err, ::testing::HasSubstr("storing as \"invalid\ufffd.txt\""));
     EXPECT_THAT(
@@ -1625,17 +1631,17 @@ TEST(tools_test, mkdwarfs_invalid_utf8_filename) {
 
   auto ext1 = td / "ext1";
   ASSERT_TRUE(fs::create_directory(ext1));
-  EXPECT_TRUE(subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsextract_bin,
-                                    "-i", output1.string(), "-o",
-                                    ext1.string()));
+  EXPECT_TRUE(subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsextract.path(),
+                                    dwarfsextract.args(), "-i",
+                                    output1.string(), "-o", ext1.string()));
   EXPECT_TRUE(fs::exists(ext1 / "valid.txt"));
   EXPECT_TRUE(fs::exists(ext1 / L"invalid\ufffd.txt"));
 
   auto ext2 = td / "ext2";
   ASSERT_TRUE(fs::create_directory(ext2));
-  EXPECT_TRUE(subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsextract_bin,
-                                    "-i", output2.string(), "-o",
-                                    ext2.string()));
+  EXPECT_TRUE(subprocess::check_run(DWARFS_ARG_EMULATOR_ dwarfsextract.path(),
+                                    dwarfsextract.args(), "-i",
+                                    output2.string(), "-o", ext2.string()));
   EXPECT_TRUE(fs::exists(ext2 / "valid.txt"));
   EXPECT_TRUE(fs::exists(ext2 / L"invalid\ufffd.txt"));
 }
