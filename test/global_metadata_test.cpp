@@ -39,6 +39,7 @@
 #include <dwarfs/internal/string_table.h>
 #include <dwarfs/reader/metadata_options.h>
 
+#include <dwarfs/reader/internal/metadata_analyzer.h>
 #include <dwarfs/reader/internal/metadata_types.h>
 #include <dwarfs/reader/internal/metadata_v2.h>
 #include <dwarfs/writer/internal/metadata_freezer.h>
@@ -855,6 +856,27 @@ TEST_F(global_metadata_test, check_options_subsecond_resolution) {
     auto raw = make_valid_metadata();
     raw.options()->subsecond_resolution_nsec_multiplier() = 1'000'000;
     EXPECT_NO_THROW(check(raw));
+  }
+}
+
+TEST(generated_metadata_packed_vectors, analyzer_field_details) {
+  auto raw = make_valid_metadata();
+  raw.inodes()->at(0).mtime_subsec() = 7;
+  raw.inodes()->at(1).atime_subsec() = 3;
+  auto meta = freeze(raw);
+  std::span<uint8_t const> data(meta.getPosition().start,
+                                frozenSize(raw) + LayoutRoot::kPaddingBytes);
+  metadata_analyzer analyzer(meta, data);
+  for (bool verbose : {false, true}) {
+    std::ostringstream os;
+    analyzer.print_frozen(os, verbose);
+    EXPECT_THAT(
+        os.str(),
+        testing::AllOf(testing::HasSubstr("mtime_subsec [3]"),
+                       testing::HasSubstr("atime_subsec [2]"),
+                       testing::HasSubstr("dir_entries"),
+                       testing::Not(testing::HasSubstr("ctime_subsec [")),
+                       testing::Not(testing::HasSubstr("category_names"))));
   }
 }
 

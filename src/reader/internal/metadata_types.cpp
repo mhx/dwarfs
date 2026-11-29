@@ -83,11 +83,7 @@ bool dir_has_self_entry(global_metadata::Meta const& meta) {
     return true;
   }
 
-  auto layout = meta.findFirstOfType<
-      std::unique_ptr<frozen::Layout<thrift::metadata::metadata>>>();
-  return (*layout)
-             ->directoriesField.layout.itemField.layout.self_entryField.layout
-             .bits > 0;
+  return meta.directories().itemLayout().self_entry_layout().bits > 0;
 }
 
 std::optional<global_metadata::bundled_directories_view>
@@ -233,18 +229,9 @@ unpack_directories(logger& lgr, global_metadata::Meta const& meta) {
     return v;
   }();
 
-  auto l_old = meta.findFirstOfType<
-      std::unique_ptr<frozen::Layout<thrift::metadata::metadata>>>();
-  auto bits_per_dir_old =
-      (*l_old)->directoriesField.layout.itemField.layout.bits;
-  auto l_new = view.findFirstOfType<std::unique_ptr<
-      frozen::Layout<thrift::metadata::metadata::directories_member_type>>>();
-  auto bits_per_dir_new = (*l_new)->itemField.layout.bits;
-
   td << "unpacked directories table with " << directories.size() << " entries ("
-     << size_with_unit((bits_per_dir_old * directories.size() + 7) / 8)
-     << " -> "
-     << size_with_unit((bits_per_dir_new * directories.size() + 7) / 8) << ")";
+     << size_with_unit(metadir.itemDataSize()) << " -> "
+     << size_with_unit(view.itemDataSize()) << ")";
 
   return view;
 }
