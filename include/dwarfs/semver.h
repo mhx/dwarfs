@@ -40,7 +40,7 @@ struct semver {
   unsigned minor;
   unsigned patch;
 
-  semver(unsigned major, unsigned minor, unsigned patch = 0)
+  constexpr semver(unsigned major, unsigned minor, unsigned patch = 0)
       : major{major}
       , minor{minor}
       , patch{patch} {}
