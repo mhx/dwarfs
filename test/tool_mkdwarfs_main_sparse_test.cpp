@@ -702,6 +702,22 @@ TEST(mkdwarfs_test, sparse_files_hardlinks_metadata) {
   }
 }
 
+TEST(mkdwarfs_test, hollow_cannot_be_used_when_recompressing) {
+  for (auto const* option : {
+           "--recompress=none",
+           "--recompress=all",
+           "--rebuild-metadata",
+           "--change-block-size",
+       }) {
+    SCOPED_TRACE(option);
+    auto t = mkdwarfs_tester::create_empty();
+    EXPECT_EQ(1, t.run({"-i", "image.dwarfs", "-o", "out.dwarfs", option,
+                        "--hollow"}));
+    EXPECT_THAT(t.err(),
+                HasSubstr("--hollow cannot be used when recompressing"));
+  }
+}
+
 TEST(mkdwarfs_test, hollow_filesystem) {
   mkdwarfs_tester t;
   ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "--hollow"})) << t.err();

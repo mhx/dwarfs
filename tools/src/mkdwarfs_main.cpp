@@ -886,6 +886,11 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   bool const recompress =
       opts.contains("recompress") || rebuild_metadata || change_block_size;
 
+  if (recompress && options.hollow_filesystem) {
+    iol.err << "error: --hollow cannot be used when recompressing\n";
+    return 1;
+  }
+
   if (recompress && !source_path_strs.empty()) {
     iol.err << "error: positional sources cannot be used when recompressing\n";
     return 1;

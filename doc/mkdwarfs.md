@@ -546,9 +546,9 @@ Most other options are concerned with compression tuning:
   system, it will behave just as if all files were actually present, but
   the data will be read as zeros. This can be useful if you want a somewhat
   realistic representation of a file system, but you don't actually care
-  about the file contents. This does not work with `--no-sparse-files`.
-  You may want to set `--no-dedupe` and `--order=none` when using this
-  option to speed up the build process.
+  about the file contents. This does not work with `--no-sparse-files` or
+  when rewriting an existing image. You may want to set `--no-dedupe` and
+  `--order=none` when using this option to speed up the build process.
 
 - `--reproducible`:
   Enable the settings for producing bit-identical filesystem images. This
