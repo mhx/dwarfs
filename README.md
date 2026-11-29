@@ -400,17 +400,22 @@ fine on Linux distributions from 2007.
 ### Universal Binaries
 
 In addition to the binary tarballs, there's a **universal binary**
-available for each architecture. These universal binaries contain *all*
-tools (`mkdwarfs`, `dwarfsck`, `dwarfsextract` and the `dwarfs` fuse3
-driver) in a single executable. These executables are self-extracting
-and use either a [custom self-extractor](sfx/stub.c) or
-[upx](https://github.com/upx/upx). They are generally optimized to
-provide the best performance in the smallest possible binary and are much
-smaller than the individual tools combined. However, this also means the
-binaries need to be decompressed each time they are run, which can add
-significant overhead. If that is an issue, you can either stick to the
-"classic" individual binaries or you can decompress the universal binary.
-For upx-compressed binaries, you can use:
+available for each architecture. The standard universal binary contains
+`mkdwarfs`, `dwarfsck`, `dwarfsextract` and the `dwarfs` fuse3 driver
+in a single executable. On Linux, there are also two smaller variants:
+`dwarfs-universal-small`, which contains the same tools with fewer
+features, and `dwarfs-fuse-extract`, which contains only `dwarfsextract`
+and the `dwarfs` fuse3 driver, with a reduced feature set.
+
+These executables are self-extracting and use either a
+[custom self-extractor](sfx/stub.c) or [upx](https://github.com/upx/upx).
+They are generally optimized to provide the best performance in the
+smallest possible binary and are much smaller than the individual tools
+combined. However, this also means the binaries need to be decompressed
+each time they are run, which can add significant overhead. If that is
+an issue, you can either stick to the "classic" individual binaries or
+you can decompress the universal binary. For upx-compressed binaries,
+you can use:
 
 ```
 $ upx -d dwarfs-universal-0.7.0-Linux-aarch64
@@ -457,6 +462,70 @@ Windows binary depends on the `winfsp-x64.dll` from the
 universal binary, the DLL is loaded lazily, so you can still use all
 other tools without the DLL.
 See the [Windows Support](#windows-support) section for more details.
+
+The following tables compare the features of the pre-built Linux release
+binaries. "Individual" refers to the binaries in the binary tarball,
+"Universal" to `dwarfs-universal`, "Small" to `dwarfs-universal-small`,
+and "Fuse-extract" to `dwarfs-fuse-extract`. The UPX versions have the
+same feature set as the binaries using the custom self-extractor.
+
+**Tools**
+
+| Tool                     | Individual | Universal | Small | Fuse-extract |
+|--------------------------|:----------:|:---------:|:-----:|:------------:|
+| `mkdwarfs`               | ✅         | ✅        | ✅    | ❌           |
+| `dwarfsck`               | ✅         | ✅        | ✅    | ❌           |
+| `dwarfsextract`          | ✅         | ✅        | ✅    | ✅           |
+| `dwarfs` (fuse3 driver)  | ✅         | ✅        | ✅    | ✅           |
+| `dwarfs2` (fuse2 driver) | ✅ [^ub1]  | ❌        | ❌    | ❌           |
+| `pxattr`                 | ✅         | ❌        | ❌    | ❌           |
+
+[^ub1]: The fuse2 driver is not available on loongarch64.
+
+**Compression algorithms**
+
+The table below covers both compression and decompression, except for
+the fuse-extract binary, which only supports decompression.
+When creating a file system, make sure to use only compression algorithms
+supported by the binaries that will be used to read it.
+
+| Compression algorithm   | Individual | Universal | Small | Fuse-extract |
+|-------------------------|:----------:|:---------:|:-----:|:------------:|
+| `null` (no compression) | ✅         | ✅        | ✅    | ✅           |
+| `zstd`                  | ✅         | ✅        | ✅    | ✅           |
+| `lzma`                  | ✅         | ✅        | ✅    | ✅           |
+| `lz4` / `lz4hc`         | ✅         | ✅        | ✅    | ❌           |
+| `flac`                  | ✅         | ✅        | ✅    | ❌           |
+| `ricepp`                | ✅         | ✅        | ✅    | ❌           |
+| `brotli`                | ✅         | ✅        | ❌    | ❌           |
+| `zxc` (experimental)    | ✅         | ❌        | ❌    | ❌           |
+
+**Other features**
+
+| Feature                           | Individual | Universal | Small | Fuse-extract |
+|-----------------------------------|:----------:|:---------:|:-----:|:------------:|
+| libmagic file categorization      | ✅         | ✅        | ❌    | N/A          |
+| Extraction to archive formats     | ✅         | ✅        | ✅    | ❌           |
+| Built-in manual pages (`--man`)   | ✅         | ✅        | ✅    | ❌           |
+| Performance monitoring            | ✅         | ✅        | ❌    | ❌           |
+| Debug and trace logging           | ✅         | ✅        | ❌    | ❌           |
+| jemalloc statistics and profiling | ✅         | ✅        | ❌    | ❌           |
+
+All variants support direct extraction to disk. All variants use jemalloc and
+allow jemalloc to be configured via the `MALLOC_CONF` environment variable.
+
+**Cryptographic library**
+
+The choice of cryptographic library depends on the architecture and may
+affect the set of available hash algorithms. LibreSSL is used primarily for
+its smaller size in the universal binaries, while OpenSSL can be slightly
+faster.
+
+| Architecture       | Individual | Universal | Small    | Fuse-extract |
+|--------------------|:----------:|:---------:|:--------:|:------------:|
+| Most architectures | OpenSSL    | LibreSSL  | LibreSSL | LibreSSL     |
+| riscv64            | LibreSSL   | LibreSSL  | LibreSSL | LibreSSL     |
+| s390x              | OpenSSL    | OpenSSL   | OpenSSL  | OpenSSL      |
 
 ### Dependencies
 
