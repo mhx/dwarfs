@@ -203,7 +203,7 @@ class zxc_block_decompressor final : public block_decompressor_base {
     if (rv < 0) {
       fail(rv, 0);
     }
-    if (static_cast<size_t>(rv) != uncompressed_size_) {
+    if (std::cmp_not_equal(rv, uncompressed_size_)) {
       fail(ZXC_ERROR_CORRUPT_DATA, 0);
     }
   }
