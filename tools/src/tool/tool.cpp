@@ -153,6 +153,16 @@ void add_common_options(cli::options& opts, logger_options& logopts,
   opts.flag("help,h", common.help, "output help message and exit");
 }
 
+void warn_if_hollow(logger& lgr, std::optional<bool> hollow) {
+  LOG_PROXY(debug_logger_policy, lgr);
+
+  if (!hollow) {
+    LOG_WARN << "using a possibly hollow filesystem image";
+  } else if (*hollow) {
+    LOG_WARN << "using a hollow filesystem image";
+  }
+}
+
 #ifdef DWARFS_BUILTIN_MANPAGE
 void show_manpage(manpage::document doc, iolayer const& iol) {
   bool is_tty = iol.term->is_tty(iol.out);

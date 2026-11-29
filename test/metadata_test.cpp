@@ -174,6 +174,9 @@ TEST_F(metadata_test, basic) {
   auto thawed1 = *fs.thawed_metadata();
   auto unpacked1 = *fs.unpacked_metadata();
 
+  EXPECT_EQ(std::optional<bool>{false}, fs.is_hollow());
+  EXPECT_EQ(std::optional<bool>{false}, unpacked1.hollow().to_optional());
+
   ASSERT_TRUE(unpacked1.initial_dwarfs_version().has_value());
   EXPECT_EQ(unpacked1.initial_dwarfs_version(), unpacked1.dwarfs_version());
 
@@ -186,6 +189,7 @@ TEST_F(metadata_test, basic) {
         lgr, unpacked1, fsopts.get(), fs,
         {.plain_names_table = true, .no_create_timestamp = true});
     reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(), {});
+    EXPECT_EQ(std::optional<bool>{false}, mv2.is_hollow());
     using utils = reader::internal::metadata_v2_utils;
 
     auto thawed2 = *utils(mv2).thaw();

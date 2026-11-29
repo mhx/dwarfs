@@ -42,6 +42,7 @@
 namespace dwarfs {
 
 struct logger_options;
+class logger;
 class library_dependencies;
 
 namespace cli {
@@ -71,6 +72,8 @@ tool_header(std::string_view tool_name, extra_deps_fn const& extra_deps) {
 
 void add_common_options(cli::options& opts, logger_options& logopts,
                         common_cli_options& common);
+
+void warn_if_hollow(logger& lgr, std::optional<bool> hollow);
 
 #ifdef DWARFS_BUILTIN_MANPAGE
 void show_manpage(manpage::document doc, iolayer const& iol);

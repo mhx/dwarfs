@@ -130,6 +130,7 @@ class file_reader_backend : public filesystem_v2_lite::impl_lite {
   file_size_t image_size() const override { unexpected_call(); }
   bool has_symlinks() const override { unexpected_call(); }
   bool has_sparse_files() const override { unexpected_call(); }
+  std::optional<bool> is_hollow() const override { unexpected_call(); }
   nlohmann::json get_inode_info(inode_view, size_t) const override {
     unexpected_call();
   }

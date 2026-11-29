@@ -21,6 +21,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <dwarfs/file_util.h>
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/string.h>
 #include <dwarfs/util.h>
@@ -355,6 +356,28 @@ build_test_image(std::vector<std::string> extra_args,
   if (t.run(args) != 0) {
     throw std::runtime_error("failed to build test image:\n" + t.err());
   }
+  return t.out();
+}
+
+std::string build_all_hole_test_image(std::optional<bool> hollow) {
+  if (!hollow) {
+    return read_file(test_dir / "compat" / "sparse-holes-v0.15.3.dwarfs");
+  }
+
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_file("/sparse", {{extent_kind::hole, 10'000}});
+  t.os->add_symlink("/link", "sparse");
+  std::vector<std::string> args{"-i", "/", "-o", "-", "-l1"};
+
+  if (*hollow) {
+    args.push_back("--hollow");
+  }
+
+  if (t.run(args) != 0) {
+    throw std::runtime_error("failed to build all-hole image:\n" + t.err());
+  }
+
   return t.out();
 }
 

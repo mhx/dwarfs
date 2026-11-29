@@ -75,6 +75,36 @@ std::map<std::string, std::string> parse_checksums(std::string_view out) {
 
 } // namespace
 
+TEST(dwarfsck_test, hollow_filesystem) {
+  for (auto const hollow : {
+           std::optional<bool>{false},
+           std::optional<bool>{true},
+           std::optional<bool>{},
+       }) {
+    SCOPED_TRACE(fmt::format("hollow={}", hollow ? (*hollow ? "true" : "false")
+                                                 : "nullopt"));
+
+    auto const image = build_all_hole_test_image(hollow);
+    {
+      auto t = dwarfsck_tester::create_with_image(image);
+      ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-d1"})) << t.err();
+      auto const* text = hollow ? (*hollow ? "yes" : "no") : "unknown";
+      EXPECT_THAT(t.out(),
+                  ::testing::HasSubstr(std::string("hollow filesystem: ") +
+                                       text + "\n"));
+    }
+    {
+      auto t = dwarfsck_tester::create_with_image(image);
+      ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-j", "-d1"}))
+          << t.err();
+      auto const info = nlohmann::json::parse(t.out());
+      ASSERT_TRUE(info.contains("hollow"));
+      EXPECT_EQ(hollow ? nlohmann::json(*hollow) : nlohmann::json(nullptr),
+                info["hollow"]);
+    }
+  }
+}
+
 TEST(dwarfsck_test, initial_dwarfs_version) {
   auto const image = build_test_image({"--no-history"});
   std::string version;

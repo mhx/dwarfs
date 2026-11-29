@@ -167,6 +167,8 @@ class metadata_v2 {
 
   bool has_sparse_files() const { return impl_->has_sparse_files(); }
 
+  std::optional<bool> is_hollow() const { return impl_->is_hollow(); }
+
   nlohmann::json get_inode_info(inode_view iv, size_t max_chunks) const {
     return impl_->get_inode_info(std::move(iv), max_chunks);
   }
@@ -235,6 +237,7 @@ class metadata_v2 {
     virtual bool has_symlinks() const = 0;
 
     virtual bool has_sparse_files() const = 0;
+    virtual std::optional<bool> is_hollow() const = 0;
 
     virtual nlohmann::json
     get_inode_info(inode_view iv, size_t max_chunks) const = 0;

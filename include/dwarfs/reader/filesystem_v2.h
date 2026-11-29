@@ -321,6 +321,8 @@ class filesystem_v2_lite {
 
   bool has_sparse_files() const { return lite_->has_sparse_files(); }
 
+  std::optional<bool> is_hollow() const { return lite_->is_hollow(); }
+
   nlohmann::json get_inode_info(inode_view entry) const {
     return get_inode_info(std::move(entry), std::numeric_limits<size_t>::max());
   }
@@ -381,6 +383,7 @@ class filesystem_v2_lite {
     virtual file_size_t image_size() const = 0;
     virtual bool has_symlinks() const = 0;
     virtual bool has_sparse_files() const = 0;
+    virtual std::optional<bool> is_hollow() const = 0;
     virtual nlohmann::json
     get_inode_info(inode_view entry, size_t max_chunks) const = 0;
     virtual void cache_blocks_by_category(std::string_view category) const = 0;

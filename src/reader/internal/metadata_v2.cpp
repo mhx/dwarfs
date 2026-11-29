@@ -390,6 +390,22 @@ class metadata_v2_data {
 
   bool has_sparse_files() const { return meta_.hole_block_index().has_value(); }
 
+  std::optional<bool> is_hollow() const {
+    if (auto const hollow = meta_.hollow()) {
+      return *hollow;
+    }
+
+    // Absence of the hole block index indicates a non-hollow legacy image.
+    // A non-zero hole block index indicates the presence of data blocks,
+    // so the image is not hollow.
+    if (auto const hole_ix = meta_.hole_block_index();
+        !hole_ix || *hole_ix != 0) {
+      return false;
+    }
+
+    return std::nullopt;
+  }
+
   std::optional<inode_view> get_entry(int inode) const {
     inode -= inode_offset_;
     std::optional<inode_view> rv;
@@ -1743,6 +1759,12 @@ metadata_v2_data::info_as_json(fsinfo_options const& opts,
     info["source_system"] = nullptr;
   }
 
+  if (auto const hollow = is_hollow()) {
+    info["hollow"] = *hollow;
+  } else {
+    info["hollow"] = nullptr;
+  }
+
   if (auto features = meta_.features(); features) {
     info["features"] = *features;
   }
@@ -1931,6 +1953,10 @@ void metadata_v2_data::dump(
   } else {
     os << "source system: unknown\n";
   }
+
+  auto const hollow = is_hollow();
+  os << "hollow filesystem: " << (hollow ? (*hollow ? "yes" : "no") : "unknown")
+     << "\n";
 
   if (auto features = meta_.features(); features && !features->empty()) {
     os << "features: " << fmt::format("{}", fmt::join(*features, ", ")) << "\n";
@@ -2836,6 +2862,7 @@ class metadata_ final : public metadata_v2::impl {
   bool has_symlinks() const override { return data_.has_symlinks(); }
 
   bool has_sparse_files() const override { return data_.has_sparse_files(); }
+  std::optional<bool> is_hollow() const override { return data_.is_hollow(); }
 
   nlohmann::json
   get_inode_info(inode_view iv, size_t max_chunks) const override {

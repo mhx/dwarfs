@@ -180,6 +180,8 @@ std::string
 build_test_image(std::vector<std::string> extra_args = {},
                  std::map<std::string, std::string> const& extra_files = {});
 
+std::string build_all_hole_test_image(std::optional<bool> hollow);
+
 class dwarfsck_tester : public tester_common {
  public:
   dwarfsck_tester();

@@ -89,6 +89,41 @@ void read_archive_paths(std::string_view data, std::set<std::string>& paths) {
 } // namespace
 
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+TEST(dwarfsextract_test, hollow_filesystem) {
+  for (auto const hollow : {
+           std::optional<bool>{false},
+           std::optional<bool>{true},
+           std::optional<bool>{},
+       }) {
+    SCOPED_TRACE(fmt::format("hollow={}", hollow ? (*hollow ? "true" : "false")
+                                                 : "nullopt"));
+
+    auto t = dwarfsextract_tester::create_with_image(
+        build_all_hole_test_image(hollow));
+
+    std::vector<std::string> args{"-i", "image.dwarfs", "-f", "mtree"};
+
+    // The legacy image has enormous sparse files, filter them out to avoid
+    // processing them in the test.
+    if (!hollow) {
+      args.push_back("--pattern=does-not-exist");
+    }
+
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    if (!hollow) {
+      EXPECT_THAT(t.err(), ::testing::HasSubstr(
+                               "using a possibly hollow filesystem image"));
+    } else if (*hollow) {
+      EXPECT_THAT(t.err(),
+                  ::testing::HasSubstr("using a hollow filesystem image"));
+    } else {
+      EXPECT_THAT(t.err(), ::testing::Not(::testing::HasSubstr(
+                               "hollow filesystem image")));
+    }
+  }
+}
+
 TEST(dwarfsextract_test, mtree) {
   auto t = dwarfsextract_tester::create_with_image();
   ASSERT_EQ(0, t.run({"-i", "image.dwarfs", "-f", "mtree", "--format-options",

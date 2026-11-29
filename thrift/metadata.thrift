@@ -585,4 +585,8 @@ struct metadata {
 
    // System and ABI of the original creator, preserved across rebuilds.
   41: optional system_identification source_system
+
+   // Whether the image was created in hollow mode. Preserved across
+   // metadata rebuilds. Absence indicates a legacy image.
+  42: optional bool             hollow
 }

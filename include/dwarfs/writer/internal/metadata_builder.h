@@ -73,7 +73,7 @@ class metadata_builder {
   using dir_id_vector = container::auto_packed_int_vector<dir_id>;
 
   // Start with empty metadata
-  metadata_builder(logger& lgr, metadata_options const& options);
+  metadata_builder(logger& lgr, metadata_options const& options, bool hollow);
 
   // Start with existing metadata, upgrade if necessary
   metadata_builder(logger& lgr, thrift::metadata::metadata const& md,

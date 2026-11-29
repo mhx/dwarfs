@@ -344,7 +344,7 @@ class metadata_builder_ final : public metadata_builder::impl {
   using uid_type = file_stat::uid_type;
   using gid_type = file_stat::gid_type;
 
-  metadata_builder_(logger& lgr, metadata_options const& options)
+  metadata_builder_(logger& lgr, metadata_options const& options, bool hollow)
       : LOG_PROXY_INIT(lgr)
       , options_{options}
       , timeres_{options.time_resolution} {
@@ -352,6 +352,7 @@ class metadata_builder_ final : public metadata_builder::impl {
                  "source OS hint is only allowed when rebuilding metadata");
     md_.initial_dwarfs_version() = current_dwarfs_version();
     md_.source_system() = current_source_system();
+    md_.hollow() = hollow;
   }
 
   template <typename T>
@@ -1539,6 +1540,7 @@ void metadata_builder_<LoggerPolicy>::upgrade_from_pre_v2_2() {
   newmd.timestamp_base_subsec().copy_from(md_.timestamp_base_subsec());
   newmd.initial_dwarfs_version().copy_from(md_.initial_dwarfs_version());
   newmd.source_system().copy_from(md_.source_system());
+  newmd.hollow().copy_from(md_.hollow());
   newmd.block_size().copy_from(md_.block_size());
   newmd.total_fs_size().copy_from(md_.total_fs_size());
   newmd.devices_v1().copy_from(md_.devices_v1());
@@ -1762,9 +1764,11 @@ block_mapping::map_chunk(size_t offset, size_t size) const {
   return mapped;
 }
 
-metadata_builder::metadata_builder(logger& lgr, metadata_options const& options)
+metadata_builder::metadata_builder(logger& lgr, metadata_options const& options,
+                                   bool hollow)
     : impl_{make_unique_logging_object<impl, metadata_builder_,
-                                       default_logger_policy>(lgr, options)} {}
+                                       default_logger_policy>(lgr, options,
+                                                              hollow)} {}
 
 metadata_builder::metadata_builder(
     logger& lgr, thrift::metadata::metadata const& md,

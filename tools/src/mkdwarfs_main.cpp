@@ -1591,6 +1591,8 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       return 1;
     }
 
+    warn_if_hollow(lgr, input_filesystem->is_hollow());
+
     if (!no_check) {
       LOG_INFO << "checking input filesystem...";
 

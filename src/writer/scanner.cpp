@@ -1802,7 +1802,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
   }
 
   auto ge_data = std::make_optional<global_entry_data>(options_.metadata);
-  metadata_builder mdb(LOG_GET_LOGGER, options_.metadata);
+  metadata_builder mdb(LOG_GET_LOGGER, options_.metadata,
+                       options_.hollow_filesystem);
 
   // Ensure that we wait for all background jobs even in case of exceptions
   auto wait_for_background_jobs =

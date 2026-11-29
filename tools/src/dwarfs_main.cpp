@@ -2534,6 +2534,8 @@ void load_filesystem(dwarfs_userdata& userdata) {
   userdata.fs = reader::filesystem_v2_lite(userdata.lgr, *userdata.iol.os,
                                            fsimage, fsopts, userdata.perfmon);
 
+  warn_if_hollow(userdata.lgr, userdata.fs.is_hollow());
+
   ti << "file system initialized";
 }
 

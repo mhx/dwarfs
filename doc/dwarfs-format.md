@@ -900,6 +900,16 @@ and are not required for basic traversal:
   since v0.16.0 and preserved across metadata rebuilds. If absent in a
   legacy image, it will remain absent when rebuilding the image.
 
+- `hollow` stores whether the image was created in hollow mode, i.e.
+  without storing the original regular file contents. This flag is always
+  set (including `false`) in newly created images since v0.16.0 and is
+  preserved across metadata rebuilds. When absent, heuristics are used to
+  infer whether or not the image is hollow. The image is treated as
+  non-hollow if `hole_block_index` is absent (i.e. there are no sparse
+  files at all) or non-zero (i.e. there are any non-sparse files). If the
+  hole block index is zero, all regular file data is represented by holes,
+  so hollow-ness cannot be determined.
+
 - `preferred_path_separator` stores the path separator character code
   of the original file system (e.g. `/` or `\`), allowing tools to
   faithfully reproduce paths on extraction.

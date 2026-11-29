@@ -723,6 +723,7 @@ TEST(mkdwarfs_test, hollow_filesystem) {
   ASSERT_EQ(0, t.run({"-i", "/", "-o", "-", "--hollow"})) << t.err();
 
   auto fs = t.fs_from_stdout();
+  EXPECT_EQ(std::optional<bool>{true}, fs.is_hollow());
 
   auto ipsum = fs.find("/somedir/ipsum.py");
   ASSERT_TRUE(ipsum);
@@ -737,6 +738,133 @@ TEST(mkdwarfs_test, hollow_filesystem) {
   EXPECT_TRUE(empty->inode().is_regular_file());
   EXPECT_EQ(0, fs.getattr(empty->inode()).size());
   EXPECT_TRUE(fs.read_string(fs.open(empty->inode())).empty());
+}
+
+TEST(mkdwarfs_test, all_hole_filesystem_identification) {
+  for (auto const hollow : {
+           std::optional<bool>{false},
+           std::optional<bool>{true},
+           std::optional<bool>{},
+       }) {
+    SCOPED_TRACE(fmt::format("hollow={}", hollow ? (*hollow ? "true" : "false")
+                                                 : "nullopt"));
+
+    auto const image = build_all_hole_test_image(hollow);
+    auto t = mkdwarfs_tester::create_empty();
+    auto fs = t.fs_from_data(image);
+
+    EXPECT_EQ(0, fs.num_blocks());
+    EXPECT_TRUE(fs.has_sparse_files());
+    EXPECT_EQ(hollow, fs.is_hollow());
+
+    auto const info = fs.info_as_json(
+        {.features = {reader::fsinfo_feature::metadata_summary,
+                      reader::fsinfo_feature::metadata_full_dump}});
+
+    if (hollow) {
+      EXPECT_GT(info["original_allocated_filesystem_size"].get<uint64_t>(), 0);
+    }
+
+    ASSERT_TRUE(info.contains("hollow"));
+    EXPECT_EQ(hollow ? nlohmann::json(*hollow) : nlohmann::json(nullptr),
+              info["hollow"]);
+
+    auto const& raw = info["full_metadata"];
+    EXPECT_EQ(hollow.has_value(), raw.contains("hollow"));
+
+    if (hollow) {
+      EXPECT_EQ(*hollow, raw["hollow"]);
+    }
+
+    auto opts = default_fs_opts;
+    opts.metadata.enable_sparse_files = false;
+    auto dense_fs = t.fs_from_data(image, opts);
+    EXPECT_EQ(hollow, dense_fs.is_hollow());
+  }
+}
+
+TEST(mkdwarfs_test, hollow_without_nonempty_files) {
+  for (bool const hollow : {false, true}) {
+    SCOPED_TRACE(fmt::format("hollow={}", hollow ? "true" : "false"));
+
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    t.os->add_file("/empty", std::string{});
+    t.os->add_symlink("/link", "empty");
+
+    std::vector<std::string> args{"-i", "/", "-o", "-", "-l1"};
+
+    if (hollow) {
+      args.push_back("--hollow");
+    }
+
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    auto fs = t.fs_from_stdout();
+    EXPECT_EQ(0, fs.num_blocks());
+    EXPECT_FALSE(fs.has_sparse_files());
+    EXPECT_EQ(std::optional<bool>{hollow}, fs.is_hollow());
+  }
+}
+
+TEST(mkdwarfs_test, legacy_hollow_filesystem_identification) {
+  auto t = mkdwarfs_tester::create_empty();
+  auto fs =
+      t.fs_from_data(read_file(test_dir / "compat" / "compat-v0.5.6.dwarfs"));
+  EXPECT_EQ(std::optional<bool>{false}, fs.is_hollow());
+
+  auto sparse =
+      t.fs_from_data(read_file(test_dir / "compat" / "sparse-v0.15.3.dwarfs"));
+  EXPECT_TRUE(sparse.has_sparse_files());
+  EXPECT_GT(sparse.num_blocks(), 0);
+  EXPECT_EQ(std::optional<bool>{false}, sparse.is_hollow());
+}
+
+TEST(mkdwarfs_test, rewrite_hollow_filesystem) {
+  for (auto const hollow : {std::optional<bool>{false},
+                            std::optional<bool>{true}, std::optional<bool>{}}) {
+    SCOPED_TRACE(fmt::format("hollow={}", hollow ? (*hollow ? "true" : "false")
+                                                 : "nullopt"));
+
+    auto const image = build_all_hole_test_image(hollow);
+
+    for (auto const* option : {"--recompress=none", "--recompress=all",
+                               "--rebuild-metadata", "--change-block-size"}) {
+      SCOPED_TRACE(option);
+
+      auto t = mkdwarfs_tester::create_with_image(image);
+
+      std::vector<std::string> args{"-i", "image.dwarfs", "-o", "-", option};
+
+      if (std::string_view(option) == "--change-block-size") {
+        args.push_back("-S14");
+      }
+
+      ASSERT_EQ(0, t.run(args)) << t.err();
+
+      if (!hollow) {
+        EXPECT_THAT(t.err(),
+                    HasSubstr("using a possibly hollow filesystem image"));
+      } else if (*hollow) {
+        EXPECT_THAT(t.err(), HasSubstr("using a hollow filesystem image"));
+      } else {
+        EXPECT_THAT(t.err(), Not(HasSubstr("hollow filesystem image")));
+      }
+
+      auto fs = t.fs_from_stdout();
+      EXPECT_EQ(hollow, fs.is_hollow());
+
+      auto const info = fs.info_as_json(
+          {.features = {reader::fsinfo_feature::metadata_full_dump}});
+      auto const& raw = info["full_metadata"];
+
+      EXPECT_EQ(hollow.has_value(), raw.contains("hollow"));
+
+      if (hollow) {
+        EXPECT_EQ(*hollow, raw["hollow"]);
+      }
+    }
+  }
 }
 
 TEST(mkdwarfs_test, rebuild_with_new_large_hole_marker) {
