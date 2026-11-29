@@ -22,12 +22,17 @@
  */
 
 #include <bitset>
+#include <compare>
 #include <cstddef>
+#include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -46,6 +51,67 @@ struct widget {
   int x{0};
   void inc() { ++x; }
 };
+
+template <typename L, typename R>
+void expect_comparisons(L const& lhs, R const& rhs,
+                        std::partial_ordering expected) {
+  EXPECT_EQ(lhs == rhs, expected == 0);
+  EXPECT_EQ(rhs == lhs, expected == 0);
+  EXPECT_EQ(lhs != rhs, expected != 0);
+  EXPECT_EQ(rhs != lhs, expected != 0);
+  EXPECT_EQ(lhs < rhs, expected < 0);
+  EXPECT_EQ(rhs < lhs, expected > 0);
+  EXPECT_EQ(lhs <= rhs, expected <= 0);
+  EXPECT_EQ(rhs <= lhs, expected >= 0);
+  EXPECT_EQ(lhs > rhs, expected > 0);
+  EXPECT_EQ(rhs > lhs, expected < 0);
+  EXPECT_EQ(lhs >= rhs, expected >= 0);
+  EXPECT_EQ(rhs >= lhs, expected <= 0);
+  EXPECT_EQ(lhs <=> rhs, expected);
+  EXPECT_EQ(rhs <=> lhs, 0 <=> expected);
+}
+
+struct weakly_ordered {
+  int x;
+
+  bool operator==(weakly_ordered const&) const = default;
+  std::weak_ordering operator<=>(weakly_ordered const& other) const {
+    return x <=> other.x;
+  }
+};
+
+struct equality_only {
+  int x;
+  bool operator==(equality_only const&) const = default;
+};
+
+template <typename L, typename R>
+concept has_equality = requires(L const& lhs, R const& rhs) { lhs == rhs; };
+
+template <typename L, typename R>
+concept has_three_way = requires(L const& lhs, R const& rhs) { lhs <=> rhs; };
+
+using widget_ref = tl::field_ref<widget&>;
+using widget_opt_ref = tl::optional_field_ref<widget&, bool>;
+
+static_assert(!has_equality<widget_ref, widget_ref>);
+static_assert(!has_equality<widget_opt_ref, widget_opt_ref>);
+static_assert(!has_equality<widget_ref, widget>);
+static_assert(!has_equality<widget_opt_ref, widget>);
+static_assert(!has_equality<widget_opt_ref, std::optional<widget>>);
+static_assert(!has_three_way<widget_ref, widget_ref>);
+static_assert(!has_three_way<widget_opt_ref, widget_opt_ref>);
+static_assert(!has_three_way<widget_opt_ref, std::optional<widget>>);
+static_assert(has_equality<widget_opt_ref, std::nullopt_t>);
+static_assert(has_three_way<widget_opt_ref, std::nullopt_t>);
+
+using equality_ref = tl::field_ref<equality_only&>;
+using equality_opt_ref = tl::optional_field_ref<equality_only&, bool>;
+
+static_assert(has_equality<equality_ref, equality_ref>);
+static_assert(has_equality<equality_opt_ref, equality_opt_ref>);
+static_assert(!has_three_way<equality_ref, equality_ref>);
+static_assert(!has_three_way<equality_opt_ref, equality_opt_ref>);
 
 template <typename R>
 concept can_assign_int = requires(R r) { r = 1; };
@@ -467,4 +533,209 @@ TEST(optional_field_ref, ensure_does_not_reinitialize_when_set) {
   auto& ref = r.ensure();
   EXPECT_EQ(ref, "x");
   EXPECT_EQ(s, "x");
+}
+
+TEST(field_ref, comparisons) {
+  auto a = 7;
+  auto b = 7;
+  auto const c = 3L;
+  auto ra = tl::field_ref<int&>{a};
+  auto rb = tl::field_ref<int&>{b};
+  auto rc = tl::field_ref<long const&>{c};
+
+  EXPECT_EQ(ra, rb);
+
+  expect_comparisons(ra, rb, std::strong_ordering::equal);
+  expect_comparisons(ra, tl::field_ref<int const&>{b},
+                     std::strong_ordering::equal);
+  expect_comparisons(ra, rc, std::strong_ordering::greater);
+  expect_comparisons(ra, 7L, std::strong_ordering::equal);
+  expect_comparisons(ra, 3, std::strong_ordering::greater);
+  expect_comparisons(ra, 9, std::strong_ordering::less);
+
+  static_assert(std::same_as<decltype(ra <=> rc), std::strong_ordering>);
+}
+
+TEST(optional_field_ref, comparisons) {
+  auto a = 7;
+  auto b = 7;
+  auto const c = 3L;
+  auto bits_a = std::bitset<2>{};
+  auto bits_b = std::bitset<3>{};
+  auto ra =
+      tl::optional_field_ref<int&, std::bitset<2>::reference>{a, bits_a[0]};
+  auto rb =
+      tl::optional_field_ref<int&, std::bitset<3>::reference>{b, bits_b[0]};
+  auto rc = tl::optional_field_ref<long const&, bool>{c, true};
+  auto rd = tl::optional_field_ref<long const&, bool>{c, false};
+  auto re =
+      tl::optional_field_ref<int&, std::bitset<2>::reference>{b, bits_a[1]};
+
+  EXPECT_EQ(ra, re);
+
+  expect_comparisons(ra, rd, std::strong_ordering::equal);
+  expect_comparisons(ra, rb, std::strong_ordering::equal);
+  expect_comparisons(ra, re, std::strong_ordering::equal);
+  expect_comparisons(ra, rc, std::strong_ordering::less);
+  expect_comparisons(ra, 7, std::strong_ordering::less);
+
+  bits_a.set();
+  bits_b.set();
+
+  EXPECT_EQ(ra, re);
+  EXPECT_EQ(ra, rb);
+
+  expect_comparisons(ra, tl::optional_field_ref<int const&, bool>{b, true},
+                     std::strong_ordering::equal);
+  expect_comparisons(ra, re, std::strong_ordering::equal);
+  expect_comparisons(ra, rb, std::strong_ordering::equal);
+  expect_comparisons(ra, rc, std::strong_ordering::greater);
+  expect_comparisons(ra, rd, std::strong_ordering::greater);
+  expect_comparisons(ra, 7L, std::strong_ordering::equal);
+  expect_comparisons(ra, 3, std::strong_ordering::greater);
+  expect_comparisons(ra, 9, std::strong_ordering::less);
+
+  static_assert(std::same_as<decltype(ra <=> rc), std::strong_ordering>);
+}
+
+TEST(optional_field_ref, comparisons_with_optional_and_nullopt) {
+  auto a = 7;
+  auto bits = std::bitset<1>{};
+  auto ref =
+      tl::optional_field_ref<int&, std::bitset<1>::reference>{a, bits[0]};
+  auto required = tl::field_ref<int&>{a};
+  auto const empty = std::optional<long>{};
+  auto const smaller = std::optional<long>{3};
+  auto const equal = std::optional<long>{7};
+  auto const larger = std::optional<long>{9};
+
+  expect_comparisons(ref, std::nullopt, std::strong_ordering::equal);
+  expect_comparisons(ref, empty, std::strong_ordering::equal);
+  expect_comparisons(ref, equal, std::strong_ordering::less);
+  expect_comparisons(ref, required, std::strong_ordering::less);
+
+  bits.set();
+
+  expect_comparisons(ref, std::nullopt, std::strong_ordering::greater);
+  expect_comparisons(ref, empty, std::strong_ordering::greater);
+  expect_comparisons(ref, smaller, std::strong_ordering::greater);
+  expect_comparisons(ref, equal, std::strong_ordering::equal);
+  expect_comparisons(ref, larger, std::strong_ordering::less);
+  expect_comparisons(ref, required, std::strong_ordering::equal);
+
+  expect_comparisons(required, std::nullopt, std::strong_ordering::greater);
+  expect_comparisons(required, empty, std::strong_ordering::greater);
+  expect_comparisons(required, smaller, std::strong_ordering::greater);
+  expect_comparisons(required, equal, std::strong_ordering::equal);
+  expect_comparisons(required, larger, std::strong_ordering::less);
+}
+
+TEST(optional_field_ref, false_is_an_engaged_value) {
+  auto const value = false;
+  auto empty = tl::optional_field_ref<bool const&, bool>{value, false};
+  auto ref = tl::optional_field_ref<bool const&, bool>{value, true};
+  expect_comparisons(empty, ref, std::strong_ordering::less);
+  expect_comparisons(ref, false, std::strong_ordering::equal);
+  expect_comparisons(ref, std::optional<bool>{false},
+                     std::strong_ordering::equal);
+  expect_comparisons(ref, std::nullopt, std::strong_ordering::greater);
+}
+
+TEST(field_ref, string_comparisons) {
+  auto s = std::string{"hello"};
+  auto ref = tl::field_ref<std::string&>{s};
+  auto opt = tl::optional_field_ref<std::string&, bool>{s, true};
+  auto const other = std::optional<std::string>{"hello"};
+
+  expect_comparisons(ref, "hello", std::strong_ordering::equal);
+  expect_comparisons(ref, std::string_view{"hell"},
+                     std::strong_ordering::greater);
+  expect_comparisons(opt, "hello", std::strong_ordering::equal);
+  expect_comparisons(opt, std::string_view{"hell"},
+                     std::strong_ordering::greater);
+  expect_comparisons(opt, other, std::strong_ordering::equal);
+  expect_comparisons(opt, ref, std::strong_ordering::equal);
+}
+
+TEST(field_ref, floating_point_comparisons_preserve_partial_ordering) {
+  auto const nan = std::numeric_limits<double>::quiet_NaN();
+  auto const value = 2.0;
+  auto ref = tl::field_ref<double const&>{nan};
+  auto other = tl::field_ref<double const&>{value};
+  auto opt = tl::optional_field_ref<double const&, bool>{nan, true};
+  auto empty = tl::optional_field_ref<double const&, bool>{value, false};
+
+  static_assert(std::same_as<decltype(ref <=> other), std::partial_ordering>);
+  static_assert(std::same_as<decltype(opt <=> value), std::partial_ordering>);
+  static_assert(std::same_as<decltype(opt <=> empty), std::partial_ordering>);
+  static_assert(std::same_as<decltype(opt <=> std::optional<double>{}),
+                             std::partial_ordering>);
+
+  expect_comparisons(ref, other, std::partial_ordering::unordered);
+  expect_comparisons(ref, value, std::partial_ordering::unordered);
+  expect_comparisons(opt, value, std::partial_ordering::unordered);
+  expect_comparisons(opt, other, std::partial_ordering::unordered);
+  expect_comparisons(opt, std::optional<double>{value},
+                     std::partial_ordering::unordered);
+  expect_comparisons(opt, empty, std::partial_ordering::greater);
+  expect_comparisons(empty, value, std::partial_ordering::less);
+  expect_comparisons(empty, std::optional<double>{},
+                     std::partial_ordering::equivalent);
+}
+
+TEST(field_ref, weak_ordering_is_preserved) {
+  auto a = weakly_ordered{1};
+  auto b = weakly_ordered{2};
+  auto ra = tl::field_ref<weakly_ordered&>{a};
+  auto rb = tl::field_ref<weakly_ordered&>{b};
+  auto opt = tl::optional_field_ref<weakly_ordered&, bool>{a, true};
+  auto empty = tl::optional_field_ref<weakly_ordered&, bool>{b, false};
+
+  static_assert(std::same_as<decltype(ra <=> rb), std::weak_ordering>);
+  static_assert(std::same_as<decltype(opt <=> empty), std::weak_ordering>);
+  static_assert(std::same_as<decltype(empty <=> a), std::weak_ordering>);
+  static_assert(std::same_as<decltype(opt <=> std::optional<weakly_ordered>{}),
+                             std::weak_ordering>);
+
+  expect_comparisons(ra, rb, std::weak_ordering::less);
+  expect_comparisons(opt, b, std::weak_ordering::less);
+  expect_comparisons(opt, empty, std::weak_ordering::greater);
+  expect_comparisons(empty, a, std::weak_ordering::less);
+  expect_comparisons(opt, std::optional<weakly_ordered>{b},
+                     std::weak_ordering::less);
+}
+
+TEST(field_ref, comparisons_do_not_copy_or_move_referenced_values) {
+  auto value = std::make_unique<int>(123);
+  auto ref = tl::field_ref<std::unique_ptr<int>&&>{value};
+  auto opt = tl::optional_field_ref<std::unique_ptr<int>&&, bool>{value, true};
+  auto const other = std::optional<std::unique_ptr<int>>{};
+
+  expect_comparisons(ref, value, std::strong_ordering::equal);
+  expect_comparisons(opt, value, std::strong_ordering::equal);
+  expect_comparisons(opt, ref, std::strong_ordering::equal);
+  expect_comparisons(opt, other, std::strong_ordering::greater);
+
+  ASSERT_TRUE(value);
+  EXPECT_EQ(*value, 123);
+}
+
+TEST(field_ref, equality_does_not_require_three_way_comparison) {
+  auto a = equality_only{1};
+  auto b = equality_only{1};
+  auto ref = tl::field_ref<equality_only&>{a};
+  auto other = tl::field_ref<equality_only&>{b};
+  auto opt = tl::optional_field_ref<equality_only&, bool>{a, true};
+  auto empty = tl::optional_field_ref<equality_only&, bool>{b, false};
+
+  EXPECT_EQ(ref, other);
+  EXPECT_EQ(ref, opt);
+  EXPECT_EQ(opt, b);
+  EXPECT_EQ(b, opt);
+  EXPECT_EQ(empty, std::optional<equality_only>{});
+  EXPECT_EQ(std::optional<equality_only>{}, empty);
+  EXPECT_NE(opt, empty);
+  EXPECT_NE(empty, opt);
+  EXPECT_NE(ref, empty);
+  EXPECT_NE(empty, ref);
 }

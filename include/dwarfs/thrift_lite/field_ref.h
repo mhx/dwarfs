@@ -28,7 +28,9 @@
 
 #pragma once
 
+#include <compare>
 #include <concepts>
+#include <functional>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -95,36 +97,6 @@ class field_ref {
     requires(is_mutable && std::assignable_from<Ref, U>)
   {
     *ptr_ = other.value();
-  }
-
-  template <typename U>
-  friend bool operator==(field_ref const& lhs, field_ref<U> const& rhs) {
-    return lhs.value() == rhs.value();
-  }
-
-  template <typename U>
-  friend auto operator<=>(field_ref const& lhs, field_ref<U> const& rhs) {
-    return lhs.value() <=> rhs.value();
-  }
-
-  template <typename U>
-  friend bool operator==(field_ref const& lhs, U const& rhs) {
-    return lhs.value() == rhs;
-  }
-
-  template <typename U>
-  friend auto operator<=>(field_ref const& lhs, U const& rhs) {
-    return lhs.value() <=> rhs;
-  }
-
-  template <typename U>
-  friend bool operator==(U const& lhs, field_ref const& rhs) {
-    return rhs == lhs;
-  }
-
-  template <typename U>
-  friend auto operator<=>(U const& lhs, field_ref const& rhs) {
-    return rhs <=> lhs;
   }
 
   auto has_value() const noexcept -> bool { return true; }
@@ -262,47 +234,6 @@ class optional_field_ref {
       *ptr_ = other.value();
     }
     is_set_ = other_has_value;
-  }
-
-  template <typename U, typename V>
-  friend bool operator==(optional_field_ref const& lhs,
-                         optional_field_ref<U, V> const& rhs) {
-    if (lhs.has_value() && rhs.has_value()) {
-      return lhs.value() == rhs.value();
-    }
-    return lhs.has_value() == rhs.has_value();
-  }
-
-  template <typename U, typename V>
-  friend auto operator<=>(optional_field_ref const& lhs,
-                          optional_field_ref<U, V> const& rhs) {
-    if (lhs.has_value() && rhs.has_value()) {
-      return lhs.value() <=> rhs.value();
-    }
-    return lhs.has_value() <=> rhs.has_value();
-  }
-
-  template <typename U>
-  friend bool operator==(optional_field_ref const& lhs, U const& rhs) {
-    return lhs.has_value() && lhs.value() == rhs;
-  }
-
-  template <typename U>
-  friend auto operator<=>(optional_field_ref const& lhs, U const& rhs) {
-    if (!lhs.has_value()) {
-      return std::strong_ordering::less;
-    }
-    return lhs.value() <=> rhs;
-  }
-
-  template <typename U>
-  friend bool operator==(U const& lhs, optional_field_ref const& rhs) {
-    return rhs == lhs;
-  }
-
-  template <typename U>
-  friend auto operator<=>(U const& lhs, optional_field_ref const& rhs) {
-    return rhs <=> lhs;
   }
 
   auto has_value() const noexcept -> bool { return static_cast<bool>(is_set_); }
@@ -460,5 +391,173 @@ class optional_field_ref {
   std::add_pointer_t<detail::pointee_t<Ref>> ptr_;
   BitRef is_set_;
 };
+
+namespace detail {
+
+template <typename T>
+constexpr inline bool is_field_ref_v = false;
+
+template <typename R>
+constexpr inline bool is_field_ref_v<field_ref<R>> = true;
+
+template <typename R, typename B>
+constexpr inline bool is_field_ref_v<optional_field_ref<R, B>> = true;
+
+template <typename T>
+concept field_reference = is_field_ref_v<T>;
+
+template <typename T>
+constexpr inline bool is_std_optional_v = false;
+
+template <typename T>
+constexpr inline bool is_std_optional_v<std::optional<T>> = true;
+
+template <typename T>
+concept plain_comparison_value = !field_reference<T> && !is_std_optional_v<T> &&
+                                 !std::same_as<T, std::nullopt_t>;
+
+// Compare through const lvalues, including for rvalue field references.
+// This neither copies nor moves the referenced value.
+template <typename T>
+auto comparison_value(T const& ref)
+    -> std::remove_reference_t<decltype(*ref)> const& {
+  return *ref;
+}
+
+template <typename T>
+using comparison_value_t = decltype(comparison_value(std::declval<T const&>()));
+
+template <typename L, typename R>
+concept equality_comparable_values = requires(L const& lhs, R const& rhs) {
+  { lhs == rhs } -> std::convertible_to<bool>;
+};
+
+template <typename L, typename R>
+concept three_way_comparable_values = requires(L const& lhs, R const& rhs) {
+  lhs <=> rhs;
+  requires std::convertible_to<std::strong_ordering, decltype(lhs <=> rhs)>;
+};
+
+template <typename L, typename R>
+  requires equality_comparable_values<comparison_value_t<L>,
+                                      comparison_value_t<R>>
+auto compare_equal(L const& lhs, R const& rhs) -> bool {
+  if (lhs.has_value() && rhs.has_value()) {
+    return std::equal_to<>{}(comparison_value(lhs), comparison_value(rhs));
+  }
+  return lhs.has_value() == rhs.has_value();
+}
+
+template <typename L, typename R>
+  requires three_way_comparable_values<comparison_value_t<L>,
+                                       comparison_value_t<R>>
+auto compare_three_way(L const& lhs, R const& rhs)
+    -> std::compare_three_way_result_t<comparison_value_t<L>,
+                                       comparison_value_t<R>> {
+  if (lhs.has_value() && rhs.has_value()) {
+    return comparison_value(lhs) <=> comparison_value(rhs);
+  }
+  return lhs.has_value() <=> rhs.has_value();
+}
+
+} // namespace detail
+
+// Both kinds of field reference share the same comparison rules.
+// Except for std::optional, reversed operands use C++20 comparison rewriting.
+template <detail::field_reference L, detail::field_reference R>
+  requires detail::equality_comparable_values<detail::comparison_value_t<L>,
+                                              detail::comparison_value_t<R>>
+auto operator==(L const& lhs, R const& rhs) -> bool {
+  return detail::compare_equal(lhs, rhs);
+}
+
+template <detail::field_reference L, detail::field_reference R>
+  requires detail::three_way_comparable_values<detail::comparison_value_t<L>,
+                                               detail::comparison_value_t<R>>
+auto operator<=>(L const& lhs, R const& rhs) {
+  return detail::compare_three_way(lhs, rhs);
+}
+
+// std::optional also defines comparisons against arbitrary values.
+// Use explicitly typed overloads in both directions so those overloads cannot
+// treat a field reference as a plain value, in particular when it is unset.
+template <typename R, typename T>
+  requires detail::equality_comparable_values<detail::pointee_t<R>, T>
+auto operator==(field_ref<R> const& lhs, std::optional<T> const& rhs) -> bool {
+  return detail::compare_equal(lhs, rhs);
+}
+
+template <typename R, typename T>
+  requires detail::three_way_comparable_values<detail::pointee_t<R>, T>
+auto operator<=>(field_ref<R> const& lhs, std::optional<T> const& rhs) {
+  return detail::compare_three_way(lhs, rhs);
+}
+
+template <typename R, typename T>
+  requires detail::equality_comparable_values<T, detail::pointee_t<R>>
+auto operator==(std::optional<T> const& lhs, field_ref<R> const& rhs) -> bool {
+  return detail::compare_equal(lhs, rhs);
+}
+
+template <typename R, typename T>
+  requires detail::three_way_comparable_values<T, detail::pointee_t<R>>
+auto operator<=>(std::optional<T> const& lhs, field_ref<R> const& rhs) {
+  return detail::compare_three_way(lhs, rhs);
+}
+
+template <typename R, typename B, typename T>
+  requires detail::equality_comparable_values<detail::pointee_t<R>, T>
+auto operator==(optional_field_ref<R, B> const& lhs,
+                std::optional<T> const& rhs) -> bool {
+  return detail::compare_equal(lhs, rhs);
+}
+
+template <typename R, typename B, typename T>
+  requires detail::three_way_comparable_values<detail::pointee_t<R>, T>
+auto operator<=>(optional_field_ref<R, B> const& lhs,
+                 std::optional<T> const& rhs) {
+  return detail::compare_three_way(lhs, rhs);
+}
+
+template <typename R, typename B, typename T>
+  requires detail::equality_comparable_values<T, detail::pointee_t<R>>
+auto operator==(std::optional<T> const& lhs,
+                optional_field_ref<R, B> const& rhs) -> bool {
+  return detail::compare_equal(lhs, rhs);
+}
+
+template <typename R, typename B, typename T>
+  requires detail::three_way_comparable_values<T, detail::pointee_t<R>>
+auto operator<=>(std::optional<T> const& lhs,
+                 optional_field_ref<R, B> const& rhs) {
+  return detail::compare_three_way(lhs, rhs);
+}
+
+template <detail::field_reference L>
+auto operator==(L const& lhs, std::nullopt_t) -> bool {
+  return !lhs.has_value();
+}
+
+template <detail::field_reference L>
+auto operator<=>(L const& lhs, std::nullopt_t) -> std::strong_ordering {
+  return lhs.has_value() <=> false;
+}
+
+template <detail::field_reference L, detail::plain_comparison_value T>
+  requires detail::equality_comparable_values<detail::comparison_value_t<L>, T>
+auto operator==(L const& lhs, T const& rhs) -> bool {
+  return lhs.has_value() &&
+         std::equal_to<>{}(detail::comparison_value(lhs), rhs);
+}
+
+template <detail::field_reference L, detail::plain_comparison_value T>
+  requires detail::three_way_comparable_values<detail::comparison_value_t<L>, T>
+auto operator<=>(L const& lhs, T const& rhs)
+    -> std::compare_three_way_result_t<detail::comparison_value_t<L>, T> {
+  if (!lhs.has_value()) {
+    return std::strong_ordering::less;
+  }
+  return detail::comparison_value(lhs) <=> rhs;
+}
 
 } // namespace dwarfs::thrift_lite
