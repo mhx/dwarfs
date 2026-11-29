@@ -27,6 +27,8 @@
 #include <filesystem>
 #include <optional>
 #include <ranges>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include <parallel_hashmap/phmap.h>
@@ -67,6 +69,45 @@ using namespace dwarfs::internal;
 
 constexpr std::string_view kLibdwarfsPrefix = "libdwarfs ";
 constexpr std::string_view kLibdwarfsPrefixV = "libdwarfs v";
+constexpr semver kMinRebuildVersion{0, 13, 0};
+
+std::string current_dwarfs_version() {
+  return std::string(kLibdwarfsPrefix) + DWARFS_GIT_ID;
+}
+
+std::optional<std::string_view>
+try_get_initial_dwarfs_version(thrift::metadata::metadata const& md,
+                               bool release_only) {
+  if (auto const version = md.initial_dwarfs_version()) {
+    return std::string_view(*version);
+  }
+
+  auto const is_pre_rebuild_version = [release_only](std::string_view str) {
+    // Development builds may already support metadata rebuilds, so don't
+    // make assumptions about them.
+    if (release_only && str.find_first_of("-+") != std::string_view::npos) {
+      return false;
+    }
+
+    auto const ver = semver::parse(str, kLibdwarfsPrefixV);
+
+    return ver && *ver < kMinRebuildVersion;
+  };
+
+  if (auto const version = md.dwarfs_version();
+      version && is_pre_rebuild_version(*version)) {
+    return std::string_view(*version);
+  }
+
+  if (auto const mvh = md.metadata_version_history(); mvh && !mvh->empty()) {
+    if (auto const version = mvh->front().dwarfs_version();
+        version && is_pre_rebuild_version(*version)) {
+      return std::string_view(*version);
+    }
+  }
+
+  return std::nullopt;
+}
 
 time_conversion_factors
 get_conversion_factors(thrift::metadata::fs_options const* fs_options) {
@@ -107,7 +148,7 @@ try_detect_source_os(logger& lgr, thrift::metadata::metadata const& md,
     semver const first_ver(*fv.major(), *fv.minor(), *fv.patch());
     bool first_is_initial = false;
 
-    if (first_ver < semver{0, 13, 0}) {
+    if (first_ver < kMinRebuildVersion) {
       // Versions before 0.13.0 could not rebuild metadata
       first_is_initial = true;
     } else if (first.arguments().has_value() && !first.arguments()->empty()) {
@@ -142,9 +183,10 @@ try_detect_source_os(logger& lgr, thrift::metadata::metadata const& md,
   }
 
   // The version is unconditionally written since v0.5.0.
-  // If it's missing, the filesystem was written on Linux.
+  // If neither version is available, the filesystem was written on Linux.
 
-  if (!md.dwarfs_version().has_value()) {
+  if (!md.dwarfs_version().has_value() &&
+      !md.initial_dwarfs_version().has_value()) {
     return fs_source_os::os_linux;
   }
 
@@ -152,25 +194,23 @@ try_detect_source_os(logger& lgr, thrift::metadata::metadata const& md,
   // macOS support: v0.9.0
   // FreeBSD support: v0.13.0
 
-  auto const kMinRebuildVersion = semver{0, 13, 0};
+  std::optional<semver> current_version;
 
-  auto const current_version =
-      semver::parse(*md.dwarfs_version(), kLibdwarfsPrefixV);
+  if (auto const& ver = md.dwarfs_version()) {
+    current_version = semver::parse(*ver, kLibdwarfsPrefixV);
+  }
+
   bool const was_never_rebuilt =
       current_version && *current_version < kMinRebuildVersion;
-  std::optional<semver> initial_version;
 
-  if (was_never_rebuilt) {
-    initial_version = *current_version;
-  } else if (auto mvh = md.metadata_version_history();
-             mvh.has_value() && !mvh->empty() &&
-             mvh->front().dwarfs_version().has_value()) {
-    if (auto const ver =
-            semver::parse(*mvh->front().dwarfs_version(), kLibdwarfsPrefixV);
-        ver && *ver < kMinRebuildVersion) {
-      initial_version = *ver;
-    }
-  }
+  // Keep the existing heuristic for legacy images, but prefer the
+  // explicit initial version when available.
+  auto const initial_version_str =
+      try_get_initial_dwarfs_version(md, /*release_only=*/false);
+  auto const initial_version =
+      initial_version_str
+          ? semver::parse(*initial_version_str, kLibdwarfsPrefixV)
+          : std::nullopt;
 
   if (initial_version.has_value()) {
     if (*initial_version < semver{0, 7, 0}) {
@@ -260,6 +300,7 @@ class metadata_builder_ final : public metadata_builder::impl {
       , timeres_{options.time_resolution} {
     DWARFS_CHECK(!options.source_os_hint.has_value(),
                  "source OS hint is only allowed when rebuilding metadata");
+    md_.initial_dwarfs_version() = current_dwarfs_version();
   }
 
   template <typename T>
@@ -1252,7 +1293,7 @@ thrift::metadata::metadata metadata_builder_<LoggerPolicy>::build() {
   md_.options() = fsopts;
   md_.features() = features_.get();
 
-  md_.dwarfs_version() = std::string(kLibdwarfsPrefix) + DWARFS_GIT_ID;
+  md_.dwarfs_version() = current_dwarfs_version();
   if (options_.no_create_timestamp) {
     md_.create_timestamp().reset();
   } else {
@@ -1445,6 +1486,7 @@ void metadata_builder_<LoggerPolicy>::upgrade_from_pre_v2_2() {
   newmd.symlinks().copy_from(md_.symlinks());
   newmd.timestamp_base().copy_from(md_.timestamp_base());
   newmd.timestamp_base_subsec().copy_from(md_.timestamp_base_subsec());
+  newmd.initial_dwarfs_version().copy_from(md_.initial_dwarfs_version());
   newmd.block_size().copy_from(md_.block_size());
   newmd.total_fs_size().copy_from(md_.total_fs_size());
   newmd.devices_v1().copy_from(md_.devices_v1());
@@ -1508,6 +1550,15 @@ void metadata_builder_<LoggerPolicy>::upgrade_metadata(
   auto tv = LOG_TIMED_VERBOSE;
 
   // std::cout << apache::thrift::debugString(md_);
+
+  // Recover provenance before upgrading legacy metadata or dropping the
+  // version history. Only persist versions that can be established reliably.
+  if (!md_.initial_dwarfs_version()) {
+    if (auto const version =
+            try_get_initial_dwarfs_version(md_, /*release_only=*/true)) {
+      md_.initial_dwarfs_version() = std::string(*version);
+    }
+  }
 
   thrift::metadata::history_entry histent;
   histent.major() = orig_fs_version.major;

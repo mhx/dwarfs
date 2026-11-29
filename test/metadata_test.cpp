@@ -24,8 +24,11 @@
 #include <array>
 #include <chrono>
 #include <filesystem>
+#include <optional>
 #include <set>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -167,6 +170,9 @@ TEST_F(metadata_test, basic) {
   auto thawed1 = *fs.thawed_metadata();
   auto unpacked1 = *fs.unpacked_metadata();
 
+  ASSERT_TRUE(unpacked1.initial_dwarfs_version().has_value());
+  EXPECT_EQ(unpacked1.initial_dwarfs_version(), unpacked1.dwarfs_version());
+
   // std::cout << ::apache::thrift::debugString(thawed1) << std::endl;
   // std::cout << ::apache::thrift::debugString(unpacked1) << std::endl;
 
@@ -208,6 +214,118 @@ TEST_F(metadata_test, basic) {
     // std::cout << thrift_diff(thawed1, thawed2);
     // std::cout << thrift_diff(unpacked1, unpacked2);
   }
+}
+
+TEST_F(metadata_test, initial_dwarfs_version_recovery) {
+  reader::filesystem_v2 fs(lgr, *os, mm);
+  auto const original = *fs.unpacked_metadata();
+  auto const fsopts = fs.thawed_fs_options();
+
+  using version = std::optional<std::string>;
+
+  struct test_case {
+    version initial;
+    version current;
+    std::vector<version> history;
+    version expected;
+  };
+
+  for (auto const& tc : std::vector<test_case>{
+           {"libdwarfs v0.16.0-123-gabcdef on branch main",
+            "libdwarfs v0.12.4",
+            {"libdwarfs v0.5.6"},
+            "libdwarfs v0.16.0-123-gabcdef on branch main"},
+           {std::nullopt, "libdwarfs v0.12.4", {}, "libdwarfs v0.12.4"},
+           {std::nullopt,
+            "libdwarfs v0.15.0",
+            {"libdwarfs v0.5.6", "libdwarfs v0.13.0"},
+            "libdwarfs v0.5.6"},
+           {std::nullopt, "libdwarfs v0.13.0", {}, std::nullopt},
+           {std::nullopt, "libdwarfs v0.15.0", {}, std::nullopt},
+           {std::nullopt,
+            "libdwarfs v0.12.4-123-gabcdef on branch main",
+            {},
+            std::nullopt},
+           {std::nullopt, "libdwarfs v0.12.4-dirty", {}, std::nullopt},
+           {std::nullopt, "libdwarfs v0.12.4+custom", {}, std::nullopt},
+           {std::nullopt, "libdwarfs unknown", {}, std::nullopt},
+           {std::nullopt,
+            "libdwarfs v0.15.0",
+            {"libdwarfs v0.13.0"},
+            std::nullopt},
+           {std::nullopt,
+            "libdwarfs v0.15.0",
+            {"libdwarfs v0.12.4-123-gabcdef on branch main"},
+            std::nullopt},
+           {std::nullopt,
+            "libdwarfs v0.15.0",
+            {std::nullopt, "libdwarfs v0.5.6"},
+            std::nullopt},
+           {std::nullopt, std::nullopt, {}, std::nullopt},
+       }) {
+    SCOPED_TRACE(tc.current.value_or("<no version>"));
+
+    auto md = original;
+    md.initial_dwarfs_version().reset();
+    md.dwarfs_version().reset();
+    md.metadata_version_history().reset();
+
+    if (tc.initial) {
+      md.initial_dwarfs_version() = *tc.initial;
+    }
+
+    if (tc.current) {
+      md.dwarfs_version() = *tc.current;
+    } else {
+      // Images old enough to have no version have no path separator either.
+      md.preferred_path_separator().reset();
+    }
+
+    for (auto const& ver : tc.history) {
+      auto& entry = md.metadata_version_history().ensure().emplace_back();
+      entry.major() = fs.version().major;
+      entry.minor() = fs.version().minor;
+      entry.block_size() = md.block_size().value();
+      if (ver) {
+        entry.dwarfs_version() = *ver;
+      }
+    }
+
+    auto const [schema, data] = rebuild_metadata(
+        lgr, md, fsopts.get(), fs,
+        {.no_create_timestamp = true, .no_metadata_version_history = true});
+    reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(), {});
+    auto rebuilt = reader::internal::metadata_v2_utils(mv2).thaw();
+
+    EXPECT_EQ(tc.expected, rebuilt->initial_dwarfs_version().to_optional());
+    EXPECT_EQ(original.dwarfs_version(), rebuilt->dwarfs_version());
+    EXPECT_FALSE(rebuilt->metadata_version_history().has_value());
+  }
+}
+
+TEST(metadata, initial_dwarfs_version_source_os) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+  auto const image_data =
+      read_file(test_dir / "compat" /
+                "dev-linux-0.5.6-win-0.13.0-no-history-no-meta-history.dwarfs");
+  reader::filesystem_v2 fs(lgr, os, test::make_mock_file_view(image_data));
+  auto md = *fs.unpacked_metadata();
+  auto const fsopts = fs.thawed_fs_options();
+
+  ASSERT_TRUE(md.devices_v1().has_value());
+  ASSERT_FALSE(md.devices().has_value());
+
+  md.initial_dwarfs_version() = "libdwarfs v0.5.6";
+
+  auto const [schema, data] = rebuild_metadata(lgr, md, fsopts.get(), fs, {});
+  reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(), {});
+  auto rebuilt = reader::internal::metadata_v2_utils(mv2).thaw();
+
+  EXPECT_FALSE(rebuilt->devices_v1().has_value());
+  ASSERT_TRUE(rebuilt->devices().has_value());
+  EXPECT_EQ(md.devices_v1()->size(), rebuilt->devices()->size());
+  EXPECT_EQ(md.initial_dwarfs_version(), rebuilt->initial_dwarfs_version());
 }
 
 TEST(metadata_options, output_stream) {

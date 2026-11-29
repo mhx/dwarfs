@@ -883,7 +883,13 @@ and are not required for basic traversal:
   system. `block_size` is always a power of two.
 
 - `dwarfs_version` and `create_timestamp` identify the tool version
-  used to create the metadata and the time of creation.
+  used to create the current metadata and the time of its creation.
+  `initial_dwarfs_version` identifies the library version that originally
+  created the image. It is always set for newly created images since
+  v0.16.0 and preserved across metadata rebuilds, independently of the
+  history settings. When rebuilding a legacy image, it will be recovered
+  from `dwarfs_version` or the first entry in `metadata_version_history`
+  if possible. If there is any ambiguity, it will be left unset.
 
 - `preferred_path_separator` stores the path separator character code
   of the original file system (e.g. `/` or `\`), allowing tools to

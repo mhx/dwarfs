@@ -75,6 +75,36 @@ std::map<std::string, std::string> parse_checksums(std::string_view out) {
 
 } // namespace
 
+TEST(dwarfsck_test, initial_dwarfs_version) {
+  auto const image = build_test_image({"--no-history"});
+  std::string version;
+
+  {
+    auto t = dwarfsck_tester::create_with_image(image);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-j", "-d1"})) << t.err();
+    auto const info = nlohmann::json::parse(t.out());
+    ASSERT_TRUE(info.contains("initially_created_by"));
+    ASSERT_TRUE(info.contains("created_by"));
+    EXPECT_EQ(info["created_by"], info["initially_created_by"]);
+    version = info["initially_created_by"].get<std::string>();
+  }
+
+  {
+    auto t = dwarfsck_tester::create_with_image(image);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-d1"})) << t.err();
+    EXPECT_THAT(t.out(), ::testing::HasSubstr(
+                             "initially created by: " + version + "\n"));
+  }
+
+  {
+    auto const legacy = read_file(test_dir / "compat" / "compat-v0.5.6.dwarfs");
+    auto t = dwarfsck_tester::create_with_image(legacy);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-j", "-d1"})) << t.err();
+    auto const info = nlohmann::json::parse(t.out());
+    EXPECT_FALSE(info.contains("initially_created_by"));
+  }
+}
+
 TEST(dwarfsck_test, check_exclusive) {
   auto t = dwarfsck_tester::create_with_image();
   EXPECT_NE(0, t.run({"image.dwarfs", "--no-check", "--check-integrity"}))

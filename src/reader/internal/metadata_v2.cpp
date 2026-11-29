@@ -1717,6 +1717,10 @@ metadata_v2_data::info_as_json(fsinfo_options const& opts,
     info["created_by"] = version.value();
   }
 
+  if (auto version = meta_.initial_dwarfs_version()) {
+    info["initially_created_by"] = version.value();
+  }
+
   if (auto ts = meta_.create_timestamp()) {
     info["created_on"] = fmt::format("{:%FT%T}", safe_localtime(ts.value()));
   }
@@ -1890,6 +1894,10 @@ void metadata_v2_data::dump(
 
   if (auto version = meta_.dwarfs_version()) {
     os << "created by: " << *version << "\n";
+  }
+
+  if (auto version = meta_.initial_dwarfs_version()) {
+    os << "initially created by: " << *version << "\n";
   }
 
   if (auto ts = meta_.create_timestamp()) {

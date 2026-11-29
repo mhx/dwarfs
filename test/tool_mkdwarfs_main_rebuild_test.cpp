@@ -94,6 +94,93 @@ void expect_foo_bar(reader::filesystem_v2 const& fs,
 
 } // namespace
 
+TEST(mkdwarfs_test, rebuild_initial_dwarfs_version) {
+  std::string const image_file = "test.dwarfs";
+  auto const legacy = read_file(test_dir / "compat" / "compat-v0.5.6.dwarfs");
+  auto t = mkdwarfs_tester::create_with_image(legacy, image_file);
+  auto const original = fsinfo_json(t.fs_from_file(image_file), 1);
+
+  ASSERT_TRUE(original.contains("created_by"));
+  EXPECT_FALSE(original.contains("initially_created_by"));
+
+  ASSERT_EQ(0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata",
+                      "--no-history", "--no-metadata-version-history"}))
+      << t.err();
+
+  auto const rebuilt = fsinfo_json(t.fs_from_stdout(), 2);
+  ASSERT_TRUE(rebuilt.contains("initially_created_by"));
+  EXPECT_EQ(original["created_by"], rebuilt["initially_created_by"]);
+
+  for (auto const* option : {
+           "--recompress=none",
+           "--recompress=all",
+           "--rebuild-metadata",
+           "--change-block-size",
+       }) {
+    SCOPED_TRACE(option);
+
+    auto t2 = mkdwarfs_tester::create_with_image(t.out(), image_file);
+
+    std::vector<std::string> args{
+        "-i",
+        image_file,
+        "-o",
+        "-",
+        option,
+        "--no-history",
+        "--no-metadata-version-history",
+    };
+
+    if (std::string_view(option) == "--change-block-size") {
+      args.push_back("-S14");
+    }
+
+    ASSERT_EQ(0, t2.run(args)) << t2.err();
+
+    auto const info = fsinfo_json(t2.fs_from_stdout(), 1);
+
+    ASSERT_TRUE(info.contains("initially_created_by"));
+    EXPECT_EQ(original["created_by"], info["initially_created_by"]);
+  }
+}
+
+TEST(mkdwarfs_test, recover_initial_dwarfs_version_from_history) {
+  std::string const image_file = "test.dwarfs";
+
+  for (auto const& [name, recoverable] : std::array{
+           std::pair{"dev-linux-0.5.6-win-0.13.0-no-history.dwarfs", true},
+           std::pair{
+               "dev-linux-0.5.6-win-0.13.0-no-history-no-meta-history.dwarfs",
+               false},
+       }) {
+    SCOPED_TRACE(name);
+
+    auto const legacy = read_file(test_dir / "compat" / name);
+    auto t = mkdwarfs_tester::create_with_image(legacy, image_file);
+    auto const original = fsinfo_json(t.fs_from_file(image_file), 3);
+
+    EXPECT_FALSE(original.contains("initially_created_by"));
+    EXPECT_EQ(recoverable,
+              original["meta"].contains("metadata_version_history"));
+
+    ASSERT_EQ(0, t.run({"-i", image_file, "-o", "-", "--rebuild-metadata",
+                        "--no-history", "--no-metadata-version-history",
+                        "--rebuild-metadata-source-os-hint=linux"}))
+        << t.err();
+
+    auto const rebuilt = fsinfo_json(t.fs_from_stdout(), 3);
+
+    EXPECT_FALSE(rebuilt["meta"].contains("metadata_version_history"));
+
+    if (recoverable) {
+      ASSERT_TRUE(rebuilt.contains("initially_created_by"));
+      EXPECT_EQ(rebuilt["initially_created_by"], "libdwarfs v0.5.6");
+    } else {
+      EXPECT_FALSE(rebuilt.contains("initially_created_by"));
+    }
+  }
+}
+
 TEST(mkdwarfs_test, rebuild_metadata) {
   std::string const image_file = "test.dwarfs";
   std::string image;

@@ -443,7 +443,7 @@ struct metadata {
    // total size of hardlinked files beyond the first link, in bytes
   21: optional UInt64           total_hardlink_size
 
-   // version string
+   // version string of dwarfs library used to build this metadata
   22: optional string           dwarfs_version
 
    // unix timestamp of metadata creation time
@@ -552,4 +552,9 @@ struct metadata {
    // of options.subsecond_resolution_nsec_multiplier. When present,
    // all valid inode subsecond fields must be zero.
   39: optional UInt64           timestamp_base_subsec
+
+   // Version string of the dwarfs library that originally created
+   // the file system image, if known. Preserved across metadata
+   // rebuilds.
+  40: optional string           initial_dwarfs_version
 }
