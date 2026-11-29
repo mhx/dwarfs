@@ -12,7 +12,9 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_set>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -133,6 +135,29 @@ TEST(Frozen, EndToEnd) {
   auto ttom = view.thaw();
   EXPECT_TRUE(ttom.name().has_value());
   EXPECT_PRINTED_EQ(tom1, ttom);
+}
+
+TEST(Frozen, LayoutAccess) {
+  auto mapped = mapFrozen<Person1>(freezeToString(tom1));
+  auto const& layout = mapped.getLayout();
+  auto pets = mapped.pets();
+  EXPECT_EQ(&layout.pets_layout(), &pets.getLayout());
+  EXPECT_EQ(&pets.itemLayout(), &pets.front().getLayout());
+  EXPECT_EQ(
+      &pets.itemLayout().name_layout(), &pets.itemLayout().nameField.layout);
+  EXPECT_GT(pets.itemLayout().name_layout().bits, 0u);
+  EXPECT_EQ(pets.itemLayout().vegan_layout().bits, 0u);
+
+  std::vector<std::string_view> names;
+  pets.itemLayout().visitFields(
+      [&](auto const& field) { names.emplace_back(field.name); });
+  EXPECT_THAT(names, ElementsAre("name", "age", "vegan"));
+
+  // The range's layout describes its items even when it is empty.
+  auto empty = freeze(std::vector<Pet1>{});
+  EXPECT_TRUE(empty.itemLayout().name_layout().empty());
+  EXPECT_EQ(nullptr, empty.itemData());
+  EXPECT_EQ(0u, empty.itemDataSize());
 }
 
 TEST(Frozen, Comparison) {

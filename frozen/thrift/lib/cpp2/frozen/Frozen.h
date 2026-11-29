@@ -716,10 +716,12 @@ class ViewBase {
   ViewBase(const Layout* layout, ViewPosition position)
       : layout_(layout), position_(position) {}
 
- protected:
-  const Layout* getLayout() const { return layout_; }
-
  public:
+  const Layout& getLayout() const {
+    assert(layout_);
+    return *layout_;
+  }
+
   explicit operator bool() const {
     return position_.start && !layout_->empty();
   }

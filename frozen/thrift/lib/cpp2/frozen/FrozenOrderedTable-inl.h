@@ -242,8 +242,8 @@ struct SortedTableLayout : public ArrayLayout<T, Item> {
 
     T thaw() const {
       T ret;
-      static_cast<const SortedTableLayout*>(this->getLayout())
-          ->thaw(this->getPosition(), ret);
+      static_cast<const SortedTableLayout&>(this->getLayout())
+          .thaw(this->getPosition(), ret);
       return ret;
     }
 

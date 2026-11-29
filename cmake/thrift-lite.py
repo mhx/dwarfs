@@ -1966,6 +1966,7 @@ def get_layouts(out_stem: str, idl: ParsedIDL) -> Tuple[str, str]:
 
         for name, field, needs_opt, gen in (
             ("VIEW", "VIEW", True, lambda f: field_cpp_type(f)),
+            ("VISIT_FIELDS", "VISIT_FIELDS", False, None),
             ("SAVE_INLINE", "SAVE", False, None),
             ("LOAD_INLINE", "LOAD", False, lambda f: str(f.field_id)),
             (

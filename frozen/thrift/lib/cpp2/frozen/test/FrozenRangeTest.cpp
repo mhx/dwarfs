@@ -81,6 +81,30 @@ struct Layout<CountedFallback> : CountingLayout<CountedFallback> {};
 namespace apache::thrift {
 using namespace frozen;
 
+TEST(FrozenRange, ItemStorage) {
+  auto packed = freeze(std::vector<uint32_t>{1, 3, 5});
+  EXPECT_EQ(3u, packed.itemLayout().bits);
+  EXPECT_EQ(0u, packed.itemLayout().size);
+  EXPECT_NE(nullptr, packed.itemData());
+  EXPECT_EQ(2u, packed.itemDataSize());
+
+  auto zero = freeze(std::vector<uint32_t>(100));
+  EXPECT_EQ(100u, zero.size());
+  EXPECT_EQ(0u, zero.itemDataSize());
+
+  auto blit = freeze(std::vector<double>{1.0, 2.0, 3.0});
+  EXPECT_EQ(sizeof(double), blit.itemLayout().size);
+  EXPECT_EQ(3 * sizeof(double), blit.itemDataSize());
+  static constexpr std::array<uint8_t, 24> expected{
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x3f, //
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, //
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x40, //
+  };
+  ASSERT_NE(nullptr, blit.itemData());
+  ASSERT_EQ(expected.size(), blit.itemDataSize());
+  EXPECT_EQ(0, std::memcmp(blit.itemData(), expected.data(), expected.size()));
+}
+
 TEST(FrozenRangeLayoutReuse, OnlyExplicitlySafeLayoutsQualify) {
   using detail::can_reuse_item_layout_v;
   static_assert(can_reuse_item_layout_v<Layout<int32_t>>);

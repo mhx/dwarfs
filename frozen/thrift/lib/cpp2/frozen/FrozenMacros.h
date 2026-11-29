@@ -14,11 +14,25 @@
  * Macros to be used by codegen'd X_types.h and X_types.cpp files, intended to
  * reduce the coupling between code generation and library code
  */
-#define FROZEN_FIELD(NAME, ID, /*TYPE*/...) Field<__VA_ARGS__> NAME##Field;
-#define FROZEN_FIELD_OPT(NAME, ID, /*TYPE*/...) \
-  Field<std::optional<__VA_ARGS__>> NAME##Field;
+#define FROZEN_FIELD_LAYOUT(NAME)     \
+  const auto& NAME##_layout() const { \
+    return this->NAME##Field.layout;  \
+  }
+#define FROZEN_FIELD(NAME, ID, /*TYPE*/...) \
+  Field<__VA_ARGS__> NAME##Field;           \
+  FROZEN_FIELD_LAYOUT(NAME)
+#define FROZEN_FIELD_OPT(NAME, ID, /*TYPE*/...)  \
+  Field<std::optional<__VA_ARGS__>> NAME##Field; \
+  FROZEN_FIELD_LAYOUT(NAME)
 #define FROZEN_FIELD_REQ FROZEN_FIELD
 #define FROZEN_FIELD_REF FROZEN_FIELD
+
+#define FROZEN_VISIT_FIELDS(...)                             \
+  template <class Visitor>                                   \
+  void visitFields([[maybe_unused]] Visitor&& visit) const { \
+    __VA_ARGS__                                              \
+  }
+#define FROZEN_VISIT_FIELDS_FIELD(NAME) visit(this->NAME##Field);
 
 #define FROZEN_VIEW_FIELD(NAME, /*TYPE*/...)                   \
   auto NAME() const {                                          \

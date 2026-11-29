@@ -318,10 +318,6 @@ struct ArrayLayout : public LayoutBase {
       return ViewPosition{start, itemLayout.bits * i};
     }
 
-    const Layout<Item>& itemLayout() const {
-      return this->layout_->itemField.layout;
-    }
-
    public:
     using value_type = ItemView;
     using reference_type = ItemView;
@@ -369,6 +365,21 @@ struct ArrayLayout : public LayoutBase {
 
     bool empty() const { return !count_; }
     size_t size() const { return count_; }
+
+    const Layout<Item>& itemLayout() const {
+      return this->layout_->itemField.layout;
+    }
+
+    const byte* itemData() const { return data_; }
+
+    size_t itemDataSize() const {
+      const auto& layout = itemLayout();
+      if (layout.size) {
+        return count_ * layout.size;
+      }
+      const auto totalBits = count_ * layout.bits;
+      return totalBits / 8 + static_cast<size_t>(totalBits % 8 != 0);
+    }
 
     std::span<const Item> range() const
       requires kIsBlitLayout
