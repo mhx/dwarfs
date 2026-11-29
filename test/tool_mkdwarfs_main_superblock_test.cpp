@@ -1057,6 +1057,117 @@ TEST(mkdwarfs_superblock_digest_test, hollow_preserves_attribute_digest) {
             hollow_digests.tree_digest.hex());
 }
 
+TEST(mkdwarfs_superblock_digest_test, hollow_digest_selection) {
+  struct digest_case {
+    char const* mode;
+    bool attr;
+    bool tree;
+  };
+
+  for (auto const& tc : {
+           digest_case{"auto", true, false},
+           digest_case{"attr", true, false},
+           digest_case{"tree", false, true},
+           digest_case{"both", true, true},
+           digest_case{"none", false, false},
+       }) {
+    SCOPED_TRACE(tc.mode);
+
+    mkdwarfs_tester t;
+    t.fa->sync_files_to(*t.os);
+
+    ASSERT_EQ(0, t.run({"-i", "/", "-o", "hollow.dwarfs", "-l1",
+                        "--no-backwards-compat", "--hollow",
+                        std::string("--superblock-digests=") + tc.mode}))
+        << t.err();
+
+    auto fs = t.fs_from_file("hollow.dwarfs");
+    EXPECT_EQ(std::optional<bool>{true}, fs.is_hollow());
+
+    auto const digests = fs.digests();
+    EXPECT_EQ(tc.attr, static_cast<bool>(digests.attr_digest));
+    EXPECT_EQ(tc.tree, static_cast<bool>(digests.tree_digest));
+  }
+}
+
+TEST(mkdwarfs_superblock_digest_test, rewrite_hollow_digest_selection) {
+  mkdwarfs_tester t;
+  t.fa->sync_files_to(*t.os);
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "hollow.dwarfs", "-l1",
+                      "--no-backwards-compat", "--hollow",
+                      "--superblock-digests=both"}))
+      << t.err();
+
+  auto const image = t.get_file("hollow.dwarfs");
+  auto const original = t.fs_from_file("hollow.dwarfs").digests();
+  ASSERT_TRUE(original.attr_digest);
+  ASSERT_TRUE(original.tree_digest);
+
+  for (auto const* option : {
+           "--recompress=none",
+           "--recompress=all",
+           "--rebuild-metadata",
+           "--change-block-size",
+       }) {
+    SCOPED_TRACE(option);
+
+    for (bool const explicit_both : {false, true}) {
+      SCOPED_TRACE(explicit_both);
+
+      auto rewrite = mkdwarfs_tester::create_with_image(image);
+      rewrite.fa->sync_files_to(*rewrite.os);
+
+      std::vector<std::string> args{
+          "-i",
+          "image.dwarfs",
+          "-o",
+          "output.dwarfs",
+          "-l1",
+          "--no-backwards-compat",
+          option,
+          explicit_both ? "--superblock-digests=both"
+                        : "--superblock-digests=auto",
+      };
+
+      if (std::string_view(option) == "--change-block-size") {
+        args.push_back("-S14");
+      }
+
+      ASSERT_EQ(0, rewrite.run(args)) << rewrite.err();
+
+      auto fs = rewrite.fs_from_file("output.dwarfs");
+      EXPECT_EQ(std::optional<bool>{true}, fs.is_hollow());
+
+      auto const digests = fs.digests();
+      EXPECT_TRUE(digests.attr_digest);
+      EXPECT_EQ(explicit_both, static_cast<bool>(digests.tree_digest));
+
+      if (explicit_both) {
+        EXPECT_EQ(original.tree_digest.hex(), digests.tree_digest.hex());
+      }
+    }
+  }
+}
+
+TEST(mkdwarfs_superblock_digest_test, all_hole_nonhollow_image_auto_digests) {
+  auto const image = build_all_hole_test_image(false);
+  auto t = mkdwarfs_tester::create_with_image(image);
+  t.fa->sync_files_to(*t.os);
+
+  ASSERT_EQ(0, t.run({"-i", "image.dwarfs", "-o", "output.dwarfs", "-l1",
+                      "--no-backwards-compat", "--recompress=none"}))
+      << t.err();
+
+  auto fs = t.fs_from_file("output.dwarfs");
+  EXPECT_EQ(std::optional<bool>{false}, fs.is_hollow());
+  EXPECT_EQ(0, fs.num_blocks());
+
+  auto const digests = fs.digests();
+  EXPECT_TRUE(digests.attr_digest);
+  EXPECT_TRUE(digests.tree_digest);
+}
+
 TEST(mkdwarfs_superblock_cli_test, explicit_empty_label) {
   mkdwarfs_tester t;
   t.fa->sync_files_to(*t.os);

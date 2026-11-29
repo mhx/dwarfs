@@ -614,11 +614,15 @@ Most other options are concerned with compression tuning:
   selection specifies the *result*, including when rewriting an existing
   image: `none` stores neither digest, `attr` only the attribute digest,
   `tree` only the tree digest, and `both` stores both. By default, `auto`,
-  will store both digests in regular file output, reusing applicable digests
-  from the input image when possible. The attribute digest is invalidated when
-  rebuilding metadata and is then recomputed. The tree digest can usually be
-  preserved. Computing the tree digest requires reading every file's data and
-  can be expensive, particularly for large sparse files. Digests can also be
+  will store both digests in regular file output, except for hollow file
+  system images, for which it will only store the attribute digest. This
+  also applies when rewriting an image. Any existing tree digest is discarded
+  in `auto` mode if the image is known to be hollow. If hollow-ness is unknown,
+  both digests are selected. Applicable digests are reused from the input
+  image when possible. The attribute digest is invalidated when rebuilding
+  metadata and is then recomputed. The tree digest can usually be preserved.
+  Computing the tree digest requires reading every file's data and can be
+  expensive, particularly for large sparse files. Digests can also be
   initialized later using `dwarfsck`.
 
   When writing images to standard output, or with `--no-superblock-init`, newly

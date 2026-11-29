@@ -1681,7 +1681,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   bool const want_attr_digest = superblock_digests_str == "auto" ||
                                 superblock_digests_str == "both" ||
                                 superblock_digests_str == "attr";
-  bool const want_tree_digest = superblock_digests_str == "auto" ||
+  bool const hollow = recompress ? input_filesystem->is_hollow().value_or(false)
+                                 : options.hollow_filesystem;
+  bool const want_tree_digest = (superblock_digests_str == "auto" && !hollow) ||
                                 superblock_digests_str == "both" ||
                                 superblock_digests_str == "tree";
   if (superblock_digests_str != "auto" && superblock_digests_str != "both" &&
