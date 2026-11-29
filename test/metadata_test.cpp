@@ -22,7 +22,9 @@
  */
 
 #include <array>
+#include <bit>
 #include <chrono>
+#include <climits>
 #include <filesystem>
 #include <optional>
 #include <set>
@@ -34,6 +36,8 @@
 #include <gtest/gtest.h>
 
 #include <fmt/format.h>
+
+#include <nlohmann/json.hpp>
 
 #include <dwarfs/config.h>
 
@@ -216,6 +220,90 @@ TEST_F(metadata_test, basic) {
   }
 }
 
+TEST_F(metadata_test, source_system) {
+  reader::filesystem_v2 fs(lgr, *os, mm);
+  auto md = *fs.unpacked_metadata();
+  auto const fsopts = fs.thawed_fs_options();
+
+  ASSERT_TRUE(md.source_system().has_value());
+  auto const& system = *md.source_system();
+
+  constexpr auto expected_os =
+#if defined(_WIN32)
+      "windows"sv
+#elif defined(__linux__)
+      "linux"sv
+#elif defined(__APPLE__)
+      "macos"sv
+#elif defined(__FreeBSD__)
+      "freebsd"sv
+#elif defined(__OpenBSD__)
+      "openbsd"sv
+#elif defined(__NetBSD__)
+      "netbsd"sv
+#elif defined(__DragonFly__)
+      "dragonflybsd"sv
+#else
+      "unknown"sv
+#endif
+      ;
+
+  EXPECT_EQ(system.os(), expected_os);
+  EXPECT_EQ(*system.posix(), expected_os != "windows");
+  EXPECT_EQ(*system.big_endian(), std::endian::native == std::endian::big);
+  EXPECT_EQ(*system.pointer_width(), sizeof(void*) * CHAR_BIT);
+  EXPECT_EQ(md.source_system(), fs.thawed_metadata()->source_system());
+
+  // Simulate an image from a future, foreign system.
+  // Rebuilding must not change any source system information.
+  auto& foreign = *md.source_system();
+  foreign.os() = "future-os";
+  foreign.posix() = !*foreign.posix();
+  foreign.big_endian() = !*foreign.big_endian();
+  foreign.pointer_width() = sizeof(void*) == 8 ? 32 : 64;
+
+  auto const expected = nlohmann::json{
+      {"os", *foreign.os()},
+      {"posix", *foreign.posix()},
+      {"big_endian", *foreign.big_endian()},
+      {"pointer_width", *foreign.pointer_width()},
+  };
+
+  for (bool const has_system : {true, false}) {
+    SCOPED_TRACE(has_system);
+
+    if (!has_system) {
+      md.source_system().reset();
+    }
+
+    auto const [schema, data] = rebuild_metadata(
+        lgr, md, fsopts.get(), fs,
+        {.no_create_timestamp = true, .no_metadata_version_history = true});
+
+    reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(), {});
+    reader::internal::metadata_v2_utils const utils(mv2);
+    auto const rebuilt = utils.thaw();
+
+    EXPECT_EQ(md.source_system(), rebuilt->source_system());
+
+    auto const info = utils.info_as_json({}, nullptr);
+
+    ASSERT_TRUE(info.contains("source_system"));
+
+    if (has_system) {
+      EXPECT_EQ(expected, info["source_system"]);
+    } else {
+      EXPECT_TRUE(info["source_system"].is_null());
+    }
+
+    std::ostringstream oss;
+    utils.dump(oss, {}, nullptr, {});
+    EXPECT_THAT(oss.str(),
+                ::testing::HasSubstr(has_system ? "source system: future-os, "
+                                                : "source system: unknown\n"));
+  }
+}
+
 TEST_F(metadata_test, initial_dwarfs_version_recovery) {
   reader::filesystem_v2 fs(lgr, *os, mm);
   auto const original = *fs.unpacked_metadata();
@@ -267,6 +355,7 @@ TEST_F(metadata_test, initial_dwarfs_version_recovery) {
 
     auto md = original;
     md.initial_dwarfs_version().reset();
+    md.source_system().reset();
     md.dwarfs_version().reset();
     md.metadata_version_history().reset();
 
@@ -326,6 +415,62 @@ TEST(metadata, initial_dwarfs_version_source_os) {
   ASSERT_TRUE(rebuilt->devices().has_value());
   EXPECT_EQ(md.devices_v1()->size(), rebuilt->devices()->size());
   EXPECT_EQ(md.initial_dwarfs_version(), rebuilt->initial_dwarfs_version());
+}
+
+TEST(metadata, source_system_conflicts_with_legacy_devices) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+  auto const image_data =
+      read_file(test_dir / "compat" /
+                "dev-linux-0.5.6-win-0.13.0-no-history-no-meta-history.dwarfs");
+  reader::filesystem_v2 fs(lgr, os, test::make_mock_file_view(image_data));
+  auto md = *fs.unpacked_metadata();
+
+  ASSERT_TRUE(md.devices_v1().has_value());
+  ASSERT_FALSE(md.devices().has_value());
+  ASSERT_FALSE(md.source_system().has_value());
+
+  auto& system = md.source_system().ensure();
+  system.os() = "linux";
+  system.posix() = true;
+  system.big_endian() = false;
+  system.pointer_width() = 64;
+
+  auto const [schema, data] =
+      writer::internal::metadata_freezer(lgr).freeze(md);
+
+  EXPECT_THAT(
+      [&] {
+        reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(),
+                                          {.check_consistency = false});
+      },
+      ::testing::ThrowsMessage<dwarfs::error>(
+          ::testing::HasSubstr("metadata inconsistency: both devices_v1 and "
+                               "source_system are present")));
+}
+
+TEST(metadata, source_system_skips_path_separator_repair) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+  auto const image_data = read_file(test_dir / "bugs" / "gh307-v0.15.dwarfs");
+  reader::filesystem_v2 fs(lgr, os, test::make_mock_file_view(image_data));
+  auto md = *fs.unpacked_metadata();
+  auto const fsopts = fs.thawed_fs_options();
+
+  // This legacy image normally has its preferred path separator repaired.
+  ASSERT_EQ(md.preferred_path_separator(), static_cast<uint32_t>('/'));
+  auto& system = md.source_system().ensure();
+  system.os() = "windows";
+  system.posix() = false;
+  system.big_endian() = false;
+  system.pointer_width() = 64;
+
+  auto const [schema, data] = rebuild_metadata(lgr, md, fsopts.get(), fs,
+                                               {.enable_sparse_files = true});
+  reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(), {});
+  auto const rebuilt = reader::internal::metadata_v2_utils(mv2).thaw();
+  EXPECT_EQ(md.preferred_path_separator(), rebuilt->preferred_path_separator());
+  EXPECT_EQ(md.source_system(), rebuilt->source_system());
 }
 
 TEST(metadata_options, output_stream) {

@@ -657,6 +657,30 @@ TEST_F(global_metadata_test, check_valid_metadata_baselines) {
   EXPECT_NO_THROW(check(make_valid_metadata_with_subdir()));
 }
 
+TEST_F(global_metadata_test, check_source_system_and_devices) {
+  auto raw = make_valid_metadata();
+
+  raw.devices_v1().emplace();
+  EXPECT_NO_THROW(check(raw));
+
+  auto& system = raw.source_system().ensure();
+  system.os() = "linux";
+  system.posix() = true;
+  system.big_endian() = false;
+  system.pointer_width() = 64;
+
+  // Even an empty legacy device table must not coexist with source_system.
+  EXPECT_THAT([&] { check(raw); },
+              throws_error("devices_v1 and source_system cannot be present at "
+                           "the same time"));
+
+  raw.devices_v1().reset();
+  EXPECT_NO_THROW(check(raw));
+
+  raw.devices().emplace();
+  EXPECT_NO_THROW(check(raw));
+}
+
 TEST_F(global_metadata_test, check_chunks_sparse_features) {
   using dwarfs::internal::feature;
   using dwarfs::internal::feature_set;

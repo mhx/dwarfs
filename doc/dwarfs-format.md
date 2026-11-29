@@ -891,6 +891,15 @@ and are not required for basic traversal:
   from `dwarfs_version` or the first entry in `metadata_version_history`
   if possible. If there is any ambiguity, it will be left unset.
 
+- `source_system` identifies the system and ABI of the DwarFS binary
+  that originally created the image: the OS name (`os`), whether it uses
+  POSIX or Windows filesystem semantics (`posix`), native byte order
+  (`big_endian`), and pointer width in bits (`pointer_width`). The OS
+  name is serialized as a string so that readers can display names added
+  by newer versions. This field is always set for newly created images
+  since v0.16.0 and preserved across metadata rebuilds. If absent in a
+  legacy image, it will remain absent when rebuilding the image.
+
 - `preferred_path_separator` stores the path separator character code
   of the original file system (e.g. `/` or `\`), allowing tools to
   faithfully reproduce paths on extraction.

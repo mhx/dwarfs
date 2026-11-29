@@ -265,6 +265,31 @@ struct history_entry {
 }
 
 /**
+ * The stringified enumerator names are stored in system_identification.os.
+ * Enumerator names must *never* be reused or renamed.
+ */
+enum source_os {
+  unknown = 0,
+  linux = 1,
+  windows = 2,
+  macos = 3,
+  freebsd = 4,
+  openbsd = 5,
+  netbsd = 6,
+  dragonflybsd = 7,
+}
+
+/**
+ * System and ABI of the binary that originally created the image.
+ */
+struct system_identification {
+   1: string os              // stringified source_os enumerator
+   2: bool   posix           // true if POSIX, false if Windows
+   3: bool   big_endian      // true if big-endian, false if little-endian
+   4: UInt8  pointer_width   // in bits
+}
+
+/**
  * File System Metadata
  *
  * This is the root structure for all file system metadata.
@@ -557,4 +582,7 @@ struct metadata {
    // the file system image, if known. Preserved across metadata
    // rebuilds.
   40: optional string           initial_dwarfs_version
+
+   // System and ABI of the original creator, preserved across rebuilds.
+  41: optional system_identification source_system
 }

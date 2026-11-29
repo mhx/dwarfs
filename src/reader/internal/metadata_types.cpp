@@ -958,6 +958,12 @@ std::size_t get_device_count(global_metadata::Meta const& meta) {
                  "devices_v1 and devices cannot be present at the same time");
   }
 
+  if (meta.devices_v1() && meta.source_system()) {
+    DWARFS_THROW(
+        runtime_error,
+        "devices_v1 and source_system cannot be present at the same time");
+  }
+
   if (meta.devices()) {
     return meta.devices()->size();
   }

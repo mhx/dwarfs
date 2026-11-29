@@ -105,6 +105,51 @@ TEST(dwarfsck_test, initial_dwarfs_version) {
   }
 }
 
+TEST(dwarfsck_test, source_system) {
+  auto const image = build_test_image({"--no-history"});
+  nlohmann::json system;
+
+  {
+    auto t = dwarfsck_tester::create_with_image(image);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-j", "-d1"})) << t.err();
+    auto const info = nlohmann::json::parse(t.out());
+    ASSERT_TRUE(info.contains("source_system"));
+    system = info["source_system"];
+    ASSERT_TRUE(system.is_object());
+    EXPECT_TRUE(system["os"].is_string());
+    EXPECT_TRUE(system["posix"].is_boolean());
+    EXPECT_TRUE(system["big_endian"].is_boolean());
+    EXPECT_TRUE(system["pointer_width"].is_number_unsigned());
+  }
+
+  {
+    auto t = dwarfsck_tester::create_with_image(image);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-d1"})) << t.err();
+    auto const expected = fmt::format(
+        "source system: {}, {}, {}, {}-bit\n", system["os"].get<std::string>(),
+        system["posix"].get<bool>() ? "POSIX" : "non-POSIX",
+        system["big_endian"].get<bool>() ? "big-endian" : "little-endian",
+        system["pointer_width"].get<unsigned>());
+    EXPECT_THAT(t.out(), ::testing::HasSubstr(expected));
+  }
+
+  {
+    auto const legacy = read_file(test_dir / "compat" / "compat-v0.5.6.dwarfs");
+    auto t = dwarfsck_tester::create_with_image(legacy);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-j", "-d1"})) << t.err();
+    auto const info = nlohmann::json::parse(t.out());
+    ASSERT_TRUE(info.contains("source_system"));
+    EXPECT_TRUE(info["source_system"].is_null());
+  }
+
+  {
+    auto const legacy = read_file(test_dir / "compat" / "compat-v0.5.6.dwarfs");
+    auto t = dwarfsck_tester::create_with_image(legacy);
+    ASSERT_EQ(0, t.run({"image.dwarfs", "--no-check", "-d1"})) << t.err();
+    EXPECT_THAT(t.out(), ::testing::HasSubstr("source system: unknown\n"));
+  }
+}
+
 TEST(dwarfsck_test, check_exclusive) {
   auto t = dwarfsck_tester::create_with_image();
   EXPECT_NE(0, t.run({"image.dwarfs", "--no-check", "--check-integrity"}))

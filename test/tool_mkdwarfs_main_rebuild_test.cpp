@@ -144,6 +144,53 @@ TEST(mkdwarfs_test, rebuild_initial_dwarfs_version) {
   }
 }
 
+TEST(mkdwarfs_test, rebuild_source_system) {
+  std::string const image_file = "test.dwarfs";
+  auto const fresh = build_test_image({"--no-history"});
+  auto const legacy = read_file(test_dir / "compat" / "compat-v0.5.6.dwarfs");
+
+  for (auto const* image : {&fresh, &legacy}) {
+    SCOPED_TRACE(image == &fresh ? "fresh" : "legacy");
+
+    auto t = mkdwarfs_tester::create_with_image(*image, image_file);
+    auto const original = fsinfo_json(t.fs_from_file(image_file), 1);
+
+    ASSERT_TRUE(original.contains("source_system"));
+    EXPECT_EQ(image == &legacy, original["source_system"].is_null());
+
+    for (auto const* option : {
+             "--recompress=none",
+             "--recompress=all",
+             "--rebuild-metadata",
+             "--change-block-size",
+         }) {
+      SCOPED_TRACE(option);
+
+      auto t2 = mkdwarfs_tester::create_with_image(*image, image_file);
+      std::vector<std::string> args{
+          "-i",
+          image_file,
+          "-o",
+          "-",
+          option,
+          "--no-history",
+          "--no-metadata-version-history",
+      };
+
+      if (std::string_view(option) == "--change-block-size") {
+        args.push_back("-S14");
+      }
+
+      ASSERT_EQ(0, t2.run(args)) << t2.err();
+
+      auto const info = fsinfo_json(t2.fs_from_stdout(), 1);
+
+      ASSERT_TRUE(info.contains("source_system"));
+      EXPECT_EQ(original["source_system"], info["source_system"]);
+    }
+  }
+}
+
 TEST(mkdwarfs_test, recover_initial_dwarfs_version_from_history) {
   std::string const image_file = "test.dwarfs";
 

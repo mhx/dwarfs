@@ -22,7 +22,10 @@
  */
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
+#include <climits>
+#include <cstdint>
 #include <ctime>
 #include <filesystem>
 #include <optional>
@@ -41,6 +44,7 @@
 #include <dwarfs/history.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/semver.h>
+#include <dwarfs/thrift_lite/enum_utils.h>
 #include <dwarfs/util.h>
 #include <dwarfs/version.h>
 #include <dwarfs/writer/metadata_options.h>
@@ -73,6 +77,46 @@ constexpr semver kMinRebuildVersion{0, 13, 0};
 
 std::string current_dwarfs_version() {
   return std::string(kLibdwarfsPrefix) + DWARFS_GIT_ID;
+}
+
+thrift::metadata::system_identification current_source_system() {
+  using thrift::metadata::source_os;
+
+  constexpr auto os =
+#if defined(_WIN32)
+      source_os::windows
+#elif defined(__linux__)
+      source_os::linux
+#elif defined(__APPLE__)
+      source_os::macos
+#elif defined(__FreeBSD__)
+      source_os::freebsd
+#elif defined(__OpenBSD__)
+      source_os::openbsd
+#elif defined(__NetBSD__)
+      source_os::netbsd
+#elif defined(__DragonFly__)
+      source_os::dragonflybsd
+#else
+      source_os::unknown
+#endif
+      ;
+
+  constexpr auto ptr_width = sizeof(void*) * CHAR_BIT;
+
+  thrift::metadata::system_identification system;
+  using ptr_width_t = std::decay_t<decltype(system.pointer_width().value())>;
+
+  static_assert(std::endian::native == std::endian::big ||
+                std::endian::native == std::endian::little);
+  static_assert(std::in_range<ptr_width_t>(ptr_width));
+
+  system.os() = std::string(thrift_lite::enum_to_string(os).value());
+  system.posix() = os != source_os::windows;
+  system.big_endian() = std::endian::native == std::endian::big;
+  system.pointer_width() = static_cast<ptr_width_t>(ptr_width);
+
+  return system;
 }
 
 std::optional<std::string_view>
@@ -137,6 +181,12 @@ std::optional<fs_source_os>
 try_detect_source_os(logger& lgr, thrift::metadata::metadata const& md,
                      history const& hist, metadata_options const& opts) {
   LOG_PROXY(debug_logger_policy, lgr);
+
+  // Explicit provenance takes precedence over history, heuristics and hints
+
+  if (auto const system = md.source_system()) {
+    return parse_fs_source_os(*system->os());
+  }
 
   // If we have a filesystem history, try to go back to the first entry
 
@@ -301,6 +351,7 @@ class metadata_builder_ final : public metadata_builder::impl {
     DWARFS_CHECK(!options.source_os_hint.has_value(),
                  "source OS hint is only allowed when rebuilding metadata");
     md_.initial_dwarfs_version() = current_dwarfs_version();
+    md_.source_system() = current_source_system();
   }
 
   template <typename T>
@@ -1487,6 +1538,7 @@ void metadata_builder_<LoggerPolicy>::upgrade_from_pre_v2_2() {
   newmd.timestamp_base().copy_from(md_.timestamp_base());
   newmd.timestamp_base_subsec().copy_from(md_.timestamp_base_subsec());
   newmd.initial_dwarfs_version().copy_from(md_.initial_dwarfs_version());
+  newmd.source_system().copy_from(md_.source_system());
   newmd.block_size().copy_from(md_.block_size());
   newmd.total_fs_size().copy_from(md_.total_fs_size());
   newmd.devices_v1().copy_from(md_.devices_v1());
@@ -1607,6 +1659,12 @@ void metadata_builder_<LoggerPolicy>::try_repair_metadata() {
 
 template <typename LoggerPolicy>
 void metadata_builder_<LoggerPolicy>::try_repair_path_separator() {
+  // Images with explicit source system information were created after the
+  // preferred path separator bug was fixed.
+  if (md_.source_system()) {
+    return;
+  }
+
   // Check if the preferred path separator has been altered during
   // a previous metadata rebuild.
 

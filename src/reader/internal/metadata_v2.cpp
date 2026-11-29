@@ -723,6 +723,8 @@ class metadata_v2_data {
                          readlink_mode mode = readlink_mode::raw) const;
 
   device_number_layout get_device_number_layout() const {
+    assert(!meta_.source_system());
+
     if (auto const os = options_.source_os_hint) {
       switch (*os) {
       case fs_source_os::unknown:
@@ -905,6 +907,11 @@ metadata_v2_data::metadata_v2_data(
     if (meta_.devices_v1() && meta_.devices()) {
       DWARFS_THROW(runtime_error, "metadata inconsistency: both devices_v1 and "
                                   "devices are present");
+    }
+
+    if (meta_.devices_v1() && meta_.source_system()) {
+      DWARFS_THROW(runtime_error, "metadata inconsistency: both devices_v1 and "
+                                  "source_system are present");
     }
 
     auto const device_count =
@@ -1725,6 +1732,17 @@ metadata_v2_data::info_as_json(fsinfo_options const& opts,
     info["created_on"] = fmt::format("{:%FT%T}", safe_localtime(ts.value()));
   }
 
+  if (auto const system = meta_.source_system()) {
+    info["source_system"] = {
+        {"os", system->os()},
+        {"posix", system->posix()},
+        {"big_endian", system->big_endian()},
+        {"pointer_width", system->pointer_width()},
+    };
+  } else {
+    info["source_system"] = nullptr;
+  }
+
   if (auto features = meta_.features(); features) {
     info["features"] = *features;
   }
@@ -1903,6 +1921,15 @@ void metadata_v2_data::dump(
   if (auto ts = meta_.create_timestamp()) {
     os << "created on: " << fmt::format("{:%F %T}", safe_localtime(*ts))
        << "\n";
+  }
+
+  if (auto const system = meta_.source_system()) {
+    os << "source system: " << system->os() << ", "
+       << (system->posix() ? "POSIX" : "non-POSIX") << ", "
+       << (system->big_endian() ? "big-endian" : "little-endian") << ", "
+       << static_cast<unsigned>(system->pointer_width()) << "-bit\n";
+  } else {
+    os << "source system: unknown\n";
   }
 
   if (auto features = meta_.features(); features && !features->empty()) {
