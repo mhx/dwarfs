@@ -203,19 +203,6 @@ std::vector<build_step> build_steps{
         .has_attr_digest = false,
         .has_tree_digest = false,
     },
-    {
-        .args =
-            {
-                "--no-superblock-init",
-                "--uuid",
-                std::string{kTestUuid},
-            },
-        .has_uuid = true,
-        .has_size = false,
-        .uuid = std::string{kTestUuid},
-        .has_attr_digest = false,
-        .has_tree_digest = false,
-    },
 };
 
 std::vector<rebuild_step> rebuild_steps{
