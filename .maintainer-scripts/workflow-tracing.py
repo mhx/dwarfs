@@ -32,7 +32,13 @@ def main():
     parser.add_argument(
         "-j",
         "--job",
-        help="GitHub Actions job id to trace",
+        help="GitHub Actions workflow run ID to trace",
+    )
+    parser.add_argument(
+        "-a",
+        "--attempt",
+        type=int,
+        help="Workflow run attempt number (default: latest)",
     )
     parser.add_argument(
         "-o",
@@ -62,21 +68,36 @@ def main():
         parser.print_help()
         exit(1)
 
+    if args.attempt is not None:
+        if args.attempt < 1:
+            parser.error("--attempt must be a positive integer")
+        if args.input is not None:
+            parser.error("--attempt cannot be used with --input")
+
+    if args.attempt is not None and args.ninja:
+        print("Warning: archived build and Ninja logs are keyed by run ID, "
+              "not attempt; use --log-base with matching archived logs.")
+
     if args.input:
         # Load the GitHub API output
         with open(args.input, "r") as f:
             data = json.load(f)
     else:
+        endpoint = f"/repos/mhx/dwarfs/actions/runs/{args.job}"
+        if args.attempt is not None:
+            endpoint += f"/attempts/{args.attempt}"
         result = subprocess.run([
             "gh",
             "api",
             "--paginate",
-            f"/repos/mhx/dwarfs/actions/runs/{args.job}/jobs",
+            "--slurp",
+            f"{endpoint}/jobs?per_page=100",
         ], check=True, capture_output=True)
-        data = json.loads(result.stdout)
+        data = {"jobs": [job for page in json.loads(result.stdout)
+                         for job in page["jobs"]]}
 
     # The API may nest under 'jobs'
-    jobs = data.get("jobs", data)
+    jobs = data.get("jobs", data) if isinstance(data, dict) else data
     events = []
 
     job_events = 0
@@ -87,6 +108,9 @@ def main():
             t = parse_iso8601(job["started_at"])
             if t0 is None or t < t0:
                 t0 = t
+
+    if t0 is None:
+        parser.error("No started jobs found in the selected run")
 
     print(f"Trace start time: {t0.isoformat()}")
 
