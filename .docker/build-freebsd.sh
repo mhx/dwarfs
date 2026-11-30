@@ -14,6 +14,10 @@ export GITHUB_RUN_NUMBER="${GITHUB_RUN_NUMBER:-0}"
 export BUILD_MODE="${BUILD_MODE:-Release}"
 export CMAKE_ARGS="${CMAKE_ARGS:-}"
 
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_CTEST_COST_DIR=/work/.dwarfs-ctest-cost/freebsd/${BUILD_MODE}"
+fi
+
 # Source tarball path (NFS is nullfs-mounted from host)
 SRC_TARBALL="/mnt/opensource/artifacts/dwarfs/cache/dwarfs-source-${GITHUB_RUN_NUMBER}.tar.zst"
 test -r "${SRC_TARBALL}"
@@ -33,5 +37,10 @@ cmake --fresh \
   ${CMAKE_ARGS}
 
 cmake --build "${RUNNER_TEMP}/build" -j"$(sysctl -n hw.ncpu)"
-ctest --test-dir "${RUNNER_TEMP}/build" --output-on-failure -j"$(sysctl -n hw.ncpu)"
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  CTEST_PARALLEL_LEVEL="$(sysctl -n hw.ncpu)" \
+    cmake --build "${RUNNER_TEMP}/build" --target test_ci
+else
+  ctest --test-dir "${RUNNER_TEMP}/build" --output-on-failure -j"$(sysctl -n hw.ncpu)"
+fi
 cmake --build "${RUNNER_TEMP}/build" --target realclean

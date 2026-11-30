@@ -224,6 +224,7 @@ include(GNUInstallDirs)
 if(WITH_TESTS)
   set(CMAKE_CTEST_ARGUMENTS "-j" "--progress" "--output-on-failure" "--output-junit" "ctest.xml")
   include(${CMAKE_SOURCE_DIR}/cmake/need_gtest.cmake)
+  include(${CMAKE_SOURCE_DIR}/cmake/ctest_cost.cmake)
 endif()
 
 include(${CMAKE_SOURCE_DIR}/cmake/need_blake3.cmake)

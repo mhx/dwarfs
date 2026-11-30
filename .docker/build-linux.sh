@@ -379,6 +379,12 @@ else
   CMAKE_ARGS="${CMAKE_ARGS} -DWITH_TESTS=1"
   RUN_TESTS="ctest --output-on-failure -j$(nproc) --output-junit ctest.xml"
   COPY_TEST_LOGS="${BUILD_TARGET} copy_test_logs"
+  if [[ -n "$GITHUB_RUN_ID" ]]; then
+    COST_DIR="/local/ctest-cost/${RUNNER_NAME}/${BUILD_ARCH}-${BUILD_DIST}/${CROSS_ARCH:-native}/${BUILD_TYPE}"
+    COST_DIR="${COST_DIR}/slow-${DWARFS_SKIP_SLOW_TESTS:-0}_fuse-${DWARFS_SKIP_FUSE_TESTS:-0}"
+    CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_CTEST_COST_DIR=${COST_DIR}"
+    RUN_TESTS="env CTEST_PARALLEL_LEVEL=$(nproc) cmake --build . --target test_ci"
+  fi
 fi
 
 CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_ARTIFACTS_DIR=/artifacts"
