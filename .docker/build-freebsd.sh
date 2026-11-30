@@ -16,6 +16,8 @@ export CMAKE_ARGS="${CMAKE_ARGS:-}"
 
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
   CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_CTEST_COST_DIR=/work/.dwarfs-ctest-cost/freebsd/${BUILD_MODE}"
+  CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_ARTIFACTS_DIR=/mnt/opensource/artifacts/dwarfs"
+  CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_TEST_LOG_ID=freebsd-$(uname -m)-${BUILD_MODE}"
 fi
 
 # Source tarball path (NFS is nullfs-mounted from host)
@@ -40,6 +42,7 @@ cmake --build "${RUNNER_TEMP}/build" -j"$(sysctl -n hw.ncpu)"
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
   CTEST_PARALLEL_LEVEL="$(sysctl -n hw.ncpu)" \
     cmake --build "${RUNNER_TEMP}/build" --target test_ci
+  cmake --build "${RUNNER_TEMP}/build" --target copy_test_logs
 else
   ctest --test-dir "${RUNNER_TEMP}/build" --output-on-failure -j"$(sysctl -n hw.ncpu)"
 fi

@@ -1655,12 +1655,32 @@ if(DEFINED ENV{GITHUB_REF_TYPE})
                 ${DWARFS_ARTIFACTS_DIR}/cache/dwarfs-source-$ENV{GITHUB_RUN_NUMBER}${PACKAGE_EXT}
   )
 
-  add_custom_target(copy_test_logs
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${ARTIFACTS_FULL_PATH}
-    COMMAND ${CMAKE_COMMAND} -E copy
-        ${CMAKE_CURRENT_BINARY_DIR}/ctest.xml
-        ${ARTIFACTS_FULL_PATH}/${CMAKE_PROJECT_NAME}-${DWARFS_ARTIFACT_ID}-ctest.xml
-  )
+  set(DWARFS_TEST_LOG_ID "" CACHE STRING "Unique CI config id for test logs")
+
+  if(WITH_TESTS AND DWARFS_ARTIFACTS_DIR)
+    if(NOT DWARFS_TEST_LOG_ID MATCHES "^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+      message(FATAL_ERROR "DWARFS_TEST_LOG_ID must be a nonempty filename-safe CI config id")
+    endif()
+
+    set(TEST_LOG_PHASE "")
+    if(WITH_LIBDWARFS)
+      string(APPEND TEST_LOG_PHASE "-lib")
+    endif()
+    if(WITH_TOOLS)
+      string(APPEND TEST_LOG_PHASE "-tools")
+    endif()
+    if(WITH_FUSE_DRIVER)
+      string(APPEND TEST_LOG_PHASE "-fuse")
+    endif()
+
+    add_custom_target(copy_test_logs
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${ARTIFACTS_FULL_PATH}"
+      COMMAND ${CMAKE_COMMAND} -E copy
+          "${CMAKE_CURRENT_BINARY_DIR}/ctest.xml"
+          "${ARTIFACTS_FULL_PATH}/${CMAKE_PROJECT_NAME}-${PRJ_VERSION_FULL}-${DWARFS_TEST_LOG_ID}${TEST_LOG_PHASE}-ctest.xml"
+      VERBATIM
+    )
+  endif()
 
   if(STATIC_BUILD_DO_NOT_USE OR WIN32)
     if(NOT ONLY_UNIVERSAL_BINARIES)
