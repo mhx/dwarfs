@@ -173,6 +173,11 @@ INSTANTIATE_TEST_SUITE_P(
 struct split_case {
   std::string env;
   std::vector<std::string> argv;
+
+  friend std::ostream& operator<<(std::ostream& os, split_case const& c) {
+    return os << testing::PrintToString(c.env) << " -> "
+              << testing::PrintToString(c.argv);
+  }
 };
 
 class windows_pager_split_test : public testing::TestWithParam<split_case> {};
