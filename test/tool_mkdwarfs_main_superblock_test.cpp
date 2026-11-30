@@ -54,6 +54,7 @@ constexpr inline filesystem_version FS_VERSION_ACCEPTED{MAJOR_VERSION,
 
 struct build_step {
   std::vector<std::string> args;
+  bool compact_fixture{true};
   bool legacy_image{false};
   bool has_superblock{true};
   bool has_uuid{true};
@@ -85,7 +86,7 @@ struct rebuild_step {
   std::optional<std::string> uuid{};
   std::optional<bool> has_attr_digest{};
   std::optional<bool> has_tree_digest{};
-  std::optional<std::string_view> attr_digest{};
+  bool normalized_attr_digest{false};
 
   friend std::ostream& operator<<(std::ostream& os, rebuild_step const& test) {
     os << fmt::format("args={}", fmt::join(test.args, ","));
@@ -120,6 +121,13 @@ constexpr std::string_view kAttrDigestNorm{
 constexpr std::string_view kTreeDigest{
     "01786e7be69d7460976bb7d721a3a170019691865bdba2a8e5954287025567ea"};
 
+constexpr std::string_view kCompactAttrDigest{
+    "68ed553975964132c59e082374af40c15c840118f01baca42015bb41d9197f8a"};
+constexpr std::string_view kCompactAttrDigestNorm{
+    "566ee9b781987662cba4915b504b51592df5af413bfdfc24fc787892acc2e258"};
+constexpr std::string_view kCompactTreeDigest{
+    "a0eeabb3899f5d24f553c1648def3225724dedadae1de6caf7ed517e73bcb1c2"};
+
 constexpr std::string_view kTestUuid{"1fe2720a-2a81-446b-afc4-28cae43edade"};
 
 std::vector<build_step> build_steps{
@@ -135,6 +143,7 @@ std::vector<build_step> build_steps{
     },
     {
         .args = {"--image-size-alignment=512"},
+        .compact_fixture = false,
         .legacy_image = true,
         .has_superblock = false,
         .size_alignment = 512,
@@ -256,7 +265,7 @@ std::vector<rebuild_step> rebuild_steps{
         .args = {"--rebuild-metadata", "--chmod=norm"},
         .has_attr_digest = true,
         .has_tree_digest = true,
-        .attr_digest = kAttrDigestNorm,
+        .normalized_attr_digest = true,
     },
     {
         .args = {"--recompress=none", "--no-superblock-init"},
@@ -303,7 +312,7 @@ std::vector<rebuild_step> rebuild_steps{
                  "--superblock-digests=none"},
         .has_attr_digest = false,
         .has_tree_digest = false,
-        .attr_digest = kAttrDigestNorm,
+        .normalized_attr_digest = true,
     },
 };
 
@@ -395,10 +404,29 @@ TEST_P(write_superblock_test, write_superblock) {
   auto const [build, build_has_header] = GetParam();
   auto const header = loremipsum(321);
 
+#if defined(DWARFS_TEST_RUNNING_ON_TSAN) || defined(__SANITIZE_THREAD__)
+  bool const compact_fixture = false;
+#else
+  bool const compact_fixture = build.compact_fixture;
+#endif
+
+  auto const fixture_attr_digest =
+      compact_fixture ? kCompactAttrDigest : kAttrDigest;
+  auto const fixture_attr_digest_norm =
+      compact_fixture ? kCompactAttrDigestNorm : kAttrDigestNorm;
+  auto const fixture_tree_digest =
+      compact_fixture ? kCompactTreeDigest : kTreeDigest;
+
   mkdwarfs_tester t;
 
   std::vector<std::string> args = {"-i", "/", "-o", "test.dwarfs", "-l1"};
   args.insert(args.end(), build.args.begin(), build.args.end());
+
+  if (compact_fixture) {
+    args.push_back("-F");
+    args.push_back("- /ipsum.txt");
+    args.push_back("-S15");
+  }
 
   if (!build.legacy_image) {
     args.push_back("--no-backwards-compat");
@@ -470,11 +498,11 @@ TEST_P(write_superblock_test, write_superblock) {
       EXPECT_EQ(tree_dig.has_value(), build.has_tree_digest);
 
       if (build.has_attr_digest) {
-        EXPECT_EQ(attr_dig.hex(), kAttrDigest);
+        EXPECT_EQ(attr_dig.hex(), fixture_attr_digest);
       }
 
       if (build.has_tree_digest) {
-        EXPECT_EQ(tree_dig.hex(), kTreeDigest);
+        EXPECT_EQ(tree_dig.hex(), fixture_tree_digest);
       }
     } else {
       auto const kExpectedError = build.legacy_image
@@ -513,13 +541,13 @@ TEST_P(write_superblock_test, write_superblock) {
     }
 
     if (build.has_superblock && build.has_attr_digest) {
-      EXPECT_EQ(digests.attr_digest.hex(), kAttrDigest);
-      EXPECT_EQ(computed_digests->attr_digest.hex(), kAttrDigest);
+      EXPECT_EQ(digests.attr_digest.hex(), fixture_attr_digest);
+      EXPECT_EQ(computed_digests->attr_digest.hex(), fixture_attr_digest);
     }
 
     if (build.has_superblock && build.has_tree_digest) {
-      EXPECT_EQ(digests.tree_digest.hex(), kTreeDigest);
-      EXPECT_EQ(computed_digests->tree_digest.hex(), kTreeDigest);
+      EXPECT_EQ(digests.tree_digest.hex(), fixture_tree_digest);
+      EXPECT_EQ(computed_digests->tree_digest.hex(), fixture_tree_digest);
     }
   }
 
@@ -620,11 +648,11 @@ TEST_P(write_superblock_test, write_superblock) {
       EXPECT_EQ(tree_dig.has_value(), has_tree_digest);
 
       if (has_attr_digest) {
-        EXPECT_EQ(attr_dig.hex(), kAttrDigest);
+        EXPECT_EQ(attr_dig.hex(), fixture_attr_digest);
       }
 
       if (has_tree_digest) {
-        EXPECT_EQ(tree_dig.hex(), kTreeDigest);
+        EXPECT_EQ(tree_dig.hex(), fixture_tree_digest);
       }
     } else {
       auto const kExpectedError = build.legacy_image
@@ -664,13 +692,13 @@ TEST_P(write_superblock_test, write_superblock) {
     }
 
     if (build.has_superblock && has_attr_digest) {
-      EXPECT_EQ(digests.attr_digest.hex(), kAttrDigest);
-      EXPECT_EQ(computed_digests->attr_digest.hex(), kAttrDigest);
+      EXPECT_EQ(digests.attr_digest.hex(), fixture_attr_digest);
+      EXPECT_EQ(computed_digests->attr_digest.hex(), fixture_attr_digest);
     }
 
     if (build.has_superblock && has_tree_digest) {
-      EXPECT_EQ(digests.tree_digest.hex(), kTreeDigest);
-      EXPECT_EQ(computed_digests->tree_digest.hex(), kTreeDigest);
+      EXPECT_EQ(digests.tree_digest.hex(), fixture_tree_digest);
+      EXPECT_EQ(computed_digests->tree_digest.hex(), fixture_tree_digest);
     }
   }
 
@@ -710,7 +738,9 @@ TEST_P(write_superblock_test, write_superblock) {
 
     auto const expected_alignment = rebuild.size_alignment.value_or(
         build.has_superblock ? build.size_alignment : 1);
-    auto const expected_attr_digest = rebuild.attr_digest.value_or(kAttrDigest);
+    auto const expected_attr_digest = rebuild.normalized_attr_digest
+                                          ? fixture_attr_digest_norm
+                                          : fixture_attr_digest;
 
     std::optional<std::string> rewritten_uuid;
 
@@ -783,7 +813,7 @@ TEST_P(write_superblock_test, write_superblock) {
         }
 
         if (rebuild.has_tree_digest.value_or(build.has_tree_digest)) {
-          EXPECT_EQ(tree_dig.hex(), kTreeDigest);
+          EXPECT_EQ(tree_dig.hex(), fixture_tree_digest);
         }
       } else {
         auto const kExpectedError = rebuild.legacy_image
@@ -831,8 +861,8 @@ TEST_P(write_superblock_test, write_superblock) {
 
       if (rebuild.has_superblock &&
           rebuild.has_tree_digest.value_or(build.has_tree_digest)) {
-        EXPECT_EQ(digests.tree_digest.hex(), kTreeDigest);
-        EXPECT_EQ(computed_digests->tree_digest.hex(), kTreeDigest);
+        EXPECT_EQ(digests.tree_digest.hex(), fixture_tree_digest);
+        EXPECT_EQ(computed_digests->tree_digest.hex(), fixture_tree_digest);
       }
     }
 
@@ -945,7 +975,7 @@ TEST_P(write_superblock_test, write_superblock) {
         }
 
         if (has_tree_digest) {
-          EXPECT_EQ(tree_dig.hex(), kTreeDigest);
+          EXPECT_EQ(tree_dig.hex(), fixture_tree_digest);
         }
       } else {
         auto const kExpectedError = rebuild.legacy_image
@@ -989,8 +1019,8 @@ TEST_P(write_superblock_test, write_superblock) {
       }
 
       if (rebuild.has_superblock && has_tree_digest) {
-        EXPECT_EQ(digests.tree_digest.hex(), kTreeDigest);
-        EXPECT_EQ(computed_digests->tree_digest.hex(), kTreeDigest);
+        EXPECT_EQ(digests.tree_digest.hex(), fixture_tree_digest);
+        EXPECT_EQ(computed_digests->tree_digest.hex(), fixture_tree_digest);
       }
     }
   }
