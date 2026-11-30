@@ -8,7 +8,7 @@ set -ex
 export CCACHE_CONFIGPATH=/workspace/.docker/ccache.conf
 
 if [[ -n "$GITHUB_RUN_ID" ]]; then
-    WORKFLOW_LOG_DIR="/artifacts/workflow-logs/${GITHUB_RUN_ID}"
+    WORKFLOW_LOG_DIR="/artifacts/workflow-logs/${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
     NINJA_LOG_FILE="${WORKFLOW_LOG_DIR}/ninja-${BUILD_ARCH},${CROSS_ARCH},${BUILD_DIST},${BUILD_TYPE}.log"
     BUILD_LOG_FILE="${WORKFLOW_LOG_DIR}/build-${BUILD_ARCH},${CROSS_ARCH},${BUILD_DIST},${BUILD_TYPE}.log"
     mkdir -p "$WORKFLOW_LOG_DIR"
