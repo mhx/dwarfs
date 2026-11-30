@@ -46,10 +46,19 @@ permissions:
 
 jobs:
   docker-build:
-    runs-on:
-      - self-hosted
-      - Linux
-      - ${{ inputs.build_arch }}
+    runs-on: >-
+      ${{ fromJSON(
+        inputs.build_arch == 'amd64' && inputs.cross_arch != '' &&
+        (
+          (
+            contains(format('-{0}-', inputs.build_type), '-small-') ||
+            contains(format('-{0}-', inputs.build_type), '-minimal-')
+          ) &&
+          '["self-hosted", "Linux", "amd64", "slow-qemu"]' ||
+          '["self-hosted", "Linux", "amd64", "fast-qemu"]'
+        ) ||
+        format('["self-hosted", "Linux", "{0}"]', inputs.build_arch)
+      ) }}
 
     # Building a docker container on RISC-V can take an awful long time
     timeout-minutes: 2880
