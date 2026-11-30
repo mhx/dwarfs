@@ -93,7 +93,8 @@ using packed_tuple_vector_types =
     ::testing::Types<packed_int_vector_selector,
                      compact_packed_int_vector_selector>;
 
-TYPED_TEST_SUITE(packed_int_vec_tuple_test, packed_tuple_vector_types);
+TYPED_TEST_SUITE(packed_int_vec_tuple_test, packed_tuple_vector_types,
+                 packed_storage_type_names);
 
 TYPED_TEST(packed_int_vec_tuple_test, basic_fixed_width) {
   using vec_type = typename TypeParam::template type<tuple_type>;

@@ -149,7 +149,8 @@ using packed_vector_type_types =
                      packed_int_vector_type_selector<int64_t>,
                      compact_packed_int_vector_type_selector<int64_t>>;
 
-TYPED_TEST_SUITE(packed_int_vec_core_test, packed_vector_type_types);
+TYPED_TEST_SUITE(packed_int_vec_core_test, packed_vector_type_types,
+                 packed_scalar_type_names);
 
 TYPED_TEST(packed_int_vec_core_test,
            compact_inline_capacity_boundary_uses_expected_representation) {
@@ -510,9 +511,8 @@ TYPED_TEST(packed_int_vec_core_test,
   EXPECT_EQ(vec.uses_heap(), used_heap);
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    cross_strategy_copy_construct_preserves_bits_and_values_and_inline_when_available) {
+TYPED_TEST(packed_int_vec_core_test,
+           cross_strategy_copy_construct_preserves_layout) {
   using fixed_vec = typename TypeParam::type;
   using auto_vec = typename TypeParam::auto_type;
   using size_type = typename fixed_vec::size_type;
@@ -553,9 +553,8 @@ TYPED_TEST(
   }
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    cross_strategy_copy_assignment_overwrites_existing_contents_and_preserves_bits) {
+TYPED_TEST(packed_int_vec_core_test,
+           cross_strategy_copy_assign_preserves_bits) {
   using fixed_vec = typename TypeParam::type;
   using auto_vec = typename TypeParam::auto_type;
   using size_type = typename fixed_vec::size_type;
@@ -591,9 +590,8 @@ TYPED_TEST(
   }
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    cross_policy_move_construct_from_heap_backed_source_preserves_bits_and_values) {
+TYPED_TEST(packed_int_vec_core_test,
+           cross_policy_heap_move_construct_preserves_data) {
   using dst_vec = typename TypeParam::type;
   using src_vec = opposite_fixed_vec_t<dst_vec>;
   using size_type = typename dst_vec::size_type;
@@ -616,9 +614,8 @@ TYPED_TEST(
   expect_moved_from_empty(src);
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    cross_policy_move_assignment_from_heap_backed_source_overwrites_existing_contents) {
+TYPED_TEST(packed_int_vec_core_test,
+           cross_policy_heap_move_assign_overwrites_data) {
   using dst_vec = typename TypeParam::auto_type;
   using src_vec = opposite_auto_vec_t<dst_vec>;
   using size_type = typename dst_vec::size_type;
@@ -645,9 +642,7 @@ TYPED_TEST(
   expect_moved_from_empty(src);
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    compact_inline_source_to_heap_only_copy_construction_uses_heap_fallback) {
+TYPED_TEST(packed_int_vec_core_test, inline_to_heap_copy_construct_fallback) {
   using compact_vec = std::conditional_t<
       TypeParam::type::has_inline_storage, typename TypeParam::type,
       compact_packed_int_vector<typename TypeParam::type::value_type>>;
@@ -684,9 +679,7 @@ TYPED_TEST(
   EXPECT_THAT(dst, ElementsAreArray(expected));
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    compact_inline_source_to_heap_only_copy_assignment_uses_heap_fallback) {
+TYPED_TEST(packed_int_vec_core_test, inline_to_heap_copy_assign_fallback) {
   using compact_vec = std::conditional_t<
       TypeParam::type::has_inline_storage, typename TypeParam::type,
       compact_packed_int_vector<typename TypeParam::type::value_type>>;
@@ -733,9 +726,8 @@ TYPED_TEST(
   EXPECT_THAT(src, ElementsAreArray(expected));
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    compact_inline_auto_source_to_heap_only_auto_copy_construction_uses_heap_fallback) {
+TYPED_TEST(packed_int_vec_core_test,
+           inline_auto_to_heap_auto_copy_construct_fallback) {
   using compact_vec =
       std::conditional_t<TypeParam::auto_type::has_inline_storage,
                          typename TypeParam::auto_type,
@@ -775,9 +767,8 @@ TYPED_TEST(
   EXPECT_THAT(dst, ElementsAreArray(expected));
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    compact_inline_auto_source_to_heap_only_auto_copy_assignment_uses_heap_fallback) {
+TYPED_TEST(packed_int_vec_core_test,
+           inline_auto_to_heap_auto_copy_assign_fallback) {
   using compact_vec =
       std::conditional_t<TypeParam::auto_type::has_inline_storage,
                          typename TypeParam::auto_type,
@@ -821,9 +812,8 @@ TYPED_TEST(
   EXPECT_THAT(dst, ElementsAreArray(expected));
 }
 
-TYPED_TEST(
-    packed_int_vec_core_test,
-    compact_inline_source_to_heap_only_move_construction_uses_copy_fallback) {
+TYPED_TEST(packed_int_vec_core_test,
+           inline_to_heap_move_construct_copy_fallback) {
   using compact_vec = std::conditional_t<
       TypeParam::type::has_inline_storage, typename TypeParam::type,
       compact_packed_int_vector<typename TypeParam::type::value_type>>;

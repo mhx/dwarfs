@@ -53,16 +53,19 @@ void expect_matches_model(Vec const& vec,
 
 template <std::integral T>
 struct auto_packed_vec {
+  static constexpr char const* storage_name = "heap";
   using type = auto_packed_int_vector<T>;
 };
 
 template <std::integral T>
 struct compact_packed_vec {
+  static constexpr char const* storage_name = "compact";
   using type = compact_auto_packed_int_vector<T>;
 };
 
 template <std::integral T>
 struct segmented_packed_vec {
+  static constexpr char const* storage_name = "segmented";
   using type = segmented_packed_int_vector<T, 16 / sizeof(T)>;
 };
 
@@ -85,8 +88,17 @@ using exact_value_preserving_vector_types =
                      compact_packed_vec<int8_t>,     //
                      segmented_packed_vec<int8_t>>;
 
+struct auto_packed_type_names {
+  template <typename Selector>
+  static std::string GetName(int) {
+    using vec = typename Selector::type;
+    return packed_scalar_name<typename vec::value_type>() + '_' +
+           Selector::storage_name;
+  }
+};
+
 TYPED_TEST_SUITE(auto_packed_int_vector_test,
-                 exact_value_preserving_vector_types);
+                 exact_value_preserving_vector_types, auto_packed_type_names);
 
 TYPED_TEST(auto_packed_int_vector_test, mixed_operations_stress) {
   using vec_type = typename TypeParam::type;

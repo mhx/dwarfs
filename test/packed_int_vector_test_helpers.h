@@ -23,12 +23,15 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <numeric>
 #include <random>
 #include <ranges>
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -50,6 +53,29 @@ template <container::packed_vector_value T>
 struct compact_packed_int_vector_type_selector {
   using type = container::compact_packed_int_vector<T>;
   using auto_type = container::compact_auto_packed_int_vector<T>;
+};
+
+template <typename T>
+std::string packed_scalar_name() {
+  return std::string{std::is_signed_v<T> ? "i" : "u"} +
+         std::to_string(sizeof(T) * CHAR_BIT);
+}
+
+struct packed_scalar_type_names {
+  template <typename Selector>
+  static std::string GetName(int) {
+    using vec = typename Selector::type;
+    return packed_scalar_name<typename vec::value_type>() +
+           (vec::has_inline_storage ? "_compact" : "_heap");
+  }
+};
+
+struct packed_storage_type_names {
+  template <typename Selector>
+  static std::string GetName(int) {
+    using vec = typename Selector::template type<uint32_t>;
+    return vec::has_inline_storage ? "compact" : "heap";
+  }
 };
 
 } // namespace dwarfs::test

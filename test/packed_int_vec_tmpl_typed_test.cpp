@@ -186,7 +186,8 @@ using packed_vector_types =
     ::testing::Types<packed_int_vector_selector,
                      compact_packed_int_vector_selector>;
 
-TYPED_TEST_SUITE(packed_int_vec_tmpl_test, packed_vector_types);
+TYPED_TEST_SUITE(packed_int_vec_tmpl_test, packed_vector_types,
+                 packed_storage_type_names);
 
 TYPED_TEST(packed_int_vec_tmpl_test, basic) {
   using vec_type = typename TypeParam::template type<uint32_t>;

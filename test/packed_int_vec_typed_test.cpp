@@ -89,7 +89,8 @@ using packed_vector_type_types =
                      compact_packed_int_vector_type_selector<uint64_t>,
                      packed_int_vector_type_selector<int64_t>>;
 
-TYPED_TEST_SUITE(packed_int_vec_test, packed_vector_type_types);
+TYPED_TEST_SUITE(packed_int_vec_test, packed_vector_type_types,
+                 packed_scalar_type_names);
 
 TYPED_TEST(packed_int_vec_test, value_proxy_can_assign_from_another_proxy) {
   using vec_type = typename TypeParam::auto_type;
