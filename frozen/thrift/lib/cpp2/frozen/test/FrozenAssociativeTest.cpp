@@ -190,7 +190,7 @@ TEST(FrozenMap, Nested) {
   EXPECT_EQ(l2.value(), 3);
 }
 
-TEST(Frozen, Empty) {
+TEST(Frozen, EmptyAssociativeLayout) {
   std::vector<int> zeros(100);
   // Only 1 byte needed to store length. All values represented in 0 bits,
   // since a zero-bit integer can faithfully reproduce 0.

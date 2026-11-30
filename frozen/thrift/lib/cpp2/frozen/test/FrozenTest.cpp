@@ -869,7 +869,7 @@ TEST(Frozen, FixedSizeString) {
   }
 }
 
-TEST(Frozen, Empty) {
+TEST(Frozen, EmptyStruct) {
   Empty s;
   auto view = freeze(s);
   (void)view;
