@@ -177,6 +177,11 @@ case "$RUNNER_NAME" in
     ;;
 esac
 
+if [[ "$BUILD_ARCH" == "arm64v8" ]] && [[ "-$BUILD_TYPE-" == *-lto-* ]] && [[ "-$BUILD_TYPE-" == *-ninja-* ]]; then
+    LINKER_JOBS=$(( $PARALLEL_JOBS / 2 ))
+    CMAKE_TOOL_ARGS="${CMAKE_TOOL_ARGS} -DCMAKE_JOB_POOLS=link=${LINKER_JOBS} -DCMAKE_JOB_POOL_LINK=link"
+fi
+
 echo "Using $PARALLEL_JOBS parallel jobs for building on ${RUNNER_NAME:-local machine}"
 
 BUILD_TOOL="cmake --build . -j$PARALLEL_JOBS"
