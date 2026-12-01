@@ -689,113 +689,131 @@ endif()
 if(WITH_TESTS)
   if(WITH_LIBDWARFS AND NOT ONLY_TOOLS_TEST)
     add_executable(dwarfs_unit_tests
-      test/activity_barrier_test.cpp
       test/align_advise_range_test.cpp
-      test/associative_vector_types_test.cpp
-      test/bits_test.cpp
-      test/bit_view_test.cpp
       test/block_merger_test.cpp
       test/block_range_test.cpp
-      test/byte_buffer_test.cpp
-      test/checksum_test.cpp
       test/chmod_transformer_test.cpp
-      test/chunked_append_only_vector_test.cpp
       test/command_line_test.cpp
-      test/compare_directories_test.cpp
-      test/completion_gate_test.cpp
-      test/compile_time_sort_test.cpp
-      test/conv_test.cpp
-      test/dense_map_index_test.cpp
-      test/dense_value_index_test.cpp
-      test/device_number_test.cpp
-      test/directory_walker_test.cpp
-      test/endian_test.cpp
+      test/console_writer_test.cpp
       test/entry_test.cpp
       test/error_test.cpp
       $<$<BOOL:${ENABLE_STACKTRACE}>:test/event_tracer_test.cpp>
+      test/file_reader_test.cpp
+      test/filesystem_test.cpp
+      test/fragment_category_test.cpp
+      test/global_metadata_test.cpp
+      test/input_entry_reader_test.cpp
+      test/metadata_requirements_test.cpp
+      test/nilsimsa_test.cpp
+      test/os_access_generic_test.cpp
+      test/superblock_editor_test.cpp
+      test/terminal_test.cpp
+      test/utils_test.cpp
+    )
+
+    add_executable(dwarfs_utility_unit_tests
+      test/activity_barrier_test.cpp
+      test/bits_test.cpp
+      test/byte_buffer_test.cpp
+      test/checksum_test.cpp
+      test/compare_directories_test.cpp
+      test/completion_gate_test.cpp
+      test/conv_test.cpp
+      test/device_number_test.cpp
+      test/directory_walker_test.cpp
       test/file_access_test.cpp
       test/file_range_utils_test.cpp
-      test/file_reader_test.cpp
       test/file_utils_test.cpp
       test/file_view_test.cpp
-      test/filesystem_test.cpp
-      test/filesystem_writer_test.cpp
-      test/fragment_category_test.cpp
       test/fsst_library_test.cpp
       test/fsst_test.cpp
       test/glob_matcher_test.cpp
-      test/global_metadata_test.cpp
-      test/input_entry_reader_test.cpp
       test/integral_value_parser_test.cpp
       test/lazy_value_test.cpp
-      test/lru_cache_test.cpp
-      test/map_utils_test.cpp
       test/mappable_file_test.cpp
       test/io_ops_test.cpp
-      test/metadata_requirements_test.cpp
-      test/metadata_test.cpp
-      test/nilsimsa_test.cpp
+      test/option_map_test.cpp
       test/options_test.cpp
       test/ordered_preparation_queue_test.cpp
-      test/option_map_test.cpp
-      test/os_access_generic_test.cpp
       test/packed_ptr_test.cpp
       test/pcm_sample_transformer_test.cpp
-      test/pinned_byte_span_store_test.cpp
       test/scoped_env_test.cpp
       test/scoped_output_capture_test.cpp
-      test/semver_test.cpp
-      test/small_fifo_test.cpp
-      test/sorted_array_map_test.cpp
-      test/sorted_array_set_test.cpp
       test/sparse_chunk_codec_test.cpp
       test/sparse_file_seeker_test.cpp
+      test/semver_test.cpp
       test/speedometer_test.cpp
-      test/stable_jagged_vector_test.cpp
       test/string_test.cpp
-      test/superblock_editor_test.cpp
       test/synchronized_test.cpp
-      test/console_writer_test.cpp
-      test/terminal_test.cpp
       test/test_iolayer_test.cpp
       test/test_logger_test.cpp
       test/thread_pool_test.cpp
       test/time_resolution_converter_test.cpp
       test/unicode_test.cpp
-      test/utils_test.cpp
       test/value_stream_quantile_estimator_test.cpp
       test/worker_group_test.cpp
       test/xattr_test.cpp
+
+      # categorizers
+      test/binary_categorizer_test.cpp
+      test/fits_categorizer_test.cpp
+      test/incompressible_categorizer_test.cpp
+      test/pcmaudio_categorizer_test.cpp
+      $<$<BOOL:${LIBMAGIC_FOUND}>:test/libmagic_categorizer_test.cpp>
+
+      # compressors
+      $<$<BOOL:${FLAC_FOUND}>:test/flac_compressor_test.cpp>
+      $<$<BOOL:${ENABLE_RICEPP}>:test/ricepp_compressor_test.cpp>
       test/zstd_compressor_test.cpp
     )
 
-    target_include_directories(dwarfs_unit_tests SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
+    target_include_directories(dwarfs_utility_unit_tests SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
 
-    add_executable(dwarfs_packed_int_vector_tests
+    add_executable(dwarfs_container_tests
+      test/associative_vector_types_test.cpp
+      test/bit_view_test.cpp
+      test/chunked_append_only_vector_test.cpp
+      test/compile_time_sort_test.cpp
+      test/dense_map_index_test.cpp
+      test/dense_value_index_test.cpp
+      test/endian_test.cpp
       test/index_based_span_test.cpp
+      test/lru_cache_test.cpp
+      test/map_utils_test.cpp
       test/packed_int_vec_auto_typed_test.cpp
       test/packed_int_vec_core_typed_test.cpp
       test/packed_int_vec_tmpl_typed_test.cpp
       test/packed_int_vec_tuple_typed_test.cpp
       test/packed_int_vec_typed_test.cpp
       test/packed_int_vector_test.cpp
+      test/pinned_byte_span_store_test.cpp
+      test/small_fifo_test.cpp
+      test/sorted_array_map_test.cpp
+      test/sorted_array_set_test.cpp
+      test/stable_jagged_vector_test.cpp
     )
-
-    add_executable(dwarfs_categorizer_tests
-      test/binary_categorizer_test.cpp
-      test/fits_categorizer_test.cpp
-      test/incompressible_categorizer_test.cpp
-      test/pcmaudio_categorizer_test.cpp
-      $<$<BOOL:${LIBMAGIC_FOUND}>:test/libmagic_categorizer_test.cpp>
-    )
+    target_link_libraries(dwarfs_container_tests PRIVATE phmap)
 
     add_executable(dwarfs_expensive_tests
       test/compat_test.cpp
       test/compute_fs_digests_test.cpp
       test/dwarfs_test.cpp
+      test/filesystem_writer_test.cpp
+      test/metadata_test.cpp
     )
 
-    add_executable(dwarfs_thrift_lite_tests
+    add_executable(dwarfs_thrift_tests
+      frozen/thrift/lib/cpp2/frozen/test/CompatibilityTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenAssociativeTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenDataValidationTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenEndianTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenHintTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenIntegralTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenRangeTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenSchemaTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenUtilTest.cpp
+      frozen/thrift/lib/cpp2/frozen/test/FrozenVectorAssociativeTest.cpp
       test/thrift_lite_assert_test.cpp
       test/thrift_lite_codegen_compat_test.cpp
       test/thrift_lite_codegen_debug_test.cpp
@@ -812,54 +830,30 @@ if(WITH_TESTS)
       test/thrift_lite_varint_test.cpp
     )
 
-    target_link_libraries(dwarfs_thrift_lite_tests PRIVATE dwarfs_thrift_lite_test_thrift)
-
-    add_executable(frozen_tests
-      frozen/thrift/lib/cpp2/frozen/test/CompatibilityTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenAssociativeTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenDataValidationTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenEndianTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenHintTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenIntegralTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenRangeTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenSchemaTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenUtilTest.cpp
-      frozen/thrift/lib/cpp2/frozen/test/FrozenVectorAssociativeTest.cpp
-    )
-
-    target_link_libraries(frozen_tests PRIVATE frozen_example_thrift frozen_compat_thrift)
-    target_compile_definitions(frozen_tests PRIVATE FROZEN_COMPAT_DATA_DIR=\"${CMAKE_SOURCE_DIR}/frozen/thrift/lib/cpp2/frozen/test/compatibility\")
+    target_link_libraries(dwarfs_thrift_tests PRIVATE dwarfs_thrift_lite_test_thrift frozen_example_thrift frozen_compat_thrift)
+    target_compile_definitions(dwarfs_thrift_tests PRIVATE FROZEN_COMPAT_DATA_DIR=\"${CMAKE_SOURCE_DIR}/frozen/thrift/lib/cpp2/frozen/test/compatibility\")
 
     list(APPEND DWARFS_TESTS
-      dwarfs_categorizer_tests
       dwarfs_expensive_tests
-      dwarfs_packed_int_vector_tests
+      dwarfs_container_tests
       dwarfs_unit_tests
-      dwarfs_thrift_lite_tests
-      frozen_tests
+      dwarfs_utility_unit_tests
+      dwarfs_thrift_tests
     )
-
-    if(FLAC_FOUND OR ENABLE_RICEPP)
-      add_executable(dwarfs_compressor_tests)
-      list(APPEND DWARFS_TESTS dwarfs_compressor_tests)
-      if(FLAC_FOUND)
-        target_sources(dwarfs_compressor_tests PRIVATE test/flac_compressor_test.cpp)
-      endif()
-      if(ENABLE_RICEPP)
-        target_sources(dwarfs_compressor_tests PRIVATE test/ricepp_compressor_test.cpp)
-      endif()
-    endif()
   endif()
 
   if(WITH_TOOLS AND NOT ONLY_TOOLS_TEST)
     add_executable(tool_main_test
+      test/block_cache_test.cpp
       test/tool_main_cmdline_test.cpp
       test/tool_main_logging_test.cpp
       test/tool_main_perfmon_test.cpp
       test/tool_dwarfsck_main_badfs_test.cpp
       test/tool_dwarfsck_main_basic_test.cpp
       test/tool_dwarfsextract_main_basic_test.cpp
+    )
+
+    add_executable(tool_mkdwarfs_main_test
       test/tool_mkdwarfs_main_basic_test.cpp
       test/tool_mkdwarfs_main_build_test.cpp
       test/tool_mkdwarfs_main_dereference_test.cpp
@@ -873,7 +867,7 @@ if(WITH_TESTS)
     )
 
     list(APPEND DWARFS_TESTS
-      block_cache_test
+      tool_mkdwarfs_main_test
       tool_main_test
     )
   endif()
@@ -891,10 +885,13 @@ if(WITH_TESTS)
         add_executable(pager_test_helper test/pager_test_helper.cpp)
       endif()
     endif()
-  endif()
-
-  if((WITH_TOOLS OR WITH_FUSE_DRIVER) AND WITH_MAN_OPTION AND NOT ONLY_TOOLS_TEST)
-    list(APPEND DWARFS_TESTS manpage_test)
+    if(WITH_MAN_OPTION AND NOT ONLY_TOOLS_TEST)
+      if(TARGET tool_main_test)
+        target_sources(tool_main_test PRIVATE test/manpage_test.cpp)
+      else()
+        list(APPEND DWARFS_TESTS manpage_test)
+      endif()
+    endif()
   endif()
 
   list(APPEND DWARFS_TESTS subprocess_test)
@@ -947,8 +944,24 @@ if(WITH_TESTS)
     SUBPROCESS_TEST_HELPER="$<TARGET_FILE:subprocess_test_helper>")
   add_dependencies(subprocess_test subprocess_test_helper)
 
+  if(TARGET tool_mkdwarfs_main_test)
+    target_link_libraries(tool_mkdwarfs_main_test PRIVATE dwarfs_tool_main_tester)
+  endif()
+
   if(TARGET tool_main_test)
     target_link_libraries(tool_main_test PRIVATE dwarfs_tool_main_tester PkgConfig::LIBARCHIVE)
+    if(WITH_TOOLS)
+      target_compile_definitions(tool_main_test PRIVATE DWARFS_WITH_TOOLS)
+    endif()
+    if(TARGET dwarfs_main)
+      target_compile_definitions(tool_main_test PRIVATE DWARFS_WITH_FUSE_DRIVER)
+      target_link_libraries(tool_main_test PRIVATE dwarfs_main)
+    endif()
+  endif()
+
+  if(TARGET manpage_test AND TARGET dwarfs_main)
+    target_compile_definitions(manpage_test PRIVATE DWARFS_WITH_FUSE_DRIVER)
+    target_link_libraries(manpage_test PRIVATE dwarfs_main)
   endif()
 
   if(TARGET dwarfs_unit_tests)
@@ -957,17 +970,6 @@ if(WITH_TESTS)
 
   if(TARGET dwarfs_expensive_tests)
     target_link_libraries(dwarfs_expensive_tests PRIVATE phmap dwarfs_internal)
-  endif()
-
-  if(TARGET manpage_test)
-    if(WITH_TOOLS)
-      target_compile_definitions(manpage_test PRIVATE DWARFS_WITH_TOOLS)
-      target_link_libraries(manpage_test PRIVATE mkdwarfs_main dwarfsck_main dwarfsextract_main)
-    endif()
-    if(TARGET dwarfs_main)
-      target_compile_definitions(manpage_test PRIVATE DWARFS_WITH_FUSE_DRIVER)
-      target_link_libraries(manpage_test PRIVATE dwarfs_main)
-    endif()
   endif()
 
   if(TARGET tools_test)
@@ -997,12 +999,7 @@ if(WITH_TESTS)
     )
   endif()
 
-  if(TARGET block_cache_test)
-    target_link_libraries(block_cache_test PRIVATE mkdwarfs_main)
-  endif()
-
-  foreach(tgt dwarfs_categorizer_tests
-              tool_main_test)
+  foreach(tgt tool_mkdwarfs_main_test tool_main_test)
     if(TARGET ${tgt})
       target_link_libraries(${tgt} PRIVATE dwarfs_writer)
     endif()
@@ -1024,7 +1021,7 @@ if(WITH_TESTS)
     dwarfs_discover_tests(${tgt} "")
   endforeach()
 
-  foreach(tgt dwarfs_categorizer_tests tools_test)
+  foreach(tgt tools_test)
     if(TARGET ${tgt})
       dwarfs_discover_tests(${tgt} ".iolayer-read" "DWARFS_IOLAYER_OPTS=open_mode=read")
       dwarfs_discover_tests(${tgt} ".iolayer-map-size" "DWARFS_IOLAYER_OPTS=max_eager_map_size=4k")
