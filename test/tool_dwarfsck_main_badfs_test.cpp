@@ -21,6 +21,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
 #include <filesystem>
 
 #include <gmock/gmock.h>
@@ -44,6 +45,8 @@ std::vector<std::string> find_all_filesystems() {
       files.push_back(e.path().filename().string());
     }
   }
+  // Tests cases must be sorted for sharding to work correctly.
+  std::ranges::sort(files);
   return files;
 }
 

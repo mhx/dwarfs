@@ -1009,40 +1009,25 @@ if(WITH_TESTS)
   endforeach()
 
   if(ENABLE_COVERAGE)
-    list(APPEND GTEST_COMMON_PROPERTIES
-         "ENVIRONMENT" "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/profile/%32m.profraw")
+    list(APPEND GTEST_COMMON_ENVIRONMENT
+         "LLVM_PROFILE_FILE=${CMAKE_BINARY_DIR}/profile/%32m.profraw")
   endif()
 
   if(ENABLE_TSAN)
-    list(APPEND GTEST_COMMON_PROPERTIES
-         "ENVIRONMENT" "TSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/tsan.supp")
+    list(APPEND GTEST_COMMON_ENVIRONMENT
+         "TSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/tsan.supp")
   endif()
 
-  if(CMAKE_VERSION VERSION_EQUAL 4.4.0)
-    set(CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE PRE_TEST)
-  endif()
+  include(${CMAKE_SOURCE_DIR}/cmake/gtest_shards.cmake)
 
   foreach(tgt ${TEST_TARGETS})
-    gtest_discover_tests(${tgt}
-      DISCOVERY_TIMEOUT 120
-      PROPERTIES ${GTEST_COMMON_PROPERTIES}
-    )
+    dwarfs_discover_tests(${tgt} "")
   endforeach()
 
   foreach(tgt dwarfs_categorizer_tests tools_test)
     if(TARGET ${tgt})
-      gtest_discover_tests(${tgt}
-        DISCOVERY_TIMEOUT 120
-        TEST_SUFFIX ".iolayer-read"
-        PROPERTIES ${GTEST_COMMON_PROPERTIES}
-                   ENVIRONMENT "DWARFS_IOLAYER_OPTS=open_mode=read"
-      )
-      gtest_discover_tests(${tgt}
-        DISCOVERY_TIMEOUT 120
-        TEST_SUFFIX ".iolayer-map-size"
-        PROPERTIES ${GTEST_COMMON_PROPERTIES}
-                   ENVIRONMENT "DWARFS_IOLAYER_OPTS=max_eager_map_size=4k"
-      )
+      dwarfs_discover_tests(${tgt} ".iolayer-read" "DWARFS_IOLAYER_OPTS=open_mode=read")
+      dwarfs_discover_tests(${tgt} ".iolayer-map-size" "DWARFS_IOLAYER_OPTS=max_eager_map_size=4k")
     endif()
   endforeach()
 endif()
@@ -1437,7 +1422,7 @@ add_custom_target(
       cmake_install.cmake install_manifest.txt
       dwarfs_install.cmake package_version.cmake
       CPackConfig.cmake CPackSourceConfig.cmake _CPack_Packages
-      CTestTestfile.cmake Testing
+      CTestTestfile.cmake Testing gtest-shards
       zstd ricepp tools
       include src thrift universal bin lib man1 man5 man7
       vcpkg-manifest-install.log

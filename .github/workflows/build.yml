@@ -102,6 +102,7 @@ jobs:
           -DDWARFS_TEST_LOG_ID=windows-${{ matrix.arch }}-${{ matrix.config.id }}
           "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}\.dwarfs-ctest-cost\windows\${{ matrix.arch }}\${{ matrix.config.name }}"
           -DWITH_TESTS=ON
+          -DDWARFS_GTEST_USE_SHARDS=ON
           ${{ matrix.config.cmake_args }}
 
       - name: Run Build
@@ -845,7 +846,7 @@ jobs:
       - name: Configure Full Build
         run: |
           rm -rf ${{ runner.temp }}/build
-          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DBUILD_SHARED_LIBS=ON -DWITH_TESTS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_PXATTR=ON ${{ matrix.config.cmake_args }}
+          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DBUILD_SHARED_LIBS=ON -DWITH_TESTS=ON -DDWARFS_GTEST_USE_SHARDS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_PXATTR=ON ${{ matrix.config.cmake_args }}
 
       - name: Run Full Build
         run: |
@@ -862,7 +863,7 @@ jobs:
 
       - name: Configure Library Build
         run: |
-          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DWITH_TESTS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_LIBDWARFS=ON -DWITH_TOOLS=OFF -DWITH_FUSE_DRIVER=OFF ${{ matrix.config.cmake_args }}
+          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DWITH_TESTS=ON -DDWARFS_GTEST_USE_SHARDS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_LIBDWARFS=ON -DWITH_TOOLS=OFF -DWITH_FUSE_DRIVER=OFF ${{ matrix.config.cmake_args }}
 
       - name: Run Library Build
         run: |
@@ -883,7 +884,7 @@ jobs:
 
       - name: Configure Tools Build
         run: |
-          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DWITH_TESTS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_LIBDWARFS=OFF -DWITH_TOOLS=ON -DWITH_FUSE_DRIVER=OFF ${{ matrix.config.cmake_args }} -DCMAKE_PREFIX_PATH=${{ runner.temp }}/install
+          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DWITH_TESTS=ON -DDWARFS_GTEST_USE_SHARDS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_LIBDWARFS=OFF -DWITH_TOOLS=ON -DWITH_FUSE_DRIVER=OFF ${{ matrix.config.cmake_args }} -DCMAKE_PREFIX_PATH=${{ runner.temp }}/install
 
       - name: Run Tools Build
         run: |
@@ -904,7 +905,7 @@ jobs:
 
       - name: Configure FUSE Driver Build
         run: |
-          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DWITH_TESTS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_LIBDWARFS=OFF -DWITH_TOOLS=OFF -DWITH_FUSE_DRIVER=ON ${{ matrix.config.cmake_args }} -DCMAKE_PREFIX_PATH=${{ runner.temp }}/install
+          cmake --fresh -B${{ runner.temp }}/build -S${{ runner.workspace }}/dwarfs/dwarfs -GNinja -DCMAKE_BUILD_TYPE=${{ matrix.build_mode }} -DWITH_TESTS=ON -DDWARFS_GTEST_USE_SHARDS=ON -DDWARFS_ARTIFACTS_DIR=/Volumes/opensource/artifacts/dwarfs -DDWARFS_TEST_LOG_ID="$DWARFS_TEST_LOG_ID" "-DDWARFS_CTEST_COST_DIR=${{ runner.workspace }}/.dwarfs-ctest-cost/macos/${{ matrix.arch }}/${{ matrix.config.name }}" -DWITH_LIBDWARFS=OFF -DWITH_TOOLS=OFF -DWITH_FUSE_DRIVER=ON ${{ matrix.config.cmake_args }} -DCMAKE_PREFIX_PATH=${{ runner.temp }}/install
 
       - name: Run FUSE Driver Build
         run: |

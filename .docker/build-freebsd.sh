@@ -15,6 +15,7 @@ export BUILD_MODE="${BUILD_MODE:-Release}"
 export CMAKE_ARGS="${CMAKE_ARGS:-}"
 
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
+  CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_GTEST_USE_SHARDS=ON"
   CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_CTEST_COST_DIR=/work/.dwarfs-ctest-cost/freebsd/${BUILD_MODE}"
   CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_ARTIFACTS_DIR=/mnt/opensource/artifacts/dwarfs"
   CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_TEST_LOG_ID=freebsd-$(uname -m)-${BUILD_MODE}"
