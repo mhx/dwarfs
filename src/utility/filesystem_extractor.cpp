@@ -273,7 +273,9 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   void open_disk(std::filesystem::path const& output,
                  size_t num_data_writers) override {
     if (!output.empty()) {
+      auto cwd = std::filesystem::current_path();
       std::filesystem::current_path(output);
+      saved_cwd_.emplace(std::move(cwd));
     }
 
     a_.reset(::archive_write_disk_new(), ::archive_write_free);
@@ -367,6 +369,15 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
 
     LOG_TRACE << "closing pipe[0]";
     close_pipe(pipefd_[0]);
+
+    if (saved_cwd_) {
+      try {
+        std::filesystem::current_path(*saved_cwd_);
+        saved_cwd_.reset();
+      } catch (...) {
+        save_error();
+      }
+    }
 
     if (first_error) {
       std::rethrow_exception(first_error);
@@ -540,6 +551,7 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   std::atomic<uint64_t> bytes_written_{0};
   std::mutex mutable bytes_total_mx_;
   std::optional<uint64_t> bytes_total_{};
+  std::optional<std::filesystem::path> saved_cwd_;
 };
 
 template <typename LoggerPolicy>
