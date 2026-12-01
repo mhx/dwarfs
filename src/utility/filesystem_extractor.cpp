@@ -29,6 +29,7 @@
 #include <array>
 #include <condition_variable>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -57,6 +58,7 @@
 #include <dwarfs/library_dependencies.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/os_access.h>
+#include <dwarfs/portability/jthread.h>
 #include <dwarfs/reader/detail/file_reader.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/util.h>
@@ -757,8 +759,11 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   };
 
   // Asynchronously prepare walking all entries in data order
-  auto ordered_entries = std::async(
-      std::launch::async, [&fs] { return fs.entries_in_data_order(); });
+  std::packaged_task prepare_entries(
+      [&fs] { return fs.entries_in_data_order(); });
+
+  auto ordered_entries = prepare_entries.get_future();
+  compat::jthread prepare_thread(std::move(prepare_entries));
 
   // Don't use an unordered_set<std::filesystem::path> here, this will break
   // on macOS 13 due to clang not knowing how to hash std::filesystem::path.
