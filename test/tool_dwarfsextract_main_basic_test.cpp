@@ -285,6 +285,205 @@ TEST(dwarfsextract_test, injected_writer) {
   extractor.close();
 }
 
+TEST(dwarfsextract_test, native_disk_writer) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_dir("/dir", {.mtim = {{12345, 0}}});
+  t.os->add_dir("/dir/sub", {.mtim = {{23456, 0}}});
+  std::string const payload(4096, 'z');
+  auto const stat = t.os->add_file("/dir/sub/file", payload,
+                                   {.nlink = 2, .mtim = {{34567, 0}}});
+  t.os->add("/dir/alias", stat);
+  t.os->add_file("/empty", "");
+  t.os->add_symlink("/dir/link", "sub");
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+
+  auto source = t.fs_from_file("image.dwarfs");
+  temporary_directory first("dwarfs");
+  temporary_directory second("dwarfs");
+  temporary_directory outside("dwarfs");
+  auto const external_file = outside.path() / "original";
+  auto const first_file = first.path() / "dir/sub/file";
+  auto const second_file = second.path() / "dir/sub/file";
+
+  // Replacing an existing hardlink must not overwrite the original inode.
+  dwarfs::write_file(external_file, "outside");
+  ASSERT_TRUE(fs::create_directories(first_file.parent_path()));
+  fs::create_hard_link(external_file, first_file);
+  fs::create_hard_link(external_file, first.path() / "dir/alias");
+  dwarfs::write_file(first.path() / "dir/link", "replace with symlink");
+  dwarfs::write_file(first.path() / "empty", "replace with empty file");
+
+  auto const cwd = fs::current_path();
+  utility::filesystem_extractor a(*t.lgr, *t.os, t.fa);
+  utility::filesystem_extractor b(*t.lgr, *t.os, t.fa);
+  a.open_disk(first.path());
+  b.open_disk(second.path());
+  EXPECT_EQ(cwd, fs::current_path());
+
+  utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
+                                             .enable_progress = true};
+  ASSERT_TRUE(a.extract(source, opts));
+  EXPECT_EQ(payload.size() + 3, a.get_progress().total_bytes);
+  EXPECT_EQ(payload.size() + 3, a.get_progress().extracted_bytes);
+
+  opts.disable_hardlinks = true;
+  ASSERT_TRUE(b.extract(source, opts));
+  EXPECT_EQ(2 * payload.size() + 3, b.get_progress().total_bytes);
+  EXPECT_EQ(2 * payload.size() + 3, b.get_progress().extracted_bytes);
+
+  a.close();
+  b.close();
+  EXPECT_EQ(cwd, fs::current_path());
+
+  // Check timestamps before reading the extracted files or directories.
+  for (auto const& root : {first.path(), second.path()}) {
+    for (auto const* name : {"dir", "dir/sub", "dir/sub/file"}) {
+      auto const entry = source.find(name);
+      ASSERT_TRUE(entry) << name;
+      auto const expected = source.getattr(entry->inode());
+      file_stat const actual(root / name);
+      ASSERT_FALSE(actual.error()) << name;
+      EXPECT_EQ(expected.mtime(), actual.mtime()) << name;
+    }
+
+    EXPECT_EQ(0, fs::file_size(root / "empty"));
+    EXPECT_TRUE(fs::is_symlink(root / "dir/link"));
+    EXPECT_TRUE(fs::is_directory(root / "dir/link"));
+    EXPECT_EQ(fs::path("sub"), fs::read_symlink(root / "dir/link"));
+    EXPECT_EQ(payload, dwarfs::read_file(root / "dir/sub/file"));
+    EXPECT_EQ(payload, dwarfs::read_file(root / "dir/alias"));
+  }
+
+  EXPECT_TRUE(fs::equivalent(first_file, first.path() / "dir/alias"));
+  EXPECT_FALSE(fs::equivalent(second_file, second.path() / "dir/alias"));
+  EXPECT_FALSE(fs::equivalent(first_file, external_file));
+  EXPECT_EQ("outside", dwarfs::read_file(external_file));
+}
+
+TEST(dwarfsextract_test, native_disk_writer_retry_after_error) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_dir("/dir");
+
+  for (int i = 0; i < 64; ++i) {
+    t.os->add_file(fmt::format("/dir/file{}", i), std::string(64, 'x'));
+  }
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+
+  auto source = t.fs_from_file("image.dwarfs");
+  temporary_directory destination("dwarfs");
+  auto const conflict = destination.path() / "dir/file32";
+  ASSERT_TRUE(fs::create_directories(conflict));
+  dwarfs::write_file(conflict / "keep", "outside");
+
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  extractor.open_disk(destination.path());
+  utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
+                                             .enable_progress = true};
+
+  // A nonempty directory cannot be replaced with a regular file. The worker
+  // must propagate the error and release queued read leases before returning.
+  EXPECT_THROW(extractor.extract(source, opts), fs::filesystem_error);
+  EXPECT_EQ("outside", dwarfs::read_file(conflict / "keep"));
+  ASSERT_TRUE(fs::remove(conflict / "keep"));
+
+  // The now-empty directory can be replaced.
+  ASSERT_TRUE(extractor.extract(source, opts));
+  EXPECT_EQ(64 * 64, extractor.get_progress().total_bytes);
+  EXPECT_EQ(64 * 64, extractor.get_progress().extracted_bytes);
+  extractor.close();
+
+  for (int i = 0; i < 64; ++i) {
+    EXPECT_EQ(std::string(64, 'x'),
+              dwarfs::read_file(destination.path() / "dir" /
+                                fmt::format("file{}", i)));
+  }
+}
+
+TEST(dwarfsextract_test, native_disk_writer_existing_symlinks) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_dir("/dir");
+  t.os->add_file("/dir/file", "inside");
+  t.os->add_file("/file", "inside");
+  t.os->add_file("/dir-link", "inside");
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+
+  auto source = t.fs_from_file("image.dwarfs");
+  temporary_directory destination("dwarfs");
+  temporary_directory outside("dwarfs");
+  auto const external_file = outside.path() / "file";
+  auto const dir = destination.path() / "dir";
+  auto const file = destination.path() / "file";
+  auto const dir_link = destination.path() / "dir-link";
+  dwarfs::write_file(external_file, "outside");
+
+  std::error_code ec;
+  fs::create_directory_symlink(outside.path(), dir, ec);
+
+  if (ec) {
+    GTEST_SKIP() << "directory symlinks unavailable: " << ec.message();
+  }
+
+  fs::create_symlink(external_file, file);
+  fs::create_directory_symlink(outside.path(), dir_link);
+
+  // Existing leaf symlinks can be replaced, but must never be followed.
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  extractor.open_disk(destination.path());
+  ASSERT_TRUE(extractor.extract(source));
+  extractor.close();
+  EXPECT_FALSE(fs::is_symlink(dir));
+  EXPECT_FALSE(fs::is_symlink(file));
+  EXPECT_FALSE(fs::is_symlink(dir_link));
+  EXPECT_TRUE(fs::is_regular_file(dir_link));
+  EXPECT_EQ("inside", dwarfs::read_file(dir_link));
+  EXPECT_EQ("inside", dwarfs::read_file(file));
+  EXPECT_EQ("inside", dwarfs::read_file(dir / "file"));
+  EXPECT_EQ("outside", dwarfs::read_file(external_file));
+}
+
+#ifndef _WIN32
+TEST(dwarfsextract_test, native_disk_writer_fifo) {
+#ifdef __APPLE__
+  // Don't negate __builtin_available, or Clang will complain.
+  if (__builtin_available(macOS 13.0, *)) {
+    // Supported.
+  } else {
+    GTEST_SKIP() << "mkfifoat requires macOS 13";
+  }
+#endif
+
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add("/pipe", {.ino = 1000, .mode = posix_file_type::fifo | 0640});
+
+  ASSERT_EQ(0,
+            t.run({"-i", "/", "-o", "image.dwarfs", "-l3", "--with-specials"}))
+      << t.err();
+
+  auto source = t.fs_from_file("image.dwarfs");
+  temporary_directory destination("dwarfs");
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  extractor.open_disk(destination.path());
+  ASSERT_TRUE(extractor.extract(source));
+  ASSERT_EQ(fs::file_type::fifo,
+            fs::symlink_status(destination.path() / "pipe").type());
+  ASSERT_TRUE(extractor.extract(source));
+  extractor.close();
+
+  auto const status = fs::symlink_status(destination.path() / "pipe");
+  EXPECT_EQ(fs::file_type::fifo, status.type());
+  EXPECT_EQ(fs::perms::owner_read | fs::perms::owner_write |
+                fs::perms::group_read,
+            status.permissions());
+}
+#endif
+
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 TEST(dwarfsextract_test, deferred_hardlink_with_small_read_budget) {
   if (!utility::filesystem_extractor::supports_format({.name = "newc"})) {

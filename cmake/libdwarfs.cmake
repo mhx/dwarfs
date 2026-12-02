@@ -250,6 +250,7 @@ add_library(
   src/utility/filesystem_extractor.cpp
   src/utility/filesystem_extractor_archive_format.cpp
   src/utility/internal/libarchive_writer.cpp
+  src/utility/internal/native_disk_writer.cpp
 )
 
 add_library(

@@ -1,0 +1,1276 @@
+/* vim:set ts=2 sw=2 sts=2 et: */
+/**
+ * \author     Marcus Holland-Moritz (github@mhxnet.de)
+ * \copyright  Copyright (c) Marcus Holland-Moritz
+ *
+ * This file is part of dwarfs.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the “Software”), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <exception>
+#include <limits>
+#include <optional>
+#include <ranges>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include <dwarfs/portability/windows.h>
+
+#ifdef _WIN32
+#include <winioctl.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+#include <dwarfs/logger.h>
+#include <dwarfs/util.h>
+#include <dwarfs/utility/detail/filesystem_writer.h>
+#include <dwarfs/utility/filesystem_extractor.h>
+
+#include <dwarfs/internal/worker_group.h>
+#include <dwarfs/utility/internal/native_disk_writer.h>
+
+namespace dwarfs::utility::internal {
+
+namespace {
+
+namespace fs = std::filesystem;
+using namespace dwarfs::utility::detail;
+using dwarfs::internal::basic_worker_group;
+using dwarfs::internal::worker_group_options;
+
+struct disk_entry {
+  fs::path path;
+  file_stat stat;
+  std::optional<std::string> symlink_target;
+  symlink_target_type symlink_type;
+};
+
+void validate_path(fs::path const& path) {
+  auto invalid = [&] {
+    throw fs::filesystem_error(
+        "invalid extraction path", path,
+        std::make_error_code(std::errc::invalid_argument));
+  };
+
+  if (path.empty() || path.has_root_path()) {
+    invalid();
+  }
+
+  for (auto const& component : path) {
+    auto const& name = component.native();
+
+    if (name.empty() || component == "." || component == ".." ||
+        name.find(fs::path::value_type{}) != fs::path::string_type::npos) {
+      invalid();
+    }
+
+#ifdef _WIN32
+    if (name.find_first_of(L"<>:\"|?*") != std::wstring::npos ||
+        name.back() == L'.' || name.back() == L' ' ||
+        !is_well_formed_utf16_path(component) ||
+        std::ranges::any_of(name, [](wchar_t c) { return c < 32; })) {
+      invalid();
+    }
+#endif
+  }
+}
+
+#ifndef _WIN32
+
+[[noreturn]] void
+fail(char const* operation, fs::path const& path, int err = errno) {
+  throw fs::filesystem_error(operation, path,
+                             std::error_code(err, std::generic_category()));
+}
+
+class native_handle {
+ public:
+  native_handle() = default;
+
+  explicit native_handle(int fd)
+      : fd_{fd} {}
+
+  native_handle(native_handle&& other) noexcept
+      : fd_{std::exchange(other.fd_, -1)} {}
+
+  native_handle& operator=(native_handle&& other) noexcept {
+    if (this != &other) {
+      reset();
+      fd_ = std::exchange(other.fd_, -1);
+    }
+    return *this;
+  }
+
+  ~native_handle() { reset(); }
+
+  int get() const { return fd_; }
+
+  void close(fs::path const& path) {
+    auto const fd = std::exchange(fd_, -1);
+
+    if (fd >= 0 && ::close(fd) != 0) {
+      fail("close", path);
+    }
+  }
+
+ private:
+  void reset() noexcept {
+    if (fd_ >= 0) {
+      ::close(fd_);
+    }
+  }
+
+  int fd_{-1};
+};
+
+// All image paths are resolved relative to an open directory.
+class disk_write_ops {
+ public:
+  disk_write_ops(logger& lgr, fs::path const& output)
+      : LOG_PROXY_INIT(lgr) {
+    auto const path = output.empty() ? fs::path{"."} : output;
+    auto const fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    if (fd < 0) {
+      fail("open extraction root", path);
+    }
+
+    root_ = native_handle(fd);
+  }
+
+  void create_directory(fs::path const& path) {
+    auto parent = open_parent(path);
+    auto const name = path.filename();
+
+    if (::mkdirat(parent.get(), name.c_str(), 0700) != 0) {
+      if (errno != EEXIST) {
+        fail("mkdirat", path);
+      }
+
+      struct ::stat st;
+
+      if (::fstatat(parent.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) !=
+          0) {
+        fail("fstatat", path);
+      }
+
+      // Replace any conflicting leaf entries, except for directories.
+      if (!S_ISDIR(st.st_mode)) {
+        remove_entry(parent.get(), path);
+
+        if (::mkdirat(parent.get(), name.c_str(), 0700) != 0) {
+          fail("mkdirat", path);
+        }
+      }
+    }
+
+    struct ::stat st;
+
+    if (::fstatat(parent.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      fail("fstatat", path);
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+      fail("unsafe extraction directory", path, ENOTDIR);
+    }
+
+    // Keep directories accessible until their children have been created.
+    if ((st.st_mode & 0700) != 0700 &&
+        ::fchmodat(parent.get(), name.c_str(), (st.st_mode & 07777) | 0700,
+                   AT_SYMLINK_NOFOLLOW) != 0) {
+      fail("fchmodat directory", path);
+    }
+
+    auto dir = open_directory(parent.get(), name);
+  }
+
+  native_handle
+  create_file(fs::path const& path, bool /*sparse*/, file_stat::off_type size) {
+    if (!std::in_range<off_t>(size) || size < 0) {
+      fail("invalid file size", path, EOVERFLOW);
+    }
+
+    auto parent = open_parent(path);
+    auto const name = path.filename();
+
+    return native_handle(create_entry(parent.get(), path, "openat", [&] {
+      return ::openat(parent.get(), name.c_str(),
+                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                      0600);
+    }));
+  }
+
+  void finish_file_size(native_handle const& file, fs::path const& path,
+                        file_stat::off_type size, file_off_t written_size) {
+    // Writes establish the file size unless there is a trailing hole.
+    if (written_size < size &&
+        ::ftruncate(file.get(), static_cast<off_t>(size)) != 0) {
+      fail("ftruncate", path);
+    }
+  }
+
+  void write_at(native_handle const& file, fs::path const& path,
+                file_data_block block, file_off_t current_offset) {
+    if (block.bytes.empty()) {
+      return;
+    }
+
+    // Each file has an exclusive descriptor. Sequential writes avoid the
+    // additional syscalls used by some libc implementations of pwrite().
+    if (block.offset != current_offset) {
+      if (!std::in_range<off_t>(block.offset)) {
+        fail("invalid file offset", path, EOVERFLOW);
+      }
+
+      if (::lseek(file.get(), static_cast<off_t>(block.offset), SEEK_SET) < 0) {
+        fail("lseek", path);
+      }
+    }
+
+    while (!block.bytes.empty()) {
+      auto const count =
+          std::min(block.bytes.size(),
+                   static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
+      auto const written = ::write(file.get(), block.bytes.data(), count);
+
+      if (written < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        fail("write", path);
+      }
+
+      if (written == 0) {
+        fail("short write", path, EIO);
+      }
+
+      block.bytes = block.bytes.subspan(written);
+    }
+  }
+
+  void create_hardlink(fs::path const& path, fs::path const& target) {
+    auto parent = open_parent(path);
+    auto target_parent = open_parent(target);
+    auto const name = path.filename();
+    auto const target_name = target.filename();
+
+    create_entry(parent.get(), path, "linkat", [&] {
+      return ::linkat(target_parent.get(), target_name.c_str(), parent.get(),
+                      name.c_str(), 0);
+    });
+  }
+
+  void create_symlink(disk_entry const& entry) {
+    auto parent = open_parent(entry.path);
+    auto const name = entry.path.filename();
+    auto const& target = entry.symlink_target.value();
+
+    if (target.find('\0') != std::string::npos) {
+      fail("invalid symlink target", entry.path, EINVAL);
+    }
+
+    create_entry(parent.get(), entry.path, "symlinkat", [&] {
+      return ::symlinkat(target.c_str(), parent.get(), name.c_str());
+    });
+
+    set_path_metadata(parent.get(), entry);
+  }
+
+  void create_special(disk_entry const& entry) {
+    auto parent = open_parent(entry.path);
+    auto const name = entry.path.filename();
+    auto const type = entry.stat.type();
+    dev_t device{0};
+
+    if (entry.stat.is_device()) {
+      std::error_code ec;
+      auto const native = entry.stat.rdev_device().native(ec);
+
+      if (ec) {
+        throw fs::filesystem_error("invalid device number", entry.path, ec);
+      }
+
+      device = static_cast<dev_t>(native);
+    }
+
+    create_entry(parent.get(), entry.path, "create special file", [&] {
+#ifdef __APPLE__
+      // The *at variants were only introduced in macOS 13.
+      // That's fine, we never supported anything older anyway.
+      if (__builtin_available(macOS 13.0, *)) {
+#endif
+        if (type == posix_file_type::fifo) {
+          return ::mkfifoat(parent.get(), name.c_str(), 0600);
+        }
+
+        return ::mknodat(parent.get(), name.c_str(), type | 0600, device);
+#ifdef __APPLE__
+      } else {
+        fail("special file extraction requires macOS 13", entry.path, ENOTSUP);
+      }
+#endif
+    });
+
+    set_path_metadata(parent.get(), entry);
+  }
+
+  void set_file_metadata(native_handle const& file, disk_entry const& entry) {
+    auto const& stat = entry.stat;
+    auto mode = stat.mode() & 07777;
+
+    if (::fchown(file.get(), stat.uid(), stat.gid()) != 0) {
+      warn_owner(entry.path, errno);
+      mode &= ~(S_ISUID | S_ISGID);
+    }
+
+    if (::fchmod(file.get(), mode) != 0) {
+      fail("fchmod", entry.path);
+    }
+
+    auto const times = get_times(stat);
+
+    if (::futimens(file.get(), times.data()) != 0) {
+      fail("futimens", entry.path);
+    }
+  }
+
+  void finish_directory(disk_entry const& entry) {
+    auto parent = open_parent(entry.path);
+    auto dir = open_directory(parent.get(), entry.path.filename());
+
+    set_file_metadata(dir, entry);
+  }
+
+  void remove_file(fs::path const& path) {
+    auto parent = open_parent(path);
+    remove_entry(parent.get(), path);
+  }
+
+ private:
+  static native_handle open_directory(int parent, fs::path const& name) {
+    auto const fd = ::openat(parent, name.c_str(),
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+    if (fd < 0) {
+      fail("open directory", name);
+    }
+
+    return native_handle(fd);
+  }
+
+  native_handle open_parent(fs::path const& path) const {
+    auto dir = open_directory(root_.get(), ".");
+
+    for (auto const& component : path.parent_path()) {
+      dir = open_directory(dir.get(), component);
+    }
+
+    return dir;
+  }
+
+  template <typename Create>
+  static int create_entry(int parent, fs::path const& path,
+                          char const* operation, Create&& create) {
+    auto rv = create();
+
+    // Avoid an unnecessary unlink when extracting into a new directory.
+    // Exclusive creation never truncates an existing file or follows a link.
+    if (rv < 0 && errno == EEXIST) {
+      remove_entry(parent, path);
+      rv = create();
+    }
+
+    if (rv < 0) {
+      fail(operation, path);
+    }
+
+    return rv;
+  }
+
+  static void remove_entry(int parent, fs::path const& path) {
+    auto const name = path.filename();
+
+    if (::unlinkat(parent, name.c_str(), 0) == 0 || errno == ENOENT) {
+      return;
+    }
+
+    auto const err = errno;
+
+    if (err == EISDIR || err == EPERM) {
+      if (::unlinkat(parent, name.c_str(), AT_REMOVEDIR) == 0) {
+        return;
+      }
+    }
+
+    fail("unlinkat", path, err);
+  }
+
+  static std::array<struct timespec, 2> get_times(file_stat const& stat) {
+    auto convert = [](file_stat::timespec_type ts) {
+      return ::timespec{static_cast<time_t>(ts.sec),
+                        static_cast<long>(ts.nsec)};
+    };
+
+    return {convert(stat.atimespec()), convert(stat.mtimespec())};
+  }
+
+  void warn_owner(fs::path const& path, int err) {
+    LOG_WARN << "cannot restore ownership of "
+             << path_to_utf8_string_sanitized(path) << ": "
+             << std::error_code(err, std::generic_category()).message();
+  }
+
+  void set_path_metadata(int parent, disk_entry const& entry) {
+    auto const name = entry.path.filename();
+    auto const& stat = entry.stat;
+    auto mode = stat.mode() & 07777;
+
+    if (::fchownat(parent, name.c_str(), stat.uid(), stat.gid(),
+                   AT_SYMLINK_NOFOLLOW) != 0) {
+      warn_owner(entry.path, errno);
+      mode &= ~(S_ISUID | S_ISGID);
+    }
+
+    if (!stat.is_symlink() &&
+        ::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) != 0) {
+      fail("fchmodat", entry.path);
+    }
+
+    auto const times = get_times(stat);
+
+    if (::utimensat(parent, name.c_str(), times.data(), AT_SYMLINK_NOFOLLOW) !=
+        0) {
+      fail("utimensat", entry.path);
+    }
+  }
+
+  LOG_PROXY_DECL(debug_logger_policy);
+  native_handle root_;
+};
+
+#else
+
+[[noreturn]] void fail(char const* operation, fs::path const& path,
+                       DWORD err = ::GetLastError()) {
+  throw fs::filesystem_error(operation, path,
+                             std::error_code(err, std::system_category()));
+}
+
+class native_handle {
+ public:
+  explicit native_handle(HANDLE handle)
+      : handle_{handle} {}
+
+  native_handle(native_handle&& other) noexcept
+      : handle_{std::exchange(other.handle_, INVALID_HANDLE_VALUE)} {}
+
+  ~native_handle() {
+    if (handle_ != INVALID_HANDLE_VALUE) {
+      ::CloseHandle(handle_);
+    }
+  }
+
+  HANDLE get() const { return handle_; }
+
+  void close(fs::path const& path) {
+    auto const handle = std::exchange(handle_, INVALID_HANDLE_VALUE);
+
+    if (handle != INVALID_HANDLE_VALUE && !::CloseHandle(handle)) {
+      fail("CloseHandle", path);
+    }
+  }
+
+ private:
+  HANDLE handle_{INVALID_HANDLE_VALUE};
+};
+
+std::wstring extended_path(fs::path const& path) {
+  auto name = path.native();
+  std::ranges::replace(name, L'/', L'\\');
+
+  if (name.starts_with(L"\\\\?\\")) {
+    return name;
+  }
+
+  if (name.starts_with(L"\\\\")) {
+    return L"\\\\?\\UNC\\" + name.substr(2);
+  }
+
+  return L"\\\\?\\" + name;
+}
+
+fs::path canonical_root(fs::path const& output) {
+  auto name = fs::canonical(output.empty() ? fs::path{"."} : output).native();
+  std::ranges::replace(name, L'/', L'\\');
+
+  // Use ordinary UNC syntax for std::filesystem path decomposition.
+  if (name.starts_with(L"\\\\?\\UNC\\")) {
+    name = L"\\\\" + name.substr(8);
+  } else if (name.starts_with(L"\\\\?\\")) {
+    name.erase(0, 4);
+  }
+
+  fs::path path(std::move(name));
+
+  if (!path.is_absolute()) {
+    fail("unsupported extraction root", output, ERROR_INVALID_NAME);
+  }
+
+  return path;
+}
+
+class disk_write_ops {
+ public:
+  disk_write_ops(logger& lgr, fs::path const& output)
+      : LOG_PROXY_INIT(lgr)
+      , root_{canonical_root(output)} {
+    std::vector<fs::path> ancestors;
+    auto anchor = root_.root_path();
+
+    if (root_.root_name().native().starts_with(L"\\\\")) {
+      auto const relative = root_.relative_path();
+
+      if (relative.empty()) {
+        fail("invalid UNC extraction root", root_, ERROR_INVALID_NAME);
+      }
+
+      anchor /= *relative.begin();
+    }
+
+    for (auto path = root_;; path = path.parent_path()) {
+      ancestors.push_back(path);
+
+      if (path == anchor || path == path.parent_path()) {
+        break;
+      }
+    }
+
+    for (auto const& path : std::views::reverse(ancestors)) {
+      root_handles_.push_back(open_directory(path));
+    }
+  }
+
+  void create_directory(fs::path const& path) {
+    auto const parents = open_parents(path);
+    auto const full = root_ / path;
+
+    auto const native = extended_path(full);
+
+    if (!::CreateDirectoryW(native.c_str(), nullptr)) {
+      if (::GetLastError() != ERROR_ALREADY_EXISTS) {
+        fail("CreateDirectoryW", path);
+      }
+
+      auto const attrs = ::GetFileAttributesW(native.c_str());
+
+      if (attrs == INVALID_FILE_ATTRIBUTES) {
+        fail("GetFileAttributesW", path);
+      }
+
+      // Replace conflicting leaf entries.
+      if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+          (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        remove_entry(full);
+
+        if (!::CreateDirectoryW(native.c_str(), nullptr)) {
+          fail("CreateDirectoryW", path);
+        }
+      }
+    }
+
+    auto dir = open_directory(full);
+  }
+
+  native_handle
+  create_file(fs::path const& path, bool sparse, file_stat::off_type size) {
+    if (size < 0) {
+      fail("invalid file size", path, ERROR_INVALID_PARAMETER);
+    }
+
+    auto const parents = open_parents(path);
+    auto const full = root_ / path;
+    auto const native = extended_path(full);
+
+    HANDLE handle{INVALID_HANDLE_VALUE};
+
+    create_entry(full, "CreateFileW", [&] {
+      handle =
+          ::CreateFileW(native.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                        CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      return handle != INVALID_HANDLE_VALUE ? DWORD{ERROR_SUCCESS}
+                                            : ::GetLastError();
+    });
+
+    native_handle file(handle);
+
+    if (sparse) {
+      DWORD bytes_returned{0};
+
+      if (!::DeviceIoControl(file.get(), FSCTL_SET_SPARSE, nullptr, 0, nullptr,
+                             0, &bytes_returned, nullptr)) {
+        auto const err = ::GetLastError();
+
+        if (err != ERROR_INVALID_FUNCTION && err != ERROR_NOT_SUPPORTED) {
+          fail("FSCTL_SET_SPARSE", path, err);
+        }
+
+        LOG_WARN << "destination filesystem does not support sparse files: "
+                 << path_to_utf8_string_sanitized(path);
+      }
+    }
+
+    return file;
+  }
+
+  void finish_file_size(native_handle const& file, fs::path const& path,
+                        file_stat::off_type size, file_off_t written_size) {
+    // Writes establish the file size unless there is a trailing hole.
+    if (written_size < size) {
+      seek(file, path, size);
+
+      if (!::SetEndOfFile(file.get())) {
+        fail("SetEndOfFile", path);
+      }
+    }
+  }
+
+  void write_at(native_handle const& file, fs::path const& path,
+                file_data_block block, file_off_t current_offset) {
+    if (block.bytes.empty()) {
+      return;
+    }
+
+    if (block.offset != current_offset) {
+      seek(file, path, block.offset);
+    }
+
+    while (!block.bytes.empty()) {
+      auto const count = static_cast<DWORD>(
+          std::min(block.bytes.size(),
+                   static_cast<size_t>(std::numeric_limits<DWORD>::max())));
+      DWORD written{0};
+
+      if (!::WriteFile(file.get(), block.bytes.data(), count, &written,
+                       nullptr)) {
+        fail("WriteFile", path);
+      }
+
+      if (written == 0) {
+        fail("short write", path, ERROR_WRITE_FAULT);
+      }
+
+      block.bytes = block.bytes.subspan(written);
+    }
+  }
+
+  void create_hardlink(fs::path const& path, fs::path const& target) {
+    auto const parents = open_parents(path);
+    auto const target_parents = open_parents(target);
+    auto const full = root_ / path;
+    auto const native = extended_path(full);
+    auto const native_target = extended_path(root_ / target);
+
+    create_entry(full, "CreateHardLinkW", [&] {
+      // Release the source handle before removing a conflicting alias, which
+      // might refer to the same file. The source handle denies delete sharing.
+      auto source = open(root_ / target, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS);
+
+      return ::CreateHardLinkW(native.c_str(), native_target.c_str(), nullptr)
+                 ? DWORD{ERROR_SUCCESS}
+                 : ::GetLastError();
+    });
+  }
+
+  void create_symlink(disk_entry const& entry) {
+    auto const parents = open_parents(entry.path);
+    auto const full = root_ / entry.path;
+    auto const& target = entry.symlink_target.value();
+
+    if (target.find('\0') != std::string::npos) {
+      fail("invalid symlink target", entry.path, ERROR_INVALID_PARAMETER);
+    }
+
+    auto linkpath = fs::path(string_to_u8string(target));
+    linkpath.make_preferred();
+
+    auto const native = extended_path(full);
+
+    DWORD flags = entry.symlink_type == symlink_target_type::directory
+                      ? SYMBOLIC_LINK_FLAG_DIRECTORY
+                      : 0;
+
+    constexpr DWORD kAllowUnprivilegedCreate = 0x2;
+
+    create_entry(full, "CreateSymbolicLinkW", [&] {
+      auto rv = ::CreateSymbolicLinkW(native.c_str(), linkpath.c_str(),
+                                      flags | kAllowUnprivilegedCreate);
+
+      if (!rv && ::GetLastError() == ERROR_INVALID_PARAMETER) {
+        rv = ::CreateSymbolicLinkW(native.c_str(), linkpath.c_str(), flags);
+      }
+
+      return rv ? DWORD{ERROR_SUCCESS} : ::GetLastError();
+    });
+
+    auto file =
+        open(full, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+
+    set_file_metadata(file, entry);
+  }
+
+  void create_special(disk_entry const& entry) {
+    fail("special files are not supported on this platform", entry.path,
+         ERROR_NOT_SUPPORTED);
+  }
+
+  void set_file_metadata(native_handle const& file, disk_entry const& entry) {
+    auto const& stat = entry.stat;
+    auto const atime = file_time(stat.atimespec(), entry.path);
+    auto const mtime = file_time(stat.mtimespec(), entry.path);
+
+    if (!::SetFileTime(file.get(), nullptr, &atime, &mtime)) {
+      auto const err = ::GetLastError();
+
+      if (!stat.is_symlink()) {
+        fail("SetFileTime", entry.path, err);
+      }
+
+      // Some Windows filesystems do not support setting symlink timestamps.
+      LOG_WARN << "cannot restore symlink timestamps: "
+               << path_to_utf8_string_sanitized(entry.path) << ": "
+               << std::error_code(err, std::system_category()).message();
+    }
+
+    // Windows has no POSIX ownership/mode, so just preserve read-only status.
+    if (stat.is_regular_file() && !(stat.mode() & 0200)) {
+      FILE_BASIC_INFO basic{};
+      basic.FileAttributes = FILE_ATTRIBUTE_READONLY;
+
+      if (!::SetFileInformationByHandle(file.get(), FileBasicInfo, &basic,
+                                        sizeof(basic))) {
+        fail("SetFileInformationByHandle(FileBasicInfo)", entry.path);
+      }
+    }
+  }
+
+  void finish_directory(disk_entry const& entry) {
+    auto const parents = open_parents(entry.path);
+    auto dir = open_directory(root_ / entry.path, FILE_WRITE_ATTRIBUTES);
+
+    set_file_metadata(dir, entry);
+  }
+
+  void remove_file(fs::path const& path) {
+    auto const parents = open_parents(path);
+    remove_entry(root_ / path);
+  }
+
+ private:
+  static native_handle open(fs::path const& path, DWORD access, DWORD share,
+                            DWORD disposition, DWORD flags) {
+    auto const handle = ::CreateFileW(
+        extended_path(path).c_str(), access, share, nullptr, disposition,
+        flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+    if (handle == INVALID_HANDLE_VALUE) {
+      fail("CreateFileW", path);
+    }
+
+    return native_handle(handle);
+  }
+
+  static native_handle open_directory(fs::path const& path, DWORD access = 0) {
+    auto dir = open(path, access | FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS);
+    FILE_ATTRIBUTE_TAG_INFO info{};
+
+    if (!::GetFileInformationByHandleEx(dir.get(), FileAttributeTagInfo, &info,
+                                        sizeof(info))) {
+      fail("GetFileInformationByHandleEx", path);
+    }
+
+    if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+        (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+      fail("unsafe extraction directory", path, ERROR_DIRECTORY);
+    }
+
+    return dir;
+  }
+
+  std::vector<native_handle> open_parents(fs::path const& path) const {
+    std::vector<native_handle> parents;
+    auto dir = root_;
+
+    for (auto const& component : path.parent_path()) {
+      dir /= component;
+      parents.push_back(open_directory(dir));
+    }
+
+    return parents;
+  }
+
+  static bool is_name_collision(fs::path const& path, DWORD err) {
+    if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
+      return true;
+    }
+
+    // A conflicting directory, reparse point or read-only file can report
+    // access denied rather than an explicit name collision. Check the leaf
+    // attributes before attempting removal.
+    if (err == ERROR_ACCESS_DENIED) {
+      auto const attrs = ::GetFileAttributesW(extended_path(path).c_str());
+
+      return attrs != INVALID_FILE_ATTRIBUTES &&
+             (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
+                       FILE_ATTRIBUTE_READONLY)) != 0;
+    }
+
+    return false;
+  }
+
+  template <typename Create>
+  static void
+  create_entry(fs::path const& path, char const* operation, Create&& create) {
+    auto err = create();
+
+    // Avoid an unnecessary removal attempt in a new directory.
+    if (err != ERROR_SUCCESS) {
+      if (!is_name_collision(path, err)) {
+        fail(operation, path, err);
+      }
+
+      remove_entry(path);
+      err = create();
+
+      if (err != ERROR_SUCCESS) {
+        fail(operation, path, err);
+      }
+    }
+  }
+
+  static void remove_entry(fs::path const& path) {
+    auto const handle = ::CreateFileW(
+        extended_path(path).c_str(), DELETE | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+    if (handle == INVALID_HANDLE_VALUE) {
+      auto const err = ::GetLastError();
+
+      if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+        return;
+      }
+
+      fail("open entry for removal", path, err);
+    }
+
+    native_handle file(handle);
+
+#ifdef FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+    // Do not clear the read-only attribute of an existing inode: it may
+    // have other hardlinks outside the extraction root.
+    FILE_DISPOSITION_INFO_EX extended{};
+    extended.Flags = FILE_DISPOSITION_FLAG_DELETE |
+                     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+
+    // The SDK hides FileDispositionInfoEx when targeting older versions of
+    // Windows.
+    constexpr auto kFileDispositionInfoEx =
+        static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+
+    if (::SetFileInformationByHandle(file.get(), kFileDispositionInfoEx,
+                                     &extended, sizeof(extended))) {
+      file.close(path);
+      return;
+    }
+#endif
+
+    FILE_DISPOSITION_INFO disposition{};
+    disposition.DeleteFile = TRUE;
+
+    if (!::SetFileInformationByHandle(file.get(), FileDispositionInfo,
+                                      &disposition, sizeof(disposition))) {
+      fail("remove entry", path);
+    }
+
+    file.close(path);
+  }
+
+  static void
+  seek(native_handle const& file, fs::path const& path, file_off_t offset) {
+    LARGE_INTEGER position{};
+    position.QuadPart = offset;
+
+    if (!::SetFilePointerEx(file.get(), position, nullptr, FILE_BEGIN)) {
+      fail("SetFilePointerEx", path);
+    }
+  }
+
+  static FILETIME file_time(file_stat::timespec_type ts, fs::path const& path) {
+    constexpr int64_t kEpochOffset = 11644473600;
+    constexpr int64_t kTicksPerSec = 10000000;
+    auto const fraction = ts.nsec / 100;
+
+    if (ts.sec < -kEpochOffset ||
+        ts.sec >
+            (std::numeric_limits<int64_t>::max() - fraction) / kTicksPerSec -
+                kEpochOffset) {
+      fail("timestamp out of range", path, ERROR_INVALID_PARAMETER);
+    }
+
+    auto const ticks = static_cast<uint64_t>(
+        (ts.sec + kEpochOffset) * kTicksPerSec + fraction);
+
+    return FILETIME{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
+  }
+
+  LOG_PROXY_DECL(debug_logger_policy);
+  fs::path root_;
+  std::vector<native_handle> root_handles_;
+};
+
+#endif
+
+class native_disk_writer final : public filesystem_writer {
+ public:
+  native_disk_writer(logger& lgr, os_access const& os, fs::path const& output,
+                     size_t num_data_writers)
+      : LOG_PROXY_INIT(lgr)
+      , os_{os}
+      , ops_{std::in_place, lgr, output} {
+    if (num_data_writers > 0) {
+      LOG_WARN << "parallel disk writing is temporarily disabled";
+    }
+  }
+
+  ~native_disk_writer() override { abort(); }
+
+  filesystem_writer_capabilities
+  begin(file_data_source& source, filesystem_extractor_options const& opts,
+        progress_callback progress) override {
+    DWARFS_CHECK(ops_, "disk writer not available");
+    DWARFS_CHECK(!source_, "extraction already active");
+
+    source_ = &source;
+    progress_ = std::move(progress);
+    hardlinks_ = !opts.disable_hardlinks;
+    continue_on_error_ = opts.continue_on_error;
+    soft_error_ = 0;
+    hard_error_ = false;
+
+    workers_ = std::make_unique<basic_worker_group<>>(
+        LOG_GET_LOGGER, os_, "diskwriter",
+        worker_group_options{.num_workers = 1, .max_queue_len = 1024});
+
+    return {.supports_hardlinks = hardlinks_,
+#ifdef _WIN32
+            .needs_symlink_target_type = true,
+#endif
+            .data_mode = file_data_mode::data_extents_only};
+  }
+
+  void submit(filesystem_entry input) override {
+    DWARFS_CHECK(source_, "no extraction active");
+    check_worker_error();
+
+    disk_entry entry{.path = fs::path(string_to_u8string(input.path)),
+                     .stat = std::move(input.stat),
+                     .symlink_target = std::move(input.symlink_target),
+                     .symlink_type = input.symlink_type};
+    entry.path.make_preferred();
+    validate_path(entry.path);
+
+    bool const preserve_link =
+        !entry.stat.is_directory() && hardlinks_ && entry.stat.nlink() > 1;
+    auto const inode = entry.stat.ino();
+    std::optional<fs::path> link_target;
+
+    if (preserve_link) {
+      auto [it, inserted] = links_.try_emplace(inode, entry.path);
+
+      if (!inserted) {
+        link_target = it->second;
+      }
+    }
+
+    // Initiate reads on the submitting thread, in source data order, before
+    // handing the entry to the writer. Hardlink aliases need no read lease.
+    prepared_file_data data;
+
+    if (!link_target && entry.stat.is_regular_file()) {
+      auto const size = entry.stat.size();
+
+      if (size < 0) {
+        DWARFS_THROW(runtime_error, "invalid file size");
+      }
+
+      if (size > 0) {
+        data = source_->prepare_file(inode, file_data_mode::data_extents_only);
+      }
+    }
+
+    check_worker_error();
+
+    auto const accepted = workers_->add_job(
+        [this, entry = std::move(entry), data = std::move(data),
+         link_target = std::move(link_target), preserve_link, inode]() mutable {
+          if (hard_error_) {
+            return;
+          }
+
+          try {
+            LOG_DEBUG << "extracting "
+                      << path_to_utf8_string_sanitized(entry.path) << " ("
+                      << entry.stat.size() << " bytes)";
+
+            // The single worker processes jobs in submission order, so the
+            // primary entry is complete (or has failed) before any alias.
+            if (link_target) {
+              if (!failed_links_.contains(inode)) {
+                ops_->create_hardlink(entry.path, *link_target);
+              } else {
+                LOG_WARN << "skipping hardlink to failed entry: "
+                         << path_to_utf8_string_sanitized(entry.path);
+                ++soft_error_;
+              }
+            } else if (!write_entry(entry, data) && preserve_link) {
+              failed_links_.insert(inode);
+            }
+          } catch (...) {
+            worker_error_ = std::current_exception();
+            hard_error_ = true;
+          }
+        });
+
+    if (!accepted) {
+      DWARFS_THROW(runtime_error, "disk writer queue stopped");
+    }
+  }
+
+  void finish_directories() override {
+    workers_->wait();
+    check_worker_error();
+  }
+
+  bool finish() override {
+    DWARFS_CHECK(source_, "no extraction active");
+
+    workers_->wait();
+    check_worker_error();
+    workers_.reset();
+
+    // directory_entries() visits parents before children, so restoring
+    // metadata in reverse order also handles restrictive directory modes.
+    while (!directories_.empty()) {
+      auto entry = std::move(directories_.back());
+      directories_.pop_back();
+      ops_->finish_directory(entry);
+    }
+
+    auto const success = soft_error_ == 0;
+
+    if (!success) {
+      LOG_ERROR << "extraction finished with " << soft_error_ << " error(s)";
+    }
+
+    abort();
+
+    return success;
+  }
+
+  void abort() noexcept override {
+    // Stop processing new jobs and join the worker before releasing source
+    // references or restoring directory metadata. Discarded jobs release
+    // their read leases when the worker group drains the queue.
+    hard_error_ = true;
+    workers_.reset();
+
+    // Restore directory metadata on a best-effort basis.
+    while (!directories_.empty()) {
+      auto entry = std::move(directories_.back());
+      directories_.pop_back();
+
+      try {
+        ops_->finish_directory(entry);
+      } catch (...) {
+        try {
+          LOG_WARN << exception_str(std::current_exception());
+        } catch (...) {
+          // abort() must not throw
+        }
+      }
+    }
+
+    links_.clear();
+    failed_links_.clear();
+    worker_error_ = {};
+    source_ = nullptr;
+    progress_ = {};
+  }
+
+  void close() override {
+    abort();
+    ops_.reset();
+  }
+
+ private:
+  void check_worker_error() const {
+    if (hard_error_) {
+      // The worker publishes the exception before setting hard_error_. Only
+      // the submitting thread checks it, and abort() joins before clearing it.
+      std::rethrow_exception(worker_error_);
+    }
+  }
+
+  bool write_entry(disk_entry& entry, prepared_file_data& data) {
+    switch (entry.stat.type()) {
+    case posix_file_type::directory:
+      ops_->create_directory(entry.path);
+      directories_.push_back(std::move(entry));
+      break;
+
+    case posix_file_type::regular:
+      return write_file(entry, data);
+
+    case posix_file_type::symlink:
+      ops_->create_symlink(entry);
+
+      if (progress_) {
+        progress_(entry.stat.size());
+      }
+
+      break;
+
+    case posix_file_type::block:
+    case posix_file_type::character:
+    case posix_file_type::fifo:
+    case posix_file_type::socket:
+      ops_->create_special(entry);
+      break;
+
+    default:
+      DWARFS_THROW(runtime_error, "unsupported entry type");
+    }
+
+    return true;
+  }
+
+  bool write_file(disk_entry const& entry, prepared_file_data& data) {
+    auto const size = entry.stat.size();
+
+    bool const sparse = std::ranges::any_of(data.extents, [](auto const& ext) {
+      return ext.kind == extent_kind::hole;
+    });
+    auto file = ops_->create_file(entry.path, sparse, size);
+    file_off_t current_offset{0};
+    file_off_t written_size{0};
+
+    if (data.contents) {
+      for (;;) {
+        std::optional<file_data_block> block;
+
+        try {
+          block = data.contents->next();
+        } catch (...) {
+          if (!continue_on_error_) {
+            throw;
+          }
+
+          LOG_WARN << exception_str(std::current_exception());
+          ++soft_error_;
+          file.close(entry.path);
+          ops_->remove_file(entry.path);
+          return false;
+        }
+
+        if (!block) {
+          break;
+        }
+
+        if (block->offset < 0 || block->offset > size ||
+            std::cmp_greater(block->bytes.size(), size - block->offset)) {
+          DWARFS_THROW(runtime_error, "invalid file data range");
+        }
+
+        ops_->write_at(file, entry.path, *block, current_offset);
+
+        if (!block->bytes.empty()) {
+          current_offset =
+              block->offset + static_cast<file_off_t>(block->bytes.size());
+          written_size = std::max(written_size, current_offset);
+        }
+
+        if (progress_) {
+          progress_(block->bytes.size());
+        }
+      }
+    }
+
+    ops_->finish_file_size(file, entry.path, size, written_size);
+    ops_->set_file_metadata(file, entry);
+    file.close(entry.path);
+
+    return true;
+  }
+
+  LOG_PROXY_DECL(debug_logger_policy);
+  os_access const& os_;
+  std::optional<disk_write_ops> ops_;
+  file_data_source* source_{nullptr};
+  progress_callback progress_;
+  bool hardlinks_{false};
+  bool continue_on_error_{false};
+  std::atomic<bool> hard_error_{false};
+  std::exception_ptr worker_error_;
+  size_t soft_error_{0};
+  std::vector<disk_entry> directories_;
+  // Only the submitting thread accesses links_. The worker owns failed_links_
+  // and directories_ until it has been joined.
+  std::unordered_map<file_stat::ino_type, fs::path> links_;
+  std::unordered_set<file_stat::ino_type> failed_links_;
+  std::unique_ptr<basic_worker_group<>> workers_;
+};
+
+} // namespace
+
+std::unique_ptr<detail::filesystem_writer>
+make_native_disk_writer(logger& lgr, os_access const& os,
+                        fs::path const& output, size_t num_data_writers) {
+  return std::make_unique<native_disk_writer>(lgr, os, output,
+                                              num_data_writers);
+}
+
+} // namespace dwarfs::utility::internal

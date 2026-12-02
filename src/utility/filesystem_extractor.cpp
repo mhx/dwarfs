@@ -48,6 +48,7 @@
 #include <dwarfs/utility/filesystem_extractor.h>
 
 #include <dwarfs/utility/internal/libarchive_writer.h>
+#include <dwarfs/utility/internal/native_disk_writer.h>
 
 namespace dwarfs::utility {
 namespace internal {
@@ -254,8 +255,8 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   void open_disk(std::filesystem::path const& output,
                  size_t num_data_writers) override {
     close();
-    writer_ = make_libarchive_disk_writer(LOG_GET_LOGGER, os_, output,
-                                          num_data_writers);
+    writer_ =
+        make_native_disk_writer(LOG_GET_LOGGER, os_, output, num_data_writers);
   }
 
   void open_writer(std::unique_ptr<filesystem_writer> writer) override {
