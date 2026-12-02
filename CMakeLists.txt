@@ -1716,11 +1716,12 @@ configure_file("${PROJECT_SOURCE_DIR}/cmake/dwarfs_install.cmake.in" dwarfs_inst
 set(CPACK_INSTALL_SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/dwarfs_install.cmake")
 
 if(WIN32)
-  # set(CPACK_GENERATOR "NSIS;ZIP;7Z")
   set(CPACK_GENERATOR "7Z")
+  set(CPACK_ARCHIVE_COMPRESSION_LEVEL 3)
 else()
   # use TZST and later re-pack as TXZ
   set(CPACK_GENERATOR "TZST")
+  set(CPACK_ARCHIVE_COMPRESSION_LEVEL 11)
 endif()
 set(CPACK_SOURCE_GENERATOR "${CPACK_GENERATOR}")
 set(CPACK_THREADS 0)
