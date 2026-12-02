@@ -23,8 +23,13 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <set>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -39,7 +44,9 @@
 
 #include <dwarfs/binary_literals.h>
 #include <dwarfs/file_util.h>
+#include <dwarfs/glob_matcher.h>
 #include <dwarfs/reader/filesystem_v2.h>
+#include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 #include <dwarfs/utility/filesystem_extractor_archive_format.h>
 #include <dwarfs/vfs_stat.h>
@@ -87,9 +94,251 @@ void read_archive_paths(std::string_view data, std::set<std::string>& paths) {
   EXPECT_EQ(ARCHIVE_OK, ::archive_read_free(ar)) << ::archive_error_string(ar);
 }
 
+namespace extraction = dwarfs::utility::detail;
+
+// A synchronous writer independent of libarchive
+class recording_writer final : public extraction::filesystem_writer {
+ public:
+  extraction::filesystem_writer_capabilities
+  begin(extraction::file_data_source& source,
+        utility::filesystem_extractor_options const& opts,
+        progress_callback progress) override {
+    source_ = &source;
+    progress_ = std::move(progress);
+    seen_.clear();
+    paths.clear();
+    contents.clear();
+    directories_finished_ = false;
+    hardlinks_ = !opts.disable_hardlinks;
+    return {.supports_hardlinks = hardlinks_, .data_mode = mode};
+  }
+
+  void submit(extraction::filesystem_entry entry) override {
+    auto const& path = entry.path;
+
+    paths.push_back(path);
+
+    if (entry.stat.is_directory()) {
+      EXPECT_FALSE(directories_finished_);
+      return;
+    }
+
+    EXPECT_TRUE(directories_finished_);
+
+    if (hardlinks_ && !seen_.insert(entry.stat.ino()).second) {
+      return;
+    }
+
+    if (entry.stat.is_symlink()) {
+      EXPECT_EQ(entry.symlink_target, "sparse");
+      if (progress_) {
+        progress_(entry.stat.size());
+      }
+      return;
+    }
+
+    if (!entry.stat.is_regular_file() || recoverable_error) {
+      return;
+    }
+
+    auto data = source_->prepare_file(entry.stat.ino(), mode);
+
+    if (fail_after_prepare) {
+      held_ = std::move(data.contents);
+      throw std::runtime_error("injected submit failure");
+    }
+
+    auto& out = contents[path];
+    out.resize(entry.stat.size(), '\0');
+    file_off_t end{0};
+
+    while (auto block = data.contents->next()) {
+      EXPECT_GE(block->offset, end);
+
+      if (mode == extraction::file_data_mode::logical_contents) {
+        EXPECT_EQ(end, block->offset);
+      }
+
+      EXPECT_LE(block->offset + block->bytes.size(), out.size());
+
+      out.replace(block->offset, block->bytes.size(),
+                  reinterpret_cast<char const*>(block->bytes.data()),
+                  block->bytes.size());
+
+      end = block->offset + block->bytes.size();
+
+      if (progress_) {
+        progress_(block->bytes.size());
+      }
+    }
+  }
+
+  void finish_directories() override { directories_finished_ = true; }
+
+  bool finish() override {
+    source_ = nullptr;
+    progress_ = {};
+    return !recoverable_error;
+  }
+
+  void abort() noexcept override {
+    ++aborts;
+    held_.reset();
+    source_ = nullptr;
+    progress_ = {};
+  }
+
+  void close() override { EXPECT_EQ(nullptr, source_); }
+
+  extraction::file_data_mode mode{
+      extraction::file_data_mode::data_extents_only};
+  bool fail_after_prepare{false};
+  bool recoverable_error{false};
+  size_t aborts{0};
+  std::vector<std::string> paths;
+  std::map<std::string, std::string> contents;
+
+ private:
+  extraction::file_data_source* source_{nullptr};
+  progress_callback progress_;
+  bool directories_finished_{false};
+  bool hardlinks_{false};
+  std::set<file_stat::ino_type> seen_;
+  std::unique_ptr<extraction::file_data_cursor> held_;
+};
+
 } // namespace
 
+TEST(dwarfsextract_test, injected_writer) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_dir("/dir");
+  t.os->add_dir("/unused");
+  t.os->add_file("/unused/other", "other");
+  test_file_data sparse;
+  sparse.add_data(std::string(1024, 'x'));
+  sparse.add_hole(2048);
+  sparse.add_data(std::string(512, 'y'));
+  sparse.add_hole(1024);
+  auto const stat = t.os->add_file("/dir/sparse", sparse, {.nlink = 2});
+  t.os->add("/dir/alias", stat);
+  t.os->add_symlink("/dir/link", "sparse");
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+
+  auto fs = t.fs_from_file("image.dwarfs");
+
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  auto mock = std::make_unique<recording_writer>();
+  auto* recorder = mock.get();
+  extractor.open_writer(std::move(mock));
+  glob_matcher matcher{"dir/*"};
+  utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
+                                             .enable_progress = true};
+  auto const expected = std::string(1024, 'x') + std::string(2048, '\0') +
+                        std::string(512, 'y') + std::string(1024, '\0');
+
+  ASSERT_TRUE(extractor.extract(fs, &matcher, opts));
+  EXPECT_THAT(recorder->paths,
+              ::testing::UnorderedElementsAre("dir", "dir/alias", "dir/sparse",
+                                              "dir/link"));
+  ASSERT_EQ(1, recorder->contents.size());
+  EXPECT_EQ(expected, recorder->contents.begin()->second);
+  auto pi = extractor.get_progress();
+  EXPECT_EQ(1536 + 6, pi.total_bytes);
+  EXPECT_EQ(1536 + 6, pi.extracted_bytes);
+
+  // same, but consume holes and independent copies of hardlinks
+  recorder->mode = extraction::file_data_mode::logical_contents;
+  opts.disable_hardlinks = true;
+  ASSERT_TRUE(extractor.extract(fs, &matcher, opts));
+  ASSERT_EQ(2, recorder->contents.size());
+  EXPECT_EQ(expected, recorder->contents.at("dir/alias"));
+  EXPECT_EQ(expected, recorder->contents.at("dir/sparse"));
+  pi = extractor.get_progress();
+  EXPECT_EQ(2 * expected.size() + 6, pi.total_bytes);
+  EXPECT_EQ(2 * expected.size() + 6, pi.extracted_bytes);
+
+  // no selection and disabled progress should yield no progress
+  glob_matcher no_match{"does-not-exist"};
+  ASSERT_TRUE(extractor.extract(fs, &no_match, opts));
+  EXPECT_TRUE(recorder->paths.empty());
+  EXPECT_EQ(0, extractor.get_progress().total_bytes);
+  EXPECT_EQ(0, extractor.get_progress().extracted_bytes);
+  opts.enable_progress = false;
+  ASSERT_TRUE(extractor.extract(fs, &matcher, opts));
+  EXPECT_FALSE(extractor.get_progress().total_bytes);
+  EXPECT_EQ(0, extractor.get_progress().extracted_bytes);
+
+  // simulate a failure after prepare_file() and ensure proper teardown
+  recorder->fail_after_prepare = true;
+  EXPECT_THROW(extractor.extract(fs, &matcher, opts), std::runtime_error);
+  EXPECT_EQ(1, recorder->aborts);
+  recorder->fail_after_prepare = false;
+  recorder->recoverable_error = true;
+  opts.enable_progress = true;
+  EXPECT_FALSE(extractor.extract(fs, &matcher, opts));
+  auto const partial = extractor.get_progress();
+  ASSERT_TRUE(partial.total_bytes);
+  EXPECT_LT(partial.extracted_bytes, *partial.total_bytes);
+  EXPECT_EQ(1, recorder->aborts);
+  extractor.close();
+}
+
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+TEST(dwarfsextract_test, deferred_hardlink_with_small_read_budget) {
+  if (!utility::filesystem_extractor::supports_format({.name = "newc"})) {
+    GTEST_SKIP() << "newc not supported";
+  }
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  std::string const payload(4096, 'z');
+  auto const stat = t.os->add_file("/a", payload, {.nlink = 3});
+  t.os->add("/b", stat);
+  t.os->add("/c", stat);
+  t.os->add_file("/other", "other");
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+  auto fs = t.fs_from_file("image.dwarfs");
+  std::ostringstream out;
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  extractor.open_stream(out, {.name = "newc"});
+  glob_matcher matcher{"b", "other"};
+  ASSERT_TRUE(extractor.extract(
+      fs, &matcher, {.max_queued_bytes = 63, .enable_progress = true}));
+  auto const pi = extractor.get_progress();
+  EXPECT_EQ(payload.size() + 5, pi.total_bytes);
+  EXPECT_EQ(payload.size() + 5, pi.extracted_bytes);
+  extractor.close();
+
+  auto const archive = out.str();
+  std::unique_ptr<struct archive, decltype(&::archive_read_free)> ar(
+      ::archive_read_new(), ::archive_read_free);
+  ASSERT_EQ(ARCHIVE_OK, ::archive_read_support_format_all(ar.get()));
+  ASSERT_EQ(ARCHIVE_OK, ::archive_read_open_memory(ar.get(), archive.data(),
+                                                   archive.size()));
+  std::map<std::string, std::string> extracted;
+  for (;;) {
+    struct archive_entry* entry;
+    auto const rv = ::archive_read_next_header(ar.get(), &entry);
+    if (rv == ARCHIVE_EOF) {
+      break;
+    }
+    ASSERT_EQ(ARCHIVE_OK, rv);
+    std::string data(::archive_entry_size(entry), '\0');
+    size_t read = 0;
+    while (read < data.size()) {
+      auto const n =
+          ::archive_read_data(ar.get(), data.data() + read, data.size() - read);
+      ASSERT_GT(n, 0);
+      read += n;
+    }
+    extracted.emplace(::archive_entry_pathname(entry), std::move(data));
+  }
+  EXPECT_EQ(
+      (std::map<std::string, std::string>{{"b", payload}, {"other", "other"}}),
+      extracted);
+}
+
 TEST(dwarfsextract_test, hollow_filesystem) {
   for (auto const hollow : {
            std::optional<bool>{false},
@@ -519,6 +768,39 @@ TEST_P(dwarfsextract_sparse_test, extract_sparse_files) {
       }
     } else {
       ASSERT_NO_FATAL_FAILURE(read_archive_paths(out, paths));
+    }
+
+    if (fmt.is_disk) {
+      auto source = t.fs_from_file("image.dwarfs",
+                                   {.metadata = {.enable_sparse_files = true}});
+
+      for (auto const& name : paths) {
+        auto entry = source.find(name);
+        ASSERT_TRUE(entry) << name;
+        auto const inode = entry->inode();
+        auto const size = source.getattr(inode).size();
+        auto const path = temp_dir->path() / name;
+        EXPECT_EQ(size, fs::file_size(path)) << name;
+        std::string expected(size, '\0');
+        ASSERT_EQ(
+            expected.size(),
+            source.read(inode.inode_num(), expected.data(), expected.size()));
+        std::ifstream input(path, std::ios::binary);
+        ASSERT_TRUE(input) << name;
+        std::string actual((std::istreambuf_iterator<char>(input)),
+                           std::istreambuf_iterator<char>{});
+        EXPECT_EQ(expected, actual) << name;
+      }
+
+      for (int i = 1; i <= 4; ++i) {
+        auto const primary = temp_dir->path() / fmt::format("sparse{}", i);
+        EXPECT_TRUE(fs::equivalent(primary, temp_dir->path() /
+                                                fmt::format("hardlink{}b", i)));
+        if (!use_matcher) {
+          EXPECT_TRUE(fs::equivalent(
+              primary, temp_dir->path() / fmt::format("hardlink{}a", i)));
+        }
+      }
     }
 
     if (use_matcher) {

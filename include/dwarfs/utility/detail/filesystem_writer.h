@@ -1,0 +1,109 @@
+/* vim:set ts=2 sw=2 sts=2 et: */
+/**
+ * \author     Marcus Holland-Moritz (github@mhxnet.de)
+ * \copyright  Copyright (c) Marcus Holland-Moritz
+ *
+ * This file is part of dwarfs.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the “Software”), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ *
+ * THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+ * SOFTWARE.
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#pragma once
+
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include <dwarfs/detail/file_extent_info.h>
+#include <dwarfs/file_stat.h>
+
+namespace dwarfs::utility {
+
+struct filesystem_extractor_options;
+
+namespace detail {
+
+enum class symlink_target_type { unknown, file, directory };
+enum class file_data_mode { logical_contents, data_extents_only };
+
+struct filesystem_entry {
+  // relative to the extraction root
+  // UTF-8, with POSIX path separators
+  std::string path;
+  // stat.ino() is used to identify source data
+  file_stat stat;
+  std::optional<std::string> symlink_target{};
+  symlink_target_type symlink_type{symlink_target_type::unknown};
+};
+
+struct file_data_block {
+  file_off_t offset;
+  std::span<uint8_t const> bytes;
+};
+
+class file_data_cursor {
+ public:
+  virtual ~file_data_cursor() = default;
+
+  virtual std::optional<file_data_block> next() = 0;
+};
+
+struct prepared_file_data {
+  std::vector<dwarfs::detail::file_extent_info> extents;
+  std::unique_ptr<file_data_cursor> contents;
+};
+
+class file_data_source {
+ public:
+  virtual ~file_data_source() = default;
+
+  virtual prepared_file_data
+  prepare_file(file_stat::ino_type inode, file_data_mode mode) = 0;
+};
+
+struct filesystem_writer_capabilities {
+  bool supports_hardlinks{false};
+  bool needs_symlink_target_type{false};
+  file_data_mode data_mode{file_data_mode::logical_contents};
+};
+
+class filesystem_writer {
+ public:
+  using progress_callback = std::function<void(uint64_t)>;
+
+  virtual ~filesystem_writer() = default;
+
+  virtual filesystem_writer_capabilities
+  begin(file_data_source& source, filesystem_extractor_options const& opts,
+        progress_callback progress) = 0;
+
+  virtual void submit(filesystem_entry entry) = 0;
+  virtual void finish_directories() = 0;
+  virtual bool finish() = 0;
+  virtual void abort() noexcept = 0;
+  virtual void close() = 0;
+};
+
+} // namespace detail
+} // namespace dwarfs::utility
