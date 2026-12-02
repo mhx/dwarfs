@@ -379,7 +379,7 @@ jobs:
 
           - build_arch: arm64v8
             build_dist: alpine
-            build_type: clang-reldbg-stacktrace-ninja-static
+            build_type: clang-reldbg-stacktrace-noub-ninja-static
 
           #####################################################################
           #                          riscv64 builds                           #
