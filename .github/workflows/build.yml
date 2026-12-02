@@ -55,7 +55,7 @@ jobs:
             build_mode: Debug
             cmake_args: >-
               -DWITH_UNIVERSAL_BINARY=ON
-              -DWITH_BENCHMARKS=ON
+              -DWITH_BENCHMARKS=OFF
               -DENABLE_STACKTRACE=ON
 
           - name: Release Individual
