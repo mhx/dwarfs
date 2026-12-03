@@ -973,6 +973,56 @@ if(WITH_TESTS)
   endif()
 
   if(TARGET tools_test)
+    # External archive tools run on the host, without the emulator prefix.
+    find_program(TAR_EXE NAMES tar NO_CMAKE_FIND_ROOT_PATH NO_CMAKE_PATH)
+    find_program(GTAR_EXE NAMES gtar NO_CMAKE_FIND_ROOT_PATH NO_CMAKE_PATH)
+    find_program(BSDTAR_EXE NAMES bsdtar NO_CMAKE_FIND_ROOT_PATH NO_CMAKE_PATH)
+
+    set(archive_tar_kinds)
+    foreach(tar_exe IN ITEMS "${TAR_EXE}" "${GTAR_EXE}" "${BSDTAR_EXE}")
+      if(NOT tar_exe)
+        continue()
+      endif()
+
+      execute_process(COMMAND "${tar_exe}" --version
+        RESULT_VARIABLE tar_result OUTPUT_VARIABLE tar_version
+        ERROR_QUIET TIMEOUT 10)
+      if(tar_result STREQUAL "0" AND tar_version MATCHES "GNU tar")
+        set(tar_kind GNUTAR)
+      elseif(tar_result STREQUAL "0" AND tar_version MATCHES "bsdtar|libarchive")
+        set(tar_kind BSDTAR)
+      else()
+        message(STATUS "Ignoring unrecognized tar implementation: ${tar_exe}")
+        continue()
+      endif()
+
+      # tar and bsdtar may be aliases
+      if(tar_kind IN_LIST archive_tar_kinds)
+        continue()
+      endif()
+
+      execute_process(
+        COMMAND "${tar_exe}" -tf "${CMAKE_SOURCE_DIR}/test/archive_interop/ustar.archive"
+        RESULT_VARIABLE tar_result OUTPUT_QUIET ERROR_QUIET TIMEOUT 10)
+      if(NOT tar_result STREQUAL "0")
+        message(STATUS "Ignoring ${tar_exe}: failed archive sanity check")
+        continue()
+      endif()
+
+      list(APPEND archive_tar_kinds ${tar_kind})
+      target_compile_definitions(tools_test PRIVATE ${tar_kind}_BINARY=\"${tar_exe}\")
+      message(STATUS "Found ${tar_kind}: ${tar_exe}")
+    endforeach()
+
+    # 25.01 supports -snld10 for relative links containing '..'.
+    find_package(7Zip 25.01 QUIET)
+    if(7Zip_FOUND)
+      target_compile_definitions(tools_test PRIVATE SEVENZIP_BINARY=\"${7Zip_EXECUTABLE}\")
+      message(STATUS "Found 7-Zip: ${7Zip_EXECUTABLE} (${7Zip_VERSION})")
+    else()
+      message(STATUS "7-Zip interop tests disabled: 7-Zip >= 25.01 not found")
+    endif()
+
     target_sources(tools_test PRIVATE test/driver_runner.cpp test/process_guard.cpp)
     target_compile_definitions(tools_test PRIVATE
       $<$<AND:$<BOOL:${WITH_UNIVERSAL_BINARY}>,$<BOOL:${WITH_TOOLS}>>:DWARFS_HAVE_UNIVERSAL_BINARY>

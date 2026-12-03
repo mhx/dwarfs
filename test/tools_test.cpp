@@ -35,10 +35,12 @@
 #include <iostream>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <tuple>
 #include <unordered_set>
+#include <vector>
 
 #ifdef _WIN32
 #include <dwarfs/portability/windows.h>
@@ -1520,6 +1522,318 @@ TEST_P(manpage_test, manpage) {
 INSTANTIATE_TEST_SUITE_P(dwarfs, manpage_test,
                          ::testing::Combine(::testing::ValuesIn(tool_types),
                                             ::testing::ValuesIn(binary_types)));
+
+namespace {
+
+enum class archive_tool { gnutar, bsdtar, sevenzip };
+
+struct archive_test_format {
+  char const* name;
+  char const* reference;
+  char const* sevenzip_type;
+  bool is_tar;
+  char const* format{name};
+  char const* options{nullptr};
+};
+
+std::ostream& operator<<(std::ostream& os, archive_tool tool) {
+  switch (tool) {
+  case archive_tool::gnutar:
+    return os << "gnutar";
+  case archive_tool::bsdtar:
+    return os << "bsdtar";
+  case archive_tool::sevenzip:
+    return os << "7zip";
+  }
+  return os;
+}
+
+std::ostream& operator<<(std::ostream& os, archive_test_format const& format) {
+  return os << format.name;
+}
+
+// Include the formats that can represent a directory tree with symlinks and
+// that at least one of the external tools can read.
+// A null 7zip type means that the tool cannot preserve the reference tree.
+// 7zip prefers Joliet over Rock Ridge, but only Rock Ridge supports symlinks,
+// so there's an explicit test for that. For XAR, 7zip adds a TOC file during
+// extraction.
+constexpr std::array archive_test_formats{
+    archive_test_format{"7zip", "7zip", "7z", false},
+    archive_test_format{"bin", "bin", "cpio", false},
+    archive_test_format{"cpio", "cpio", "cpio", false},
+    archive_test_format{"gnutar", "gnutar", "tar", true},
+    archive_test_format{"iso9660", "iso9660", nullptr, false},
+    archive_test_format{"iso9660_rockridge", "iso9660_rockridge", "iso", false,
+                        "iso9660", "!joliet"},
+    archive_test_format{"newc", "newc", "cpio", false},
+    archive_test_format{"pax", "ustar", "tar", true},
+    archive_test_format{"paxr", "ustar", "tar", true},
+    archive_test_format{"ustar", "ustar", "tar", true},
+    archive_test_format{"v7tar", "v7tar", "tar", true},
+    archive_test_format{"xar", "xar", nullptr, false},
+    archive_test_format{"zip", "zip", "zip", false},
+};
+
+using archive_test_param =
+    std::tuple<std::string_view, archive_test_format, archive_tool>;
+
+std::optional<fs::path> archive_tool_path(archive_tool tool) {
+  switch (tool) {
+  case archive_tool::gnutar:
+#ifdef GNUTAR_BINARY
+    return fs::path{GNUTAR_BINARY};
+#else
+    return std::nullopt;
+#endif
+  case archive_tool::bsdtar:
+#ifdef BSDTAR_BINARY
+    return fs::path{BSDTAR_BINARY};
+#else
+    return std::nullopt;
+#endif
+  case archive_tool::sevenzip:
+#ifdef SEVENZIP_BINARY
+    return fs::path{SEVENZIP_BINARY};
+#else
+    return std::nullopt;
+#endif
+  }
+  return std::nullopt;
+}
+
+std::vector<archive_test_param> archive_interop_cases() {
+  std::vector<archive_test_param> cases;
+
+  for (auto tool :
+       {archive_tool::gnutar, archive_tool::bsdtar, archive_tool::sevenzip}) {
+    if (!archive_tool_path(tool)) {
+      continue;
+    }
+
+    for (auto image : {"unixlink"sv, "winlink"sv}) {
+      for (auto const& format : archive_test_formats) {
+        if ((tool == archive_tool::gnutar && !format.is_tar) ||
+            (tool == archive_tool::sevenzip && !format.sevenzip_type)) {
+          continue;
+        }
+
+        cases.emplace_back(image, format, tool);
+      }
+    }
+  }
+
+  return cases;
+}
+
+subprocess::result
+extract_external_archive(archive_tool tool, fs::path const& executable,
+                         archive_test_format const& format,
+                         fs::path const& archive, fs::path const& output) {
+  if (tool != archive_tool::sevenzip) {
+    std::vector<std::string> args;
+
+#ifndef _WIN32
+    args.emplace_back("--no-same-owner");
+    args.emplace_back("--no-same-permissions");
+#endif
+
+    // dwarfsextract emits all directories before the files. GNU tar must not
+    // try to restore read-only directory permissions before extracting their
+    // contents.
+    if (tool == archive_tool::gnutar) {
+      args.emplace_back("--delay-directory-restore");
+    }
+
+    return subprocess::run(executable, args, "-xf", archive, "-C", output);
+  }
+
+  auto output_arg = fs::path{"-o"};
+  output_arg += output.native();
+
+  // Allow relative symlinks containing '..'.
+  return subprocess::run(executable, "x", "-y", "-snld10",
+                         std::string{"-t"} + format.sevenzip_type, output_arg,
+                         archive);
+}
+
+::testing::AssertionResult
+check_archive_tree(fs::path const& root, std::string_view contents) {
+  try {
+    std::set<std::string> paths;
+
+    for (auto const& entry : fs::recursive_directory_iterator(root)) {
+      paths.insert(entry.path().lexically_relative(root).generic_string());
+    }
+
+    std::set<std::string> const expected{"dir", "dir/link.txt", "link.txt",
+                                         "subdir", "subdir/test.txt"};
+
+    if (paths != expected) {
+      return ::testing::AssertionFailure()
+             << "unexpected archive tree: " << ::testing::PrintToString(paths);
+    }
+
+    for (auto const* dir : {"dir", "subdir"}) {
+      if (!fs::is_directory(fs::symlink_status(root / dir))) {
+        return ::testing::AssertionFailure() << dir << " is not a directory";
+      }
+    }
+
+    if (!fs::is_regular_file(fs::symlink_status(root / "subdir/test.txt"))) {
+      return ::testing::AssertionFailure() << "subdir/test.txt is not a file";
+    }
+
+    for (auto const& [name, target] :
+         {std::pair{"link.txt", "subdir/test.txt"},
+          std::pair{"dir/link.txt", "../subdir/test.txt"}}) {
+      if (!fs::is_symlink(root / name)) {
+        return ::testing::AssertionFailure() << name << " is not a symlink";
+      }
+
+      auto const actual = fs::read_symlink(root / name).generic_string();
+
+      if (actual != target) {
+        return ::testing::AssertionFailure()
+               << name << " points to " << actual << " instead of " << target;
+      }
+    }
+
+    for (auto const* name : {"subdir/test.txt", "link.txt", "dir/link.txt"}) {
+      std::string actual;
+
+      if (!read_file(root / name, actual) || actual != contents) {
+        return ::testing::AssertionFailure()
+               << "unexpected contents of " << name << ": "
+               << ::testing::PrintToString(actual);
+      }
+    }
+  } catch (fs::filesystem_error const& e) {
+    return ::testing::AssertionFailure() << e.what();
+  }
+
+  return ::testing::AssertionSuccess();
+}
+
+// The images contain read-only directories, so we need to update
+// the permissions to make them removable again.
+void make_archive_tree_removable(fs::path const& root) {
+  std::error_code ec;
+  fs::permissions(root, fs::perms::owner_all, fs::perm_options::add, ec);
+
+  for (auto it = fs::recursive_directory_iterator(root, ec);
+       !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    std::error_code status_ec;
+    auto const status = it->symlink_status(status_ec);
+
+    if (!status_ec &&
+        (fs::is_directory(status) || fs::is_regular_file(status))) {
+      fs::permissions(it->path(), fs::perms::owner_all, fs::perm_options::add,
+                      status_ec);
+    }
+  }
+}
+
+} // namespace
+
+class archive_interop_test
+    : public ::testing::TestWithParam<archive_test_param> {};
+
+TEST_P(archive_interop_test, extract) {
+#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+  GTEST_SKIP() << "filesystem_extractor format support disabled";
+#else
+  auto const [image, format, tool] = GetParam();
+  tool_helper dwarfsextract{tool_type::dwarfsextract};
+
+  GTEST_REQUIRES_HELPER(dwarfsextract);
+
+  auto const executable = archive_tool_path(tool);
+
+  GTEST_REQUIRES(executable && fs::exists(*executable))
+      << "external archive tool not available: " << tool;
+
+  dwarfs::temporary_directory td("dwarfs-archive-interop");
+  auto const reference = td.path() / "reference";
+  auto const output = td.path() / "output";
+  auto const archive = td.path() / "output.archive";
+  auto const reference_archive = test_dir / "archive_interop" /
+                                 (std::string{format.reference} + ".archive");
+
+  ASSERT_TRUE(fs::is_regular_file(reference_archive)) << reference_archive;
+
+  fs::create_directory(reference);
+  fs::create_directory(output);
+
+  dwarfs::scope_exit cleanup([&] {
+    make_archive_tree_removable(reference);
+    make_archive_tree_removable(output);
+  });
+
+  // Check if the tool is capable of extracting the reference archive.
+  auto const [ref_out, ref_err, ref_ec] = extract_external_archive(
+      tool, *executable, format, reference_archive, reference);
+
+  GTEST_REQUIRES(ref_ec == 0)
+      << "external tool cannot extract reference " << format.name
+      << " archive: " << ref_out << ref_err;
+
+  auto const ref_check = check_archive_tree(reference, "test\n");
+
+  GTEST_REQUIRES(ref_check) << "external tool cannot preserve reference tree: "
+                            << ref_check.message();
+
+  std::vector<std::string> format_args{"-f", format.format};
+
+  if (format.options) {
+    format_args.emplace_back("--format-options");
+    format_args.emplace_back(format.options);
+  }
+
+  auto const [out, err, ec] = subprocess::run(
+      DWARFS_ARG_EMULATOR_ dwarfsextract.path(), dwarfsextract.args(), "-i",
+      test_dir / (std::string{image} + ".dwarfs"), "-o", archive, format_args);
+
+  if (ec != 0 &&
+      err.find("not supported on this platform") != std::string::npos) {
+    GTEST_SKIP() << err;
+  }
+
+  ASSERT_EQ(0, ec) << out << err;
+
+  auto const [extract_out, extract_err, extract_ec] =
+      extract_external_archive(tool, *executable, format, archive, output);
+
+  ASSERT_EQ(0, extract_ec) << extract_out << extract_err;
+  EXPECT_TRUE(
+      check_archive_tree(output, image == "winlink"sv ? "test\r\n" : "test\n"));
+#endif
+}
+
+INSTANTIATE_TEST_SUITE_P(dwarfs, archive_interop_test,
+                         ::testing::ValuesIn(archive_interop_cases()));
+
+#if !defined(GNUTAR_BINARY) && !defined(BSDTAR_BINARY) &&                      \
+    !defined(SEVENZIP_BINARY)
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(archive_interop_test);
+#endif
+
+TEST_P(dwarfsextract_test, link_images) {
+  for (auto const* image : {"unixlink", "winlink"}) {
+    SCOPED_TRACE(image);
+
+    dwarfs::temporary_directory td("dwarfs-link-images");
+    dwarfs::scope_exit cleanup([&] { make_archive_tree_removable(td.path()); });
+
+    auto const [out, err, ec] = subprocess::run(
+        DWARFS_ARG_EMULATOR_ bin_, args_, "-i",
+        test_dir / (std::string{image} + ".dwarfs"), "-o", td.path());
+
+    ASSERT_EQ(0, ec) << out << err;
+    EXPECT_TRUE(check_archive_tree(td.path(), image == "winlink"sv ? "test\r\n"
+                                                                   : "test\n"));
+  }
+}
 
 TEST_P(dwarfsextract_test, dwarfsextract_progress) {
   dwarfs::temporary_directory tempdir("dwarfs");
