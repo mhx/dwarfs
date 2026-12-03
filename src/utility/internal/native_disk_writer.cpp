@@ -427,8 +427,26 @@ class disk_write_ops {
   }
 
   void finish_directory(disk_entry const& entry) {
-    auto parent = open_parent(entry.path);
-    auto dir = open_directory(parent.get(), entry.path.filename());
+#ifdef DWARFS_HAVE_OPENAT2
+    if (use_openat2_ && entry.path.has_parent_path()) {
+      auto const fd = open_beneath(entry.path, O_RDONLY | O_DIRECTORY |
+                                                   O_NOFOLLOW | O_CLOEXEC);
+
+      if (fd >= 0) {
+        set_file_metadata(native_handle(fd), entry);
+        return;
+      }
+
+      if (!can_fallback_from_openat2(errno)) {
+        fail("open directory", entry.path);
+      }
+    }
+#endif
+
+    auto const has_parent = entry.path.has_parent_path();
+    auto parent = has_parent ? open_parent(entry.path) : native_handle{};
+    auto dir = open_directory(has_parent ? parent.get() : root_.get(),
+                              entry.path.filename());
 
     set_file_metadata(dir, entry);
   }
