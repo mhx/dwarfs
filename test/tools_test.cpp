@@ -1663,7 +1663,8 @@ check_archive_tree(fs::path const& root, std::string_view contents) {
     std::set<std::string> paths;
 
     for (auto const& entry : fs::recursive_directory_iterator(root)) {
-      paths.insert(entry.path().lexically_relative(root).generic_string());
+      paths.insert(dwarfs::u8string_to_string(
+          entry.path().lexically_relative(root).generic_u8string()));
     }
 
     std::set<std::string> const expected{"dir", "dir/link.txt", "link.txt",
@@ -1691,7 +1692,8 @@ check_archive_tree(fs::path const& root, std::string_view contents) {
         return ::testing::AssertionFailure() << name << " is not a symlink";
       }
 
-      auto const actual = fs::read_symlink(root / name).generic_string();
+      auto const actual = dwarfs::u8string_to_string(
+          fs::read_symlink(root / name).generic_u8string());
 
       if (actual != target) {
         return ::testing::AssertionFailure()
