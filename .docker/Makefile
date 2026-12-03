@@ -139,7 +139,7 @@ _update_base_images:
 # Requires a buildx builder supporting both platforms and GHCR write access.
 publish_alpine_base_image:
 	@./update_base_images.py Dockerfile.alpine-base
-	docker buildx build --no-cache --platform linux/amd64,linux/arm64 \
+	BUILDX_BUILDER=multiplatform docker buildx build --no-cache --platform linux/amd64,linux/arm64 \
 		-f Dockerfile.alpine-base -t $(IMAGE_ALPINE_BASE) --push .
 	@./update_base_images.py build_dockerfile.pl
 	$(MAKE) dockerfiles
