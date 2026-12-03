@@ -75,6 +75,7 @@ path = [
   "test/fits/**",
   "test/pcmaudio/**",
   "test/sparse.tar",
+  "test/archive_interop/*.archive",
   "tsan.supp",
   "vcpkg.json",
 ]
