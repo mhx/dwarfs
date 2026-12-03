@@ -4,7 +4,7 @@
 FILE_VERSION=5.48
 FILE_SHA512=9672504f9473e41ed047bb019f1a003965b3f12e16b77d090e819e094805e42d66d07582402eb9df6be98932161ee6a014a549dbcca9cef10c236b0a3a71a642
 
-LLVM_VERSION=23.1.6                      # 2026-11-17
+LLVM_VERSION=23.1.7                      # 2026-12-02
 LIBARCHIVE_VERSION=3.8.11                # 2026-10-30
 FLAC_VERSION=1.5.0                       # 2025-02-11
 LIBUCONTEXT_VERSION=1.5                  # 2025-12-12
@@ -18,7 +18,7 @@ XXHASH_VERSION=0.8.4                     # 2026-09-19
 LZ4_VERSION=1.11.1                       # 2026-11-10
 BROTLI_VERSION=1.2.1                     # 2026-10-21
 ZSTD_VERSION=1.6.0                       # 2026-11-23
-ZXC_VERSION=1.0.2                        # 2026-11-24
+ZXC_VERSION=1.0.3                        # 2026-11-28
 LIBFUSE_VERSION=2.9.9                    # 2019-01-04
 LIBFUSE3_VERSION=3.18.3                  # 2026-09-08
 MIMALLOC_VERSION=3.2.8                   # 2026-02-03
