@@ -378,6 +378,26 @@ TEST_P(native_disk_writer_test, read_error) {
   }
 }
 
+TEST_P(native_disk_writer_test, metadata_warning) {
+  auto file = add_file("file", 1, "inside");
+  auto dir = make_entry("dir", 2, posix_file_type::directory | 0755);
+
+  // Reject invalid nanoseconds before passing them to a platform API.
+  file.stat.set_mtimespec(12345, 1000000000);
+  dir.stat.set_mtimespec(12345, 1000000000);
+
+  begin();
+  writer_->submit(dir);
+  writer_->finish_directories();
+  writer_->submit(file);
+  ASSERT_TRUE(finish());
+  EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "file"));
+  EXPECT_TRUE(fs::is_directory(destination_.path() / "dir"));
+  EXPECT_EQ(6, progress_.load());
+  EXPECT_THAT(lgr_.as_string(),
+              ::testing::HasSubstr("cannot restore metadata"));
+}
+
 TEST_P(native_disk_writer_test, invalid_root) {
   auto const file = destination_.path() / "file";
   dwarfs::write_file(file, "outside");

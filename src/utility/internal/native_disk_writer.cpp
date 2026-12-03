@@ -416,13 +416,15 @@ class disk_write_ops {
     }
 
     if (::fchmod(file.get(), mode) != 0) {
-      fail("fchmod", entry.path);
+      warn_metadata("fchmod", entry.path, errno);
     }
 
     auto const times = get_times(stat);
 
-    if (::futimens(file.get(), times.data()) != 0) {
-      fail("futimens", entry.path);
+    if (!times) {
+      warn_metadata("timestamp out of range", entry.path, EINVAL);
+    } else if (::futimens(file.get(), times->data()) != 0) {
+      warn_metadata("futimens", entry.path, errno);
     }
   }
 
@@ -605,13 +607,31 @@ class disk_write_ops {
     fail("unlinkat", path, err);
   }
 
-  static std::array<struct timespec, 2> get_times(file_stat const& stat) {
+  static std::optional<std::array<struct timespec, 2>>
+  get_times(file_stat const& stat) {
+    auto const atime = stat.atimespec();
+    auto const mtime = stat.mtimespec();
+    auto valid = [](file_stat::timespec_type ts) {
+      return std::in_range<time_t>(ts.sec) && ts.nsec < 1000000000;
+    };
+
+    // Don't rely on the kernel to reject malformed timestamps.
+    if (!valid(atime) || !valid(mtime)) {
+      return std::nullopt;
+    }
+
     auto convert = [](file_stat::timespec_type ts) {
       return ::timespec{static_cast<time_t>(ts.sec),
                         static_cast<long>(ts.nsec)};
     };
 
-    return {convert(stat.atimespec()), convert(stat.mtimespec())};
+    return std::array{convert(atime), convert(mtime)};
+  }
+
+  void warn_metadata(char const* operation, fs::path const& path, int err) {
+    LOG_WARN << "cannot restore metadata (" << operation << ") of "
+             << path_to_utf8_string_sanitized(path) << ": "
+             << std::error_code(err, std::generic_category()).message();
   }
 
   void warn_owner(fs::path const& path, int err) {
@@ -641,7 +661,7 @@ class disk_write_ops {
 #endif
           if (::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) !=
               0) {
-        fail("fchmodat", entry.path);
+        warn_metadata("fchmodat", entry.path, errno);
       }
     }
 
@@ -653,7 +673,12 @@ class disk_write_ops {
     }
 #endif
 
-    if (::utimensat(parent, name.c_str(), times.data(), AT_SYMLINK_NOFOLLOW) !=
+    if (!times) {
+      warn_metadata("timestamp out of range", entry.path, EINVAL);
+      return;
+    }
+
+    if (::utimensat(parent, name.c_str(), times->data(), AT_SYMLINK_NOFOLLOW) !=
         0) {
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
       // Linux before 2.6.22 cannot set symlink timestamps. futimesat would
@@ -667,7 +692,7 @@ class disk_write_ops {
         return;
       }
 #endif
-      fail("utimensat", entry.path);
+      warn_metadata("utimensat", entry.path, errno);
     }
   }
 
@@ -983,20 +1008,15 @@ class disk_write_ops {
 
   void set_file_metadata(native_handle const& file, disk_entry const& entry) {
     auto const& stat = entry.stat;
-    auto const atime = file_time(stat.atimespec(), entry.path);
-    auto const mtime = file_time(stat.mtimespec(), entry.path);
+    auto const atime = file_time(stat.atimespec());
+    auto const mtime = file_time(stat.mtimespec());
 
-    if (!::SetFileTime(file.get(), nullptr, &atime, &mtime)) {
-      auto const err = ::GetLastError();
-
-      if (!stat.is_symlink()) {
-        fail("SetFileTime", entry.path, err);
-      }
-
+    if (!atime || !mtime) {
+      warn_metadata("timestamp out of range", entry.path,
+                    ERROR_INVALID_PARAMETER);
+    } else if (!::SetFileTime(file.get(), nullptr, &*atime, &*mtime)) {
       // Some Windows filesystems do not support setting symlink timestamps.
-      LOG_WARN << "cannot restore symlink timestamps: "
-               << path_to_utf8_string_sanitized(entry.path) << ": "
-               << std::error_code(err, std::system_category()).message();
+      warn_metadata("SetFileTime", entry.path, ::GetLastError());
     }
 
     // Windows has no POSIX ownership/mode, so just preserve read-only status.
@@ -1006,7 +1026,8 @@ class disk_write_ops {
 
       if (!::SetFileInformationByHandle(file.get(), FileBasicInfo, &basic,
                                         sizeof(basic))) {
-        fail("SetFileInformationByHandle(FileBasicInfo)", entry.path);
+        warn_metadata("SetFileInformationByHandle(FileBasicInfo)", entry.path,
+                      ::GetLastError());
       }
     }
   }
@@ -1308,16 +1329,22 @@ class disk_write_ops {
     }
   }
 
-  static FILETIME file_time(file_stat::timespec_type ts, fs::path const& path) {
+  void warn_metadata(char const* operation, fs::path const& path, DWORD err) {
+    LOG_WARN << "cannot restore metadata (" << operation << ") of "
+             << path_to_utf8_string_sanitized(path) << ": "
+             << std::error_code(err, std::system_category()).message();
+  }
+
+  static std::optional<FILETIME> file_time(file_stat::timespec_type ts) {
     constexpr int64_t kEpochOffset = 11644473600;
     constexpr int64_t kTicksPerSec = 10000000;
     auto const fraction = ts.nsec / 100;
 
-    if (ts.sec < -kEpochOffset ||
+    if (ts.nsec >= 1000000000 || ts.sec < -kEpochOffset ||
         ts.sec >
             (std::numeric_limits<int64_t>::max() - fraction) / kTicksPerSec -
                 kEpochOffset) {
-      fail("timestamp out of range", path, ERROR_INVALID_PARAMETER);
+      return std::nullopt;
     }
 
     auto const ticks = static_cast<uint64_t>(
