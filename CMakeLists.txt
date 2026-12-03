@@ -1349,6 +1349,7 @@ if(ENABLE_COVERAGE)
                 --rc derive_function_end_line=1
                 --ignore-errors inconsistent
                 --ignore-errors corrupt
+                --ignore-errors range
                 ${CMAKE_BINARY_DIR}/coverage/coverage.info
     WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
   )
