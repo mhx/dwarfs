@@ -50,6 +50,15 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#if defined(__linux__) && __has_include(<linux/openat2.h>)
+#include <linux/openat2.h>
+#include <sys/syscall.h>
+
+#ifdef SYS_openat2
+#define DWARFS_HAVE_OPENAT2
+#endif
+#endif
 #endif
 
 #include <dwarfs/logger.h>
@@ -460,12 +469,56 @@ class disk_write_ops {
     return dir;
   }
 
-  native_handle open_parent(fs::path const& path) const {
+#ifdef DWARFS_HAVE_OPENAT2
+  int open_beneath(fs::path const& path, uint64_t flags, uint64_t mode = 0) {
+    if (!use_openat2_) {
+      errno = ENOSYS;
+      return -1;
+    }
+
+    struct ::open_how const how{.flags = flags,
+                                .mode = mode,
+                                .resolve =
+                                    RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    auto const fd =
+        ::syscall(SYS_openat2, root_.get(), path.c_str(), &how, sizeof(how));
+
+    if (fd < 0 && (errno == ENOSYS || errno == EPERM)) {
+      use_openat2_ = false;
+    }
+
+    return static_cast<int>(fd);
+  }
+
+  static bool can_fallback_from_openat2(int err) {
+    // Older kernels, emulators and syscall filters may not support openat2.
+    // A component-wise walk also supports paths longer than PATH_MAX.
+    return err == ENOSYS || err == EPERM || err == ENAMETOOLONG;
+  }
+#endif
+
+  native_handle open_parent(fs::path const& path) {
     auto const parent = path.parent_path();
 
     if (parent.empty()) {
       return open_directory(root_.get(), ".");
     }
+
+#ifdef DWARFS_HAVE_OPENAT2
+    // Resolve nested parents in a single syscall without following symlinks.
+    if (use_openat2_ && std::next(parent.begin()) != parent.end()) {
+      auto const fd =
+          open_beneath(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+      if (fd >= 0) {
+        return native_handle(fd);
+      }
+
+      if (!can_fallback_from_openat2(errno)) {
+        fail("open directory", parent);
+      }
+    }
+#endif
 
     native_handle dir;
     auto fd = root_.get();
@@ -582,6 +635,9 @@ class disk_write_ops {
 
   LOG_PROXY_DECL(debug_logger_policy);
   native_handle root_;
+#ifdef DWARFS_HAVE_OPENAT2
+  bool use_openat2_{true};
+#endif
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
   bool needs_cloexec_{false};
   std::optional<bool> supports_path_handles_;
