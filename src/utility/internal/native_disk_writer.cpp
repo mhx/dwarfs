@@ -31,7 +31,9 @@
 #include <atomic>
 #include <cerrno>
 #include <exception>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <system_error>
@@ -55,6 +57,9 @@
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 
+#ifdef _WIN32
+#include <dwarfs/internal/lru_cache.h>
+#endif
 #include <dwarfs/internal/worker_group.h>
 #include <dwarfs/utility/internal/native_disk_writer.h>
 
@@ -166,6 +171,8 @@ class disk_write_ops {
 
     root_ = native_handle(fd);
   }
+
+  void clear_directory_cache() noexcept {}
 
   void create_directory(fs::path const& path) {
     auto parent = open_parent(path);
@@ -575,8 +582,25 @@ class disk_write_ops {
     }
 
     for (auto const& path : std::views::reverse(ancestors)) {
+      if (cache_enabled_) {
+        if (auto dir = try_pin_directory(path)) {
+          root_handles_.push_back(std::move(*dir));
+          continue;
+        }
+
+        LOG_DEBUG << "directory cache disabled: cannot pin "
+                  << path_to_utf8_string_sanitized(path);
+
+        cache_enabled_ = false;
+      }
+
       root_handles_.push_back(open_directory(path));
     }
+  }
+
+  void clear_directory_cache() noexcept {
+    directory_cache_.clear();
+    cached_directory_refs_ = 0;
   }
 
   void create_directory(fs::path const& path) {
@@ -599,6 +623,7 @@ class disk_write_ops {
       // Replace conflicting leaf entries.
       if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
           (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        clear_directory_cache();
         remove_entry(full);
 
         if (!::CreateDirectoryW(native.c_str(), nullptr)) {
@@ -786,7 +811,7 @@ class disk_write_ops {
   }
 
   void finish_directory(disk_entry const& entry) {
-    auto const parents = open_parents(entry.path);
+    auto const parents = open_parents_uncached(entry.path);
     auto dir = open_directory(root_ / entry.path, FILE_WRITE_ATTRIBUTES);
 
     set_file_metadata(dir, entry);
@@ -794,6 +819,7 @@ class disk_write_ops {
 
   void remove_file(fs::path const& path) {
     auto const parents = open_parents(path);
+    clear_directory_cache();
     remove_entry(root_ / path);
   }
 
@@ -815,6 +841,12 @@ class disk_write_ops {
     auto dir = open(path, access | FILE_READ_ATTRIBUTES,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS);
+    validate_directory(dir, path);
+    return dir;
+  }
+
+  static void
+  validate_directory(native_handle const& dir, fs::path const& path) {
     FILE_ATTRIBUTE_TAG_INFO info{};
 
     if (!::GetFileInformationByHandleEx(dir.get(), FileAttributeTagInfo, &info,
@@ -826,11 +858,26 @@ class disk_write_ops {
         (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
       fail("unsafe extraction directory", path, ERROR_DIRECTORY);
     }
+  }
 
+  static std::optional<native_handle> try_pin_directory(fs::path const& path) {
+    // Request traversal access, so an open handle without delete sharing
+    // pins the directory for as long as a cached path refers to it.
+    auto const handle = ::CreateFileW(
+        extended_path(path).c_str(), FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+    if (handle == INVALID_HANDLE_VALUE) {
+      return std::nullopt;
+    }
+
+    native_handle dir(handle);
+    validate_directory(dir, path);
     return dir;
   }
 
-  std::vector<native_handle> open_parents(fs::path const& path) const {
+  std::vector<native_handle> open_parents_uncached(fs::path const& path) const {
     std::vector<native_handle> parents;
     auto dir = root_;
 
@@ -840,6 +887,96 @@ class disk_write_ops {
     }
 
     return parents;
+  }
+
+  struct pinned_directory {
+    fs::path path;
+    native_handle handle;
+  };
+
+  using directory_chain = std::vector<std::shared_ptr<pinned_directory const>>;
+  using directory_chain_ptr = std::shared_ptr<directory_chain const>;
+
+  struct parent_handles {
+    directory_chain_ptr cached;
+    std::vector<native_handle> uncached;
+  };
+
+  static constexpr size_t kMaxCachedPaths{1024};
+  static constexpr size_t kMaxCachedDirectoryRefs{8192};
+
+  void cache_directory_chain(fs::path const& path,
+                             directory_chain_ptr const& chain) {
+    if (chain->size() > kMaxCachedDirectoryRefs) {
+      return;
+    }
+
+    while (!directory_cache_.empty() &&
+           (directory_cache_.size() >= kMaxCachedPaths ||
+            cached_directory_refs_ > kMaxCachedDirectoryRefs - chain->size())) {
+      auto it = std::prev(directory_cache_.end());
+      cached_directory_refs_ -= it->second->size();
+      directory_cache_.erase(it);
+    }
+
+    directory_cache_.set(path.native(), chain);
+    cached_directory_refs_ += chain->size();
+  }
+
+  parent_handles open_parents(fs::path const& path) {
+    if (!cache_enabled_) {
+      return {{}, open_parents_uncached(path)};
+    }
+
+    std::vector<fs::path> missing;
+    directory_chain_ptr chain;
+
+    for (auto dir = path.parent_path(); !dir.empty(); dir = dir.parent_path()) {
+      auto const it = directory_cache_.find(dir.native());
+
+      if (it != directory_cache_.end()) {
+        chain = it->second;
+        break;
+      }
+
+      missing.push_back(dir);
+    }
+
+    if (chain) {
+      // A pinned directory cannot normally be renamed or replaced, but its
+      // reparse tag can still change in place. Do not cache this check.
+      for (auto const& dir : *chain) {
+        validate_directory(dir->handle, dir->path);
+      }
+    }
+
+    if (missing.empty()) {
+      return {std::move(chain), {}};
+    }
+
+    auto dirs = chain ? *chain : directory_chain{};
+
+    for (auto const& dir : std::views::reverse(missing)) {
+      auto full = root_ / dir;
+      auto handle = try_pin_directory(full);
+
+      if (!handle) {
+        // Preserve the existing access requirements on directories which
+        // cannot be pinned.
+        LOG_DEBUG << "directory cache disabled: cannot pin "
+                  << path_to_utf8_string_sanitized(full);
+        cache_enabled_ = false;
+        clear_directory_cache();
+        return {{}, open_parents_uncached(path)};
+      }
+
+      dirs.push_back(std::make_shared<pinned_directory const>(
+          pinned_directory{std::move(full), std::move(*handle)}));
+      chain = std::make_shared<directory_chain const>(dirs);
+      cache_directory_chain(dir, chain);
+    }
+
+    return {std::move(chain), {}};
   }
 
   static bool is_name_collision(fs::path const& path, DWORD err) {
@@ -862,7 +999,7 @@ class disk_write_ops {
   }
 
   template <typename Create>
-  static void
+  void
   create_entry(fs::path const& path, char const* operation, Create&& create) {
     auto err = create();
 
@@ -872,6 +1009,8 @@ class disk_write_ops {
         fail(operation, path, err);
       }
 
+      // Cached handles may refer to a conflicting directory...
+      clear_directory_cache();
       remove_entry(path);
       err = create();
 
@@ -960,6 +1099,10 @@ class disk_write_ops {
   LOG_PROXY_DECL(debug_logger_policy);
   fs::path root_;
   std::vector<native_handle> root_handles_;
+  bool cache_enabled_{true};
+  size_t cached_directory_refs_{0};
+  dwarfs::internal::lru_cache<fs::path::string_type, directory_chain_ptr>
+      directory_cache_{kMaxCachedPaths};
 };
 
 #endif
@@ -1091,6 +1234,7 @@ class native_disk_writer final : public filesystem_writer {
     workers_->wait();
     check_worker_error();
     workers_.reset();
+    ops_->clear_directory_cache();
 
     // directory_entries() visits parents before children, so restoring
     // metadata in reverse order also handles restrictive directory modes.
@@ -1117,6 +1261,10 @@ class native_disk_writer final : public filesystem_writer {
     // their read leases when the worker group drains the queue.
     hard_error_ = true;
     workers_.reset();
+
+    if (ops_) {
+      ops_->clear_directory_cache();
+    }
 
     // Restore directory metadata on a best-effort basis.
     while (!directories_.empty()) {

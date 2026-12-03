@@ -436,7 +436,16 @@ TEST(dwarfsextract_test, native_disk_writer_existing_symlinks) {
   utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
   extractor.open_disk(destination.path());
   ASSERT_TRUE(extractor.extract(source));
+
+  // No cached directory handle may survive the extraction session. Replace
+  // a previously visited directory with a symlink before reusing the writer.
+  auto const saved = destination.path() / "saved";
+  fs::rename(dir, saved);
+  fs::create_directory_symlink(outside.path(), dir);
+  ASSERT_TRUE(extractor.extract(source));
   extractor.close();
+
+  EXPECT_EQ("inside", dwarfs::read_file(saved / "file"));
   EXPECT_FALSE(fs::is_symlink(dir));
   EXPECT_FALSE(fs::is_symlink(file));
   EXPECT_FALSE(fs::is_symlink(dir_link));
