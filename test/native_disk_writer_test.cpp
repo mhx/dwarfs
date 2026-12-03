@@ -416,6 +416,40 @@ TEST_F(native_disk_writer_test, invalid_file_data_range) {
 
 #ifndef _WIN32
 
+TEST_F(native_disk_writer_test, unsafe_parent) {
+  temporary_directory outside("dwarfs");
+  auto const dir = destination_.path() / "dir";
+  fs::create_directories(outside.path() / "sub");
+  dwarfs::write_file(outside.path() / "file", "outside");
+  dwarfs::write_file(outside.path() / "sub" / "file", "outside");
+  fs::create_directory(dir);
+  fs::create_directory_symlink(outside.path(), dir / "link");
+
+  // Reject symlinks in both the final and intermediate parent components.
+  auto const entries = {add_file("dir/link/file", 1, "inside"),
+                        add_file("dir/link/sub/file", 2, "inside")};
+
+  for (auto const& entry : entries) {
+    SCOPED_TRACE(entry.path);
+    begin();
+    writer_->finish_directories();
+    writer_->submit(entry);
+    EXPECT_THROW(finish(), fs::filesystem_error);
+    abort();
+    EXPECT_EQ("outside", dwarfs::read_file(outside.path() / "file"));
+    EXPECT_EQ("outside", dwarfs::read_file(outside.path() / "sub" / "file"));
+    EXPECT_TRUE(fs::is_symlink(dir / "link"));
+  }
+
+  fs::create_directory(dir / "sub");
+  auto const entry = add_file("dir/sub/file", 3, "inside");
+  begin();
+  writer_->finish_directories();
+  writer_->submit(entry);
+  ASSERT_TRUE(finish());
+  EXPECT_EQ("inside", dwarfs::read_file(dir / "sub" / "file"));
+}
+
 TEST_F(native_disk_writer_test, restrictive_directories) {
   auto const dir = destination_.path() / "dir";
   auto const sub = dir / "sub";

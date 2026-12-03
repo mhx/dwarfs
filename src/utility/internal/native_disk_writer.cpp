@@ -461,10 +461,18 @@ class disk_write_ops {
   }
 
   native_handle open_parent(fs::path const& path) const {
-    auto dir = open_directory(root_.get(), ".");
+    auto const parent = path.parent_path();
 
-    for (auto const& component : path.parent_path()) {
-      dir = open_directory(dir.get(), component);
+    if (parent.empty()) {
+      return open_directory(root_.get(), ".");
+    }
+
+    native_handle dir;
+    auto fd = root_.get();
+
+    for (auto const& component : parent) {
+      dir = open_directory(fd, component);
+      fd = dir.get();
     }
 
     return dir;
