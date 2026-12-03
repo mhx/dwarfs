@@ -53,12 +53,12 @@
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/fs_section.h>
+#include <dwarfs/internal/lru_cache.h>
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
 #include <dwarfs/internal/worker_group.h>
 #include <dwarfs/reader/internal/block_cache.h>
 #include <dwarfs/reader/internal/block_cache_byte_buffer_factory.h>
 #include <dwarfs/reader/internal/cached_block.h>
-#include <dwarfs/reader/internal/lru_cache.h>
 #include <dwarfs/reader/internal/periodic_executor.h>
 
 namespace dwarfs::reader::internal {
