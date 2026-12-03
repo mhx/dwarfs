@@ -74,25 +74,18 @@ class archive_error : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-enum class sparse_file_mode {
-  auto_detect,
-  no_sparse,
-  sparse_archive,
-  sparse_disk,
-};
-
-sparse_file_mode get_sparse_file_mode_for_format(int format) {
+bool format_supports_sparse_files(int format) {
   switch (format) {
   case ARCHIVE_FORMAT_TAR_PAX_INTERCHANGE:
   case ARCHIVE_FORMAT_TAR_PAX_RESTRICTED:
     // I *think* these are the only formats that support sparse files.
-    return sparse_file_mode::sparse_archive;
+    return true;
 
   default:
     break;
   }
 
-  return sparse_file_mode::no_sparse;
+  return false;
 }
 
 bool format_supports_hardlinks(int const format) {
@@ -119,19 +112,6 @@ bool format_supports_hardlinks(int const format) {
   }
 
   return false;
-}
-
-la_ssize_t write_range_data(sparse_file_mode mode, struct archive* a,
-                            void const* data, size_t size, la_int64_t offset) {
-  if (mode == sparse_file_mode::sparse_disk) {
-    auto const rv = ::archive_write_data_block(a, data, size, offset);
-    if (rv == ARCHIVE_OK) {
-      return static_cast<la_ssize_t>(size);
-    }
-    return rv;
-  }
-
-  return ::archive_write_data(a, data, size);
 }
 
 class libarchive_writer final : public filesystem_writer {
@@ -164,8 +144,6 @@ class libarchive_writer final : public filesystem_writer {
                    filesystem_extractor_archive_format const& format
                    [[maybe_unused]]);
 
-  void open_disk(std::filesystem::path const& output, size_t num_data_writers);
-
   void close() override;
 
   filesystem_writer_capabilities
@@ -189,12 +167,6 @@ class libarchive_writer final : public filesystem_writer {
  private:
   using entry_ptr =
       std::unique_ptr<::archive_entry, decltype(&::archive_entry_free)>;
-
-  file_data_mode data_mode() const {
-    return active_sparse_mode_ == sparse_file_mode::sparse_disk
-               ? file_data_mode::data_extents_only
-               : file_data_mode::logical_contents;
-  }
 
   void reset_session() noexcept {
     workers_.reset();
@@ -274,9 +246,7 @@ class libarchive_writer final : public filesystem_writer {
   std::array<int, 2> pipefd_{-1, -1};
   std::unique_ptr<std::thread> iot_;
   bool fatal_archive_{false};
-  sparse_file_mode sparse_mode_{sparse_file_mode::auto_detect};
-  sparse_file_mode active_sparse_mode_{sparse_file_mode::no_sparse};
-  std::optional<std::filesystem::path> saved_cwd_;
+  bool sparse_{false};
   file_data_source* source_{nullptr};
   progress_callback progress_;
   bool continue_on_error_{false};
@@ -351,34 +321,6 @@ void libarchive_writer::open_stream(
 #endif
 }
 
-void libarchive_writer::open_disk(std::filesystem::path const& output,
-                                  size_t num_data_writers) {
-  if (!output.empty()) {
-    auto cwd = std::filesystem::current_path();
-    std::filesystem::current_path(output);
-    saved_cwd_.emplace(std::move(cwd));
-  }
-
-  a_.reset(::archive_write_disk_new());
-
-  if (!a_) {
-    DWARFS_THROW(runtime_error, "cannot allocate disk writer");
-  }
-
-  check_result(a_,
-               ::archive_write_disk_set_options(
-                   a_.get(), ARCHIVE_EXTRACT_NO_AUTODIR |
-                                 ARCHIVE_EXTRACT_OWNER | ARCHIVE_EXTRACT_PERM |
-                                 ARCHIVE_EXTRACT_TIME | ARCHIVE_EXTRACT_UNLINK |
-                                 ARCHIVE_EXTRACT_SECURE_SYMLINKS));
-
-  if (num_data_writers > 0) {
-    LOG_WARN << "parallel disk writing is temporarily disabled";
-  }
-
-  sparse_mode_ = sparse_file_mode::sparse_disk;
-}
-
 void libarchive_writer::close() {
   abort();
 
@@ -444,15 +386,6 @@ void libarchive_writer::close() {
   LOG_TRACE << "closing pipe[0]";
   close_pipe(pipefd_[0]);
 
-  if (saved_cwd_) {
-    try {
-      std::filesystem::current_path(*saved_cwd_);
-      saved_cwd_.reset();
-    } catch (...) {
-      save_error();
-    }
-  }
-
   if (first_error) {
     std::rethrow_exception(first_error);
   }
@@ -478,11 +411,7 @@ libarchive_writer::begin(file_data_source& source,
   bool const hardlinks =
       !opts.disable_hardlinks && (!format || format_supports_hardlinks(format));
 
-  active_sparse_mode_ = sparse_mode_;
-
-  if (active_sparse_mode_ == sparse_file_mode::auto_detect) {
-    active_sparse_mode_ = get_sparse_file_mode_for_format(format);
-  }
+  sparse_ = format_supports_sparse_files(format);
 
   if (hardlinks) {
     resolver_.reset(::archive_entry_linkresolver_new());
@@ -500,12 +429,7 @@ libarchive_writer::begin(file_data_source& source,
       LOG_GET_LOGGER, os_, "archiver",
       worker_group_options{.max_queue_len = 1024});
 
-  return {.supports_hardlinks = hardlinks,
-#ifdef _WIN32
-          .needs_symlink_target_type =
-              active_sparse_mode_ == sparse_file_mode::sparse_disk,
-#endif
-          .data_mode = data_mode()};
+  return {.supports_hardlinks = hardlinks};
 }
 
 void libarchive_writer::submit(filesystem_entry entry) {
@@ -551,21 +475,6 @@ void libarchive_writer::submit(filesystem_entry entry) {
 
   if (entry.symlink_target) {
 #ifdef _WIN32
-    if (active_sparse_mode_ == sparse_file_mode::sparse_disk) {
-      int type = AE_SYMLINK_TYPE_UNDEFINED;
-      switch (entry.symlink_type) {
-      case symlink_target_type::directory:
-        type = AE_SYMLINK_TYPE_DIRECTORY;
-        break;
-      case symlink_target_type::file:
-        type = AE_SYMLINK_TYPE_FILE;
-        break;
-      case symlink_target_type::unknown:
-        break;
-      }
-      ::archive_entry_set_symlink_type(ae.get(), type);
-    }
-
     ::archive_entry_copy_symlink_w(
         ae.get(), string_to_sys_string(*entry.symlink_target).c_str());
 #else
@@ -632,7 +541,7 @@ void libarchive_writer::enqueue(entry_ptr ae, file_stat::ino_type inode) {
   prepared_file_data data;
 
   if (has_data) {
-    data = source_->prepare_file(inode, data_mode());
+    data = source_->prepare_file(inode, file_data_mode::logical_contents);
   }
 
   auto const accepted =
@@ -670,8 +579,7 @@ void libarchive_writer::write_entry(::archive_entry* ae,
   LOG_DEBUG << "extracting " << ::archive_entry_pathname(ae) << " (" << size
             << " bytes)";
 
-  if (active_sparse_mode_ != sparse_file_mode::no_sparse &&
-      !data.extents.empty()) {
+  if (sparse_ && !data.extents.empty()) {
     bool const hole_only = data.extents.size() == 1 &&
                            data.extents.front().kind == extent_kind::hole;
     if (hole_only) {
@@ -697,8 +605,7 @@ void libarchive_writer::write_entry(::archive_entry* ae,
       LOG_TRACE << "writing " << block->bytes.size() << " bytes at offset "
                 << block->offset;
       auto const rv =
-          write_range_data(active_sparse_mode_, a, block->bytes.data(),
-                           block->bytes.size(), block->offset);
+          ::archive_write_data(a, block->bytes.data(), block->bytes.size());
 
       check_result(a, rv, "archive_write_data", ae);
 
@@ -839,15 +746,6 @@ std::unique_ptr<filesystem_writer> make_libarchive_stream_writer(
     filesystem_extractor_archive_format const& format) {
   auto writer = std::make_unique<libarchive_writer>(lgr, os, nullptr);
   writer->open_stream(output, format);
-  return writer;
-}
-
-std::unique_ptr<filesystem_writer>
-make_libarchive_disk_writer(logger& lgr, os_access const& os,
-                            std::filesystem::path const& output,
-                            size_t num_data_writers) {
-  auto writer = std::make_unique<libarchive_writer>(lgr, os, nullptr);
-  writer->open_disk(output, num_data_writers);
   return writer;
 }
 

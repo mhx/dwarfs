@@ -59,10 +59,6 @@ std::unique_ptr<detail::filesystem_writer> make_libarchive_archive_writer(
 std::unique_ptr<detail::filesystem_writer> make_libarchive_stream_writer(
     logger& lgr, os_access const& os, std::ostream& output,
     filesystem_extractor_archive_format const& format);
-std::unique_ptr<detail::filesystem_writer>
-make_libarchive_disk_writer(logger& lgr, os_access const& os,
-                            std::filesystem::path const& output,
-                            size_t num_data_writers);
 
 void add_libarchive_dependencies(library_dependencies& deps);
 bool libarchive_supports_format(
