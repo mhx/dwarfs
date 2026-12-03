@@ -34,11 +34,11 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <ranges>
 #include <system_error>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -465,6 +465,8 @@ class disk_write_ops {
   }
 
   bool supports_path_handles() {
+    std::lock_guard lock(path_handles_mx_);
+
     if (!supports_path_handles_) {
 #ifdef O_PATH
       // O_PATH was introduced in Linux 2.6.39. Test the returned descriptor,
@@ -632,9 +634,8 @@ class disk_write_ops {
     if (!stat.is_symlink()) {
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
       if (!supports_path_handles()) {
-        if (!warned_special_mode_) {
+        if (!warned_special_mode_.exchange(true)) {
           LOG_WARN << "cannot safely restore special file modes without O_PATH";
-          warned_special_mode_ = true;
         }
       } else
 #endif
@@ -658,9 +659,11 @@ class disk_write_ops {
       // Linux before 2.6.22 cannot set symlink timestamps. futimesat would
       // follow the leaf symlink, so it is not a safe fallback here.
       if (errno == ENOSYS) {
-        LOG_WARN << "cannot safely restore symlink and special file timestamps "
-                    "without utimensat";
-        use_path_timestamps_ = false;
+        if (use_path_timestamps_.exchange(false)) {
+          LOG_WARN
+              << "cannot safely restore symlink and special file timestamps "
+                 "without utimensat";
+        }
         return;
       }
 #endif
@@ -671,13 +674,14 @@ class disk_write_ops {
   LOG_PROXY_DECL(debug_logger_policy);
   native_handle root_;
 #ifdef DWARFS_HAVE_OPENAT2
-  bool use_openat2_{true};
+  std::atomic<bool> use_openat2_{true};
 #endif
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
   bool needs_cloexec_{false};
+  std::mutex path_handles_mx_;
   std::optional<bool> supports_path_handles_;
-  bool warned_special_mode_{false};
-  bool use_path_timestamps_{true};
+  std::atomic<bool> warned_special_mode_{false};
+  std::atomic<bool> use_path_timestamps_{true};
 #endif
 };
 
@@ -796,8 +800,8 @@ class disk_write_ops {
   }
 
   void clear_directory_cache() noexcept {
-    directory_cache_.clear();
-    cached_directory_refs_ = 0;
+    std::lock_guard lock(directory_cache_mx_);
+    clear_directory_cache_locked();
   }
 
   void create_directory(fs::path const& path) {
@@ -1016,6 +1020,7 @@ class disk_write_ops {
 
   void remove_file(fs::path const& path) {
     auto const parents = open_parents(path);
+    std::lock_guard lock(replacement_mx_);
     clear_directory_cache();
     remove_entry(root_ / path);
   }
@@ -1120,8 +1125,16 @@ class disk_write_ops {
     cached_directory_refs_ += chain->size();
   }
 
+  void clear_directory_cache_locked() noexcept {
+    directory_cache_.clear();
+    cached_directory_refs_ = 0;
+  }
+
   parent_handles open_parents(fs::path const& path) {
+    std::unique_lock lock(directory_cache_mx_);
+
     if (!cache_enabled_) {
+      lock.unlock();
       return {{}, open_parents_uncached(path)};
     }
 
@@ -1137,6 +1150,12 @@ class disk_write_ops {
       }
 
       missing.push_back(dir);
+    }
+
+    // On a cache hit, the shared chain keeps the handles alive even if another
+    // worker evicts the entry. Validate without holding the lock.
+    if (missing.empty()) {
+      lock.unlock();
     }
 
     if (chain) {
@@ -1163,7 +1182,8 @@ class disk_write_ops {
         LOG_DEBUG << "directory cache disabled: cannot pin "
                   << path_to_utf8_string_sanitized(full);
         cache_enabled_ = false;
-        clear_directory_cache();
+        clear_directory_cache_locked();
+        lock.unlock();
         return {{}, open_parents_uncached(path)};
       }
 
@@ -1202,6 +1222,19 @@ class disk_write_ops {
 
     // Avoid an unnecessary removal attempt in a new directory.
     if (err != ERROR_SUCCESS) {
+      // Different existing paths can be hardlinks to the same inode. Only one
+      // removal handle may be open at a time.
+      std::lock_guard lock(replacement_mx_);
+
+      // The first attempt may have raced with removal of another hardlink.
+      if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
+        err = create();
+
+        if (err == ERROR_SUCCESS) {
+          return;
+        }
+      }
+
       if (!is_name_collision(path, err)) {
         fail(operation, path, err);
       }
@@ -1296,6 +1329,8 @@ class disk_write_ops {
   LOG_PROXY_DECL(debug_logger_policy);
   fs::path root_;
   std::vector<native_handle> root_handles_;
+  std::mutex replacement_mx_;
+  std::mutex directory_cache_mx_;
   bool cache_enabled_{true};
   size_t cached_directory_refs_{0};
   dwarfs::internal::lru_cache<fs::path::string_type, directory_chain_ptr>
@@ -1310,9 +1345,10 @@ class native_disk_writer final : public filesystem_writer {
                      size_t num_data_writers)
       : LOG_PROXY_INIT(lgr)
       , os_{os}
-      , ops_{std::in_place, lgr, output} {
-    if (num_data_writers > 0) {
-      LOG_WARN << "parallel disk writing is temporarily disabled";
+      , ops_{std::in_place, lgr, output}
+      , num_workers_{num_data_writers + 1} {
+    if (num_workers_ == 0) {
+      DWARFS_THROW(runtime_error, "invalid number of disk writers");
     }
   }
 
@@ -1331,9 +1367,7 @@ class native_disk_writer final : public filesystem_writer {
     soft_error_ = 0;
     hard_error_ = false;
 
-    workers_ = std::make_unique<basic_worker_group<>>(
-        LOG_GET_LOGGER, os_, "diskwriter",
-        worker_group_options{.num_workers = 1, .max_queue_len = 1024});
+    start_workers(1);
 
     return {.supports_hardlinks = hardlinks_,
 #ifdef _WIN32
@@ -1353,17 +1387,31 @@ class native_disk_writer final : public filesystem_writer {
     entry.path.make_preferred();
     validate_path(entry.path);
 
-    bool const preserve_link =
-        !entry.stat.is_directory() && hardlinks_ && entry.stat.nlink() > 1;
-    auto const inode = entry.stat.ino();
-    std::optional<fs::path> link_target;
+    DWARFS_CHECK(num_workers_ == 1 || !entry.stat.is_directory() ||
+                     workers_->size() == 1,
+                 "directory submitted after starting parallel writers");
 
-    if (preserve_link) {
+    auto const inode = entry.stat.ino();
+    hardlink_info* primary{nullptr};
+    hardlink_info const* link_target{nullptr};
+
+    if (!entry.stat.is_directory() && hardlinks_ && entry.stat.nlink() > 1) {
       auto [it, inserted] = links_.try_emplace(inode, entry.path);
 
-      if (!inserted) {
-        link_target = it->second;
+      if (inserted) {
+        primary = &it->second;
+      } else {
+        link_target = &it->second;
       }
+    }
+
+    // The single worker processes jobs in submission order, so the primary
+    // entry is complete (or has failed) before any alias. With multiple
+    // workers, defer aliases instead of blocking a worker waiting for
+    // another job to complete.
+    if (link_target && num_workers_ > 1) {
+      deferred_links_.emplace_back(std::move(entry), link_target);
+      return;
     }
 
     // Initiate reads on the submitting thread, in source data order, before
@@ -1384,36 +1432,31 @@ class native_disk_writer final : public filesystem_writer {
 
     check_worker_error();
 
-    auto const accepted = workers_->add_job(
-        [this, entry = std::move(entry), data = std::move(data),
-         link_target = std::move(link_target), preserve_link, inode]() mutable {
-          if (hard_error_) {
-            return;
-          }
+    auto const accepted = workers_->add_job([this, entry = std::move(entry),
+                                             data = std::move(data), primary,
+                                             link_target]() mutable {
+      if (hard_error_) {
+        return;
+      }
 
-          try {
-            LOG_DEBUG << "extracting "
-                      << path_to_utf8_string_sanitized(entry.path) << " ("
-                      << entry.stat.size() << " bytes)";
+      try {
+        log_entry(entry);
 
-            // The single worker processes jobs in submission order, so the
-            // primary entry is complete (or has failed) before any alias.
-            if (link_target) {
-              if (!failed_links_.contains(inode)) {
-                ops_->create_hardlink(entry.path, *link_target);
-              } else {
-                LOG_WARN << "skipping hardlink to failed entry: "
-                         << path_to_utf8_string_sanitized(entry.path);
-                ++soft_error_;
-              }
-            } else if (!write_entry(entry, data) && preserve_link) {
-              failed_links_.insert(inode);
-            }
-          } catch (...) {
-            worker_error_ = std::current_exception();
-            hard_error_ = true;
-          }
-        });
+        if (link_target) {
+          write_hardlink(entry, *link_target);
+        } else if (!write_entry(entry, data) && primary) {
+          primary->failed = true;
+        }
+      } catch (...) {
+        // Publish only the first fatal error, before setting the flag.
+        std::lock_guard lock(worker_error_mx_);
+
+        if (!hard_error_) {
+          worker_error_ = std::current_exception();
+          hard_error_ = true;
+        }
+      }
+    });
 
     if (!accepted) {
       DWARFS_THROW(runtime_error, "disk writer queue stopped");
@@ -1423,6 +1466,13 @@ class native_disk_writer final : public filesystem_writer {
   void finish_directories() override {
     workers_->wait();
     check_worker_error();
+
+    // Directory creation must remain in parent-before-child order. Only
+    // start the full pool once the directory phase has completed.
+    if (workers_->size() != num_workers_) {
+      workers_.reset();
+      start_workers(num_workers_);
+    }
   }
 
   bool finish() override {
@@ -1431,6 +1481,12 @@ class native_disk_writer final : public filesystem_writer {
     workers_->wait();
     check_worker_error();
     workers_.reset();
+
+    for (auto const& [entry, target] : deferred_links_) {
+      log_entry(entry);
+      write_hardlink(entry, *target);
+    }
+
     ops_->clear_directory_cache();
 
     // directory_entries() visits parents before children, so restoring
@@ -1441,10 +1497,11 @@ class native_disk_writer final : public filesystem_writer {
       ops_->finish_directory(entry);
     }
 
-    auto const success = soft_error_ == 0;
+    auto const errors = soft_error_.load();
+    auto const success = errors == 0;
 
     if (!success) {
-      LOG_ERROR << "extraction finished with " << soft_error_ << " error(s)";
+      LOG_ERROR << "extraction finished with " << errors << " error(s)";
     }
 
     abort();
@@ -1453,7 +1510,7 @@ class native_disk_writer final : public filesystem_writer {
   }
 
   void abort() noexcept override {
-    // Stop processing new jobs and join the worker before releasing source
+    // Stop processing new jobs and join the workers before releasing source
     // references or restoring directory metadata. Discarded jobs release
     // their read leases when the worker group drains the queue.
     hard_error_ = true;
@@ -1479,8 +1536,8 @@ class native_disk_writer final : public filesystem_writer {
       }
     }
 
+    deferred_links_.clear();
     links_.clear();
-    failed_links_.clear();
     worker_error_ = {};
     source_ = nullptr;
     progress_ = {};
@@ -1492,11 +1549,41 @@ class native_disk_writer final : public filesystem_writer {
   }
 
  private:
+  struct hardlink_info {
+    explicit hardlink_info(fs::path const& p)
+        : path{p} {}
+
+    fs::path path;
+    bool failed{false};
+  };
+
+  void start_workers(size_t count) {
+    workers_ = std::make_unique<basic_worker_group<>>(
+        LOG_GET_LOGGER, os_, "diskwriter",
+        worker_group_options{.num_workers = count, .max_queue_len = 1024});
+  }
+
   void check_worker_error() const {
     if (hard_error_) {
-      // The worker publishes the exception before setting hard_error_. Only
-      // the submitting thread checks it, and abort() joins before clearing it.
+      // The first failing worker publishes the exception before setting
+      // hard_error_. Only the submitting thread checks it, and abort() joins
+      // before clearing it.
       std::rethrow_exception(worker_error_);
+    }
+  }
+
+  void log_entry(disk_entry const& entry) const {
+    LOG_DEBUG << "extracting " << path_to_utf8_string_sanitized(entry.path)
+              << " (" << entry.stat.size() << " bytes)";
+  }
+
+  void write_hardlink(disk_entry const& entry, hardlink_info const& target) {
+    if (!target.failed) {
+      ops_->create_hardlink(entry.path, target.path);
+    } else {
+      LOG_WARN << "skipping hardlink to failed entry: "
+               << path_to_utf8_string_sanitized(entry.path);
+      ++soft_error_;
     }
   }
 
@@ -1594,18 +1681,21 @@ class native_disk_writer final : public filesystem_writer {
   LOG_PROXY_DECL(debug_logger_policy);
   os_access const& os_;
   std::optional<disk_write_ops> ops_;
+  size_t const num_workers_;
   file_data_source* source_{nullptr};
   progress_callback progress_;
   bool hardlinks_{false};
   bool continue_on_error_{false};
   std::atomic<bool> hard_error_{false};
+  std::mutex worker_error_mx_;
   std::exception_ptr worker_error_;
-  size_t soft_error_{0};
+  std::atomic<size_t> soft_error_{0};
   std::vector<disk_entry> directories_;
-  // Only the submitting thread accesses links_. The worker owns failed_links_
-  // and directories_ until it has been joined.
-  std::unordered_map<file_stat::ino_type, fs::path> links_;
-  std::unordered_set<file_stat::ino_type> failed_links_;
+  // Only the submitting thread accesses the map itself. References remain
+  // valid across insertions. Each primary job owns its entry's failure flag.
+  // Aliases read the flag in FIFO order or after all workers have joined.
+  std::unordered_map<file_stat::ino_type, hardlink_info> links_;
+  std::vector<std::pair<disk_entry, hardlink_info const*>> deferred_links_;
   std::unique_ptr<basic_worker_group<>> workers_;
 };
 

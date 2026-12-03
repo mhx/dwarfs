@@ -22,8 +22,14 @@
  */
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
+#include <functional>
+#include <future>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -68,6 +74,7 @@ struct file_data {
   file_stat::off_type size;
   std::vector<data_block> blocks;
   std::optional<size_t> fail_after{};
+  std::function<void()> before_read{};
 };
 
 class test_data_cursor final : public file_data_cursor {
@@ -81,6 +88,10 @@ class test_data_cursor final : public file_data_cursor {
   ~test_data_cursor() override { --live_cursors_; }
 
   std::optional<file_data_block> next() override {
+    if (index_ == 0 && data_.before_read) {
+      data_.before_read();
+    }
+
     if (data_.fail_after == index_) {
       DWARFS_THROW(dwarfs::runtime_error, "injected read error");
     }
@@ -144,8 +155,35 @@ make_entry(std::string path, file_stat::ino_type inode,
   return {.path = std::move(path), .stat = std::move(stat)};
 }
 
-class native_disk_writer_test : public ::testing::Test {
+// Fail instead of hanging the test if two independent files cannot be read
+// concurrently, e.g. if hardlink aliases occupy all remaining workers.
+class read_barrier {
+ public:
+  void wait() {
+    std::unique_lock lock(mx_);
+    ++arrived_;
+    cv_.notify_all();
+
+    if (!cv_.wait_for(lock, std::chrono::seconds(10),
+                      [this] { return arrived_ == 2; })) {
+      DWARFS_THROW(dwarfs::runtime_error,
+                   "timed out waiting for another writer");
+    }
+  }
+
+ private:
+  std::mutex mx_;
+  std::condition_variable cv_;
+  size_t arrived_{0};
+};
+
+class native_disk_writer_test : public ::testing::TestWithParam<size_t> {
  protected:
+  void SetUp() override {
+    writer_ = utility::internal::make_native_disk_writer(
+        lgr_, os_, destination_.path(), GetParam());
+  }
+
   void begin(filesystem_extractor_options const& opts = {}) {
     source_.prepared.clear();
     progress_ = 0;
@@ -181,14 +219,12 @@ class native_disk_writer_test : public ::testing::Test {
   temporary_directory destination_{"dwarfs"};
   test_data_source source_;
   std::atomic<uint64_t> progress_{0};
-  std::unique_ptr<filesystem_writer> writer_{
-      utility::internal::make_native_disk_writer(lgr_, os_, destination_.path(),
-                                                 0)};
+  std::unique_ptr<filesystem_writer> writer_;
 };
 
 } // namespace
 
-TEST_F(native_disk_writer_test, existing_symlinks) {
+TEST_P(native_disk_writer_test, existing_symlinks) {
   temporary_directory outside("dwarfs");
   auto const external_file = outside.path() / "file";
   auto const dir = destination_.path() / "dir";
@@ -247,7 +283,7 @@ TEST_F(native_disk_writer_test, existing_symlinks) {
 }
 
 #ifndef _WIN32
-TEST_F(native_disk_writer_test, fifo) {
+TEST_P(native_disk_writer_test, fifo) {
 #ifdef __APPLE__
   // Don't negate __builtin_available, or Clang will complain.
   if (__builtin_available(macOS 13.0, *)) {
@@ -278,7 +314,7 @@ TEST_F(native_disk_writer_test, fifo) {
 }
 #endif
 
-TEST_F(native_disk_writer_test, read_error) {
+TEST_P(native_disk_writer_test, read_error) {
   std::string const first(4096, 'a');
   std::string const second(4096, 'b');
   auto const bad = make_entry("bad", 1, posix_file_type::regular | 0644,
@@ -342,7 +378,7 @@ TEST_F(native_disk_writer_test, read_error) {
   }
 }
 
-TEST_F(native_disk_writer_test, invalid_root) {
+TEST_P(native_disk_writer_test, invalid_root) {
   auto const file = destination_.path() / "file";
   dwarfs::write_file(file, "outside");
 
@@ -351,6 +387,10 @@ TEST_F(native_disk_writer_test, invalid_root) {
                fs::filesystem_error);
   EXPECT_THROW(utility::internal::make_native_disk_writer(lgr_, os_, file, 0),
                fs::filesystem_error);
+  EXPECT_THROW(
+      utility::internal::make_native_disk_writer(
+          lgr_, os_, destination_.path(), std::numeric_limits<size_t>::max()),
+      dwarfs::runtime_error);
   EXPECT_EQ("outside", dwarfs::read_file(file));
 
   auto const entry = add_file("extracted", 1, "inside");
@@ -361,7 +401,7 @@ TEST_F(native_disk_writer_test, invalid_root) {
   EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "extracted"));
 }
 
-TEST_F(native_disk_writer_test, invalid_path) {
+TEST_P(native_disk_writer_test, invalid_path) {
   std::vector<std::string> paths{"",
                                  ".",
                                  "..",
@@ -390,7 +430,7 @@ TEST_F(native_disk_writer_test, invalid_path) {
   }
 }
 
-TEST_F(native_disk_writer_test, invalid_file_data_range) {
+TEST_P(native_disk_writer_test, invalid_file_data_range) {
   auto const entry = make_entry("file", 1, posix_file_type::regular | 0644, 4);
 
   for (file_off_t const offset : {-1, 5, 3}) {
@@ -416,7 +456,7 @@ TEST_F(native_disk_writer_test, invalid_file_data_range) {
 
 #ifndef _WIN32
 
-TEST_F(native_disk_writer_test, unsafe_parent) {
+TEST_P(native_disk_writer_test, unsafe_parent) {
   temporary_directory outside("dwarfs");
   auto const dir = destination_.path() / "dir";
   fs::create_directories(outside.path() / "sub");
@@ -450,7 +490,7 @@ TEST_F(native_disk_writer_test, unsafe_parent) {
   EXPECT_EQ("inside", dwarfs::read_file(dir / "sub" / "file"));
 }
 
-TEST_F(native_disk_writer_test, nested_file_collisions) {
+TEST_P(native_disk_writer_test, nested_file_collisions) {
   temporary_directory outside("dwarfs");
   auto const external_file = outside.path() / "file";
   auto const dir = destination_.path() / "dir";
@@ -478,7 +518,7 @@ TEST_F(native_disk_writer_test, nested_file_collisions) {
   EXPECT_EQ("outside", dwarfs::read_file(external_file));
 }
 
-TEST_F(native_disk_writer_test, restrictive_directories) {
+TEST_P(native_disk_writer_test, restrictive_directories) {
   auto const dir = destination_.path() / "dir";
   auto const sub = dir / "sub";
   auto const file = sub / "file";
@@ -545,7 +585,7 @@ TEST_F(native_disk_writer_test, restrictive_directories) {
 
 #else
 
-TEST_F(native_disk_writer_test, directory_cache_eviction) {
+TEST_P(native_disk_writer_test, directory_cache_eviction) {
   // More distinct parents than the Windows directory cache can hold.
   static constexpr int kNumDirectories = 1050;
   std::vector<filesystem_entry> entries;
@@ -583,3 +623,179 @@ TEST_F(native_disk_writer_test, directory_cache_eviction) {
 }
 
 #endif
+
+TEST_P(native_disk_writer_test, concurrent_writes) {
+  auto first = add_file("dir/sub/first", 3, std::string(4096, 'a'));
+  auto second = add_file("dir/sub/second", 4, std::string(4096, 'b'));
+  static constexpr size_t kNumAliases = 8;
+  first.stat.set_nlink(kNumAliases + 1);
+
+  if (GetParam() > 0) {
+    auto barrier = std::make_shared<read_barrier>();
+    source_.files.at(3).before_read = [barrier] { barrier->wait(); };
+    source_.files.at(4).before_read = [barrier] { barrier->wait(); };
+  }
+
+  begin();
+  writer_->submit(make_entry("dir", 1, posix_file_type::directory | 0755));
+  writer_->submit(make_entry("dir/sub", 2, posix_file_type::directory | 0755));
+  writer_->finish_directories();
+  writer_->submit(first);
+
+  for (size_t i = 0; i < kNumAliases; ++i) {
+    auto alias = first;
+    alias.path = fmt::format("dir/sub/alias{}", i);
+    writer_->submit(std::move(alias));
+  }
+
+  writer_->submit(second);
+  ASSERT_TRUE(finish());
+  EXPECT_THAT(source_.prepared, ::testing::ElementsAre(3, 4));
+  EXPECT_EQ(8192, progress_.load());
+
+  auto const dir = destination_.path() / "dir" / "sub";
+  EXPECT_EQ(std::string(4096, 'a'), dwarfs::read_file(dir / "first"));
+  EXPECT_EQ(std::string(4096, 'b'), dwarfs::read_file(dir / "second"));
+
+  for (size_t i = 0; i < kNumAliases; ++i) {
+    EXPECT_TRUE(fs::equivalent(dir / "first", dir / fmt::format("alias{}", i)));
+  }
+}
+
+TEST_P(native_disk_writer_test, concurrent_errors) {
+  auto const first = add_file("first", 1, "first");
+  auto const second = add_file("second", 2, "second");
+
+  for (bool const continue_on_error : {true, false}) {
+    SCOPED_TRACE(continue_on_error);
+
+    for (auto const& entry : {first, second}) {
+      source_.files.at(entry.stat.ino()).fail_after = 0;
+    }
+
+    if (GetParam() > 0) {
+      auto barrier = std::make_shared<read_barrier>();
+      source_.files.at(1).before_read = [barrier] { barrier->wait(); };
+      source_.files.at(2).before_read = [barrier] { barrier->wait(); };
+    }
+
+    begin({.continue_on_error = continue_on_error});
+    writer_->finish_directories();
+
+    auto extract = [&] {
+      writer_->submit(first);
+      writer_->submit(second);
+      return finish();
+    };
+
+    if (continue_on_error) {
+      EXPECT_FALSE(extract());
+      EXPECT_FALSE(fs::exists(destination_.path() / "first"));
+      EXPECT_FALSE(fs::exists(destination_.path() / "second"));
+    } else {
+      EXPECT_THAT([&] { extract(); },
+                  ::testing::ThrowsMessage<dwarfs::runtime_error>(
+                      ::testing::HasSubstr("injected read error")));
+      abort();
+    }
+
+    EXPECT_EQ(0, progress_.load());
+  }
+
+  for (auto const& entry : {first, second}) {
+    auto& data = source_.files.at(entry.stat.ino());
+    data.fail_after.reset();
+    data.before_read = {};
+  }
+
+  begin();
+  writer_->finish_directories();
+  writer_->submit(first);
+  writer_->submit(second);
+  ASSERT_TRUE(finish());
+  EXPECT_EQ(11, progress_.load());
+  EXPECT_EQ("first", dwarfs::read_file(destination_.path() / "first"));
+  EXPECT_EQ("second", dwarfs::read_file(destination_.path() / "second"));
+}
+
+TEST_P(native_disk_writer_test, existing_hardlinks) {
+  temporary_directory outside("dwarfs");
+  auto const external_file = outside.path() / "file";
+  dwarfs::write_file(external_file, "outside");
+  static constexpr size_t kNumFiles = 64;
+  std::vector<filesystem_entry> entries;
+
+  // Distinct output paths can initially refer to the same inode, even if
+  // the source entries have no hardlinks. Never modify that existing inode.
+  for (size_t i = 0; i < kNumFiles; ++i) {
+    auto const name = fmt::format("file{}", i);
+    fs::create_hard_link(external_file, destination_.path() / name);
+    entries.push_back(add_file(name, i + 1, name));
+  }
+
+  begin();
+  writer_->finish_directories();
+
+  for (auto const& entry : entries) {
+    writer_->submit(entry);
+  }
+
+  ASSERT_TRUE(finish());
+
+  for (auto const& entry : entries) {
+    auto const path = destination_.path() / entry.path;
+    EXPECT_EQ(entry.path, dwarfs::read_file(path));
+    EXPECT_FALSE(fs::equivalent(path, external_file));
+  }
+
+  EXPECT_EQ("outside", dwarfs::read_file(external_file));
+}
+
+TEST_P(native_disk_writer_test, hardlink_map_growth) {
+  static constexpr size_t kNumFiles = 256;
+  std::promise<void> release;
+  auto ready = release.get_future().share();
+  std::vector<filesystem_entry> entries;
+
+  for (size_t i = 0; i < kNumFiles; ++i) {
+    auto entry = add_file(fmt::format("file{}", i), i + 1, "data");
+    entry.stat.set_nlink(2);
+    entries.push_back(std::move(entry));
+  }
+
+  // Keep the first primary's cursor alive while the submitting thread grows
+  // the hardlink map. The failure must still be visible to the alias job.
+  source_.files.at(1).before_read = [ready] {
+    if (ready.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+      DWARFS_THROW(dwarfs::runtime_error, "timed out waiting for submission");
+    }
+  };
+  source_.files.at(1).fail_after = 0;
+
+  begin({.continue_on_error = true});
+  writer_->finish_directories();
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    writer_->submit(entries[i]);
+    auto alias = entries[i];
+    alias.path = fmt::format("alias{}", i);
+    writer_->submit(std::move(alias));
+  }
+
+  release.set_value();
+  EXPECT_FALSE(finish());
+  EXPECT_FALSE(fs::exists(destination_.path() / "file0"));
+  EXPECT_FALSE(fs::exists(destination_.path() / "alias0"));
+  EXPECT_EQ((kNumFiles - 1) * 4, progress_.load());
+  EXPECT_EQ(kNumFiles, source_.prepared.size());
+
+  for (size_t i = 1; i < kNumFiles; ++i) {
+    auto const path = destination_.path() / entries[i].path;
+    EXPECT_EQ("data", dwarfs::read_file(path));
+    EXPECT_TRUE(
+        fs::equivalent(path, destination_.path() / fmt::format("alias{}", i)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(writers, native_disk_writer_test,
+                         ::testing::Values(0, 1, 3));

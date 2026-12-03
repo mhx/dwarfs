@@ -292,7 +292,10 @@ TEST(dwarfsextract_test, injected_writer) {
   extractor.close();
 }
 
-TEST(dwarfsextract_test, native_disk_writer) {
+class dwarfsextract_native_disk_writer_test
+    : public ::testing::TestWithParam<size_t> {};
+
+TEST_P(dwarfsextract_native_disk_writer_test, native_disk_writer) {
   auto t = mkdwarfs_tester::create_empty();
   t.add_root_dir();
   t.os->add_dir("/dir", {.mtim = {{12345, 0}}});
@@ -325,8 +328,8 @@ TEST(dwarfsextract_test, native_disk_writer) {
   auto const cwd = fs::current_path();
   utility::filesystem_extractor a(*t.lgr, *t.os, t.fa);
   utility::filesystem_extractor b(*t.lgr, *t.os, t.fa);
-  a.open_disk(first.path());
-  b.open_disk(second.path());
+  a.open_disk(first.path(), GetParam());
+  b.open_disk(second.path(), GetParam());
   EXPECT_EQ(cwd, fs::current_path());
 
   utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
@@ -369,7 +372,8 @@ TEST(dwarfsextract_test, native_disk_writer) {
   EXPECT_EQ("outside", dwarfs::read_file(external_file));
 }
 
-TEST(dwarfsextract_test, native_disk_writer_retry_after_error) {
+TEST_P(dwarfsextract_native_disk_writer_test,
+       native_disk_writer_retry_after_error) {
   auto t = mkdwarfs_tester::create_empty();
   t.add_root_dir();
   t.os->add_dir("/dir");
@@ -387,8 +391,9 @@ TEST(dwarfsextract_test, native_disk_writer_retry_after_error) {
   dwarfs::write_file(conflict / "keep", "outside");
 
   utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
-  extractor.open_disk(destination.path());
-  utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
+  extractor.open_disk(destination.path(), GetParam());
+  utility::filesystem_extractor_options opts{.max_queued_bytes =
+                                                 GetParam() > 0 ? 511U : 127U,
                                              .enable_progress = true};
 
   // A nonempty directory cannot be replaced with a regular file. The worker
@@ -409,6 +414,9 @@ TEST(dwarfsextract_test, native_disk_writer_retry_after_error) {
                                 fmt::format("file{}", i)));
   }
 }
+
+INSTANTIATE_TEST_SUITE_P(writers, dwarfsextract_native_disk_writer_test,
+                         ::testing::Values(0, 3));
 
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 TEST(dwarfsextract_test, deferred_hardlink_with_small_read_budget) {

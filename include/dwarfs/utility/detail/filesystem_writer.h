@@ -90,6 +90,7 @@ struct filesystem_writer_capabilities {
 
 class filesystem_writer {
  public:
+  // May be invoked concurrently by disk writer threads.
   using progress_callback = std::function<void(uint64_t)>;
 
   virtual ~filesystem_writer() = default;
@@ -98,6 +99,8 @@ class filesystem_writer {
   begin(file_data_source& source, filesystem_extractor_options const& opts,
         progress_callback progress) = 0;
 
+  // Submit directories in parent-before-child order, then call
+  // finish_directories() before submitting non-directory entries.
   virtual void submit(filesystem_entry entry) = 0;
   virtual void finish_directories() = 0;
   virtual bool finish() = 0;
