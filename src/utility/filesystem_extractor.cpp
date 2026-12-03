@@ -35,6 +35,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include <dwarfs/config.h>
 #include <dwarfs/counting_semaphore.h>
 #include <dwarfs/file_stat.h>
 #include <dwarfs/glob_matcher.h>
@@ -47,7 +48,9 @@
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 #include <dwarfs/utility/internal/libarchive_writer.h>
+#endif
 #include <dwarfs/utility/internal/native_disk_writer.h>
 
 namespace dwarfs::utility {
@@ -237,19 +240,28 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
     }
   }
 
-  void
-  open_archive(std::filesystem::path const& output,
-               filesystem_extractor_archive_format const& format) override {
+  void open_archive(std::filesystem::path const& output [[maybe_unused]],
+                    filesystem_extractor_archive_format const& format
+                    [[maybe_unused]]) override {
     close();
+#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+    DWARFS_THROW(runtime_error, "open_archive() not supported in this build");
+#else
     writer_ = make_libarchive_archive_writer(LOG_GET_LOGGER, os_, fa_, output,
                                              format);
+#endif
   }
 
-  void open_stream(std::ostream& output,
-                   filesystem_extractor_archive_format const& format) override {
+  void open_stream(std::ostream& output [[maybe_unused]],
+                   filesystem_extractor_archive_format const& format
+                   [[maybe_unused]]) override {
     close();
+#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+    DWARFS_THROW(runtime_error, "open_stream() not supported in this build");
+#else
     writer_ =
         make_libarchive_stream_writer(LOG_GET_LOGGER, os_, output, format);
+#endif
   }
 
   void open_disk(std::filesystem::path const& output,
@@ -472,14 +484,20 @@ void filesystem_extractor::open_writer(
   impl_->open_writer(std::move(writer));
 }
 
-void filesystem_extractor::add_library_dependencies(
-    library_dependencies& deps) {
+void filesystem_extractor::add_library_dependencies(library_dependencies& deps
+                                                    [[maybe_unused]]) {
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
   internal::add_libarchive_dependencies(deps);
+#endif
 }
 
 bool filesystem_extractor::supports_format(
-    filesystem_extractor_archive_format const& format) {
+    filesystem_extractor_archive_format const& format [[maybe_unused]]) {
+#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+  return false;
+#else
   return internal::libarchive_supports_format(format);
+#endif
 }
 
 } // namespace dwarfs::utility

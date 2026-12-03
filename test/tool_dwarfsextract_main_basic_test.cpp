@@ -35,16 +35,20 @@
 
 #include <gmock/gmock.h>
 
+#include <dwarfs/config.h>
 #include <dwarfs/portability/windows.h>
 
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 #include <archive.h>
 #include <archive_entry.h>
+#endif
 
 #include <fmt/format.h>
 
 #include <dwarfs/binary_literals.h>
 #include <dwarfs/file_util.h>
 #include <dwarfs/glob_matcher.h>
+#include <dwarfs/library_dependencies.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
@@ -60,6 +64,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 // Reads all entry paths from an in-memory archive, normalising them the way
 // the extraction tests expect ("." dropped, no trailing slash, no leading
 // "./", forward slashes).
@@ -93,6 +98,8 @@ void read_archive_paths(std::string_view data, std::set<std::string>& paths) {
 
   EXPECT_EQ(ARCHIVE_OK, ::archive_read_free(ar)) << ::archive_error_string(ar);
 }
+
+#endif
 
 namespace extraction = dwarfs::utility::detail;
 
@@ -764,6 +771,32 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Combine(::testing::ValuesIn(libarchive_formats),
                        ::testing::Bool()));
 
+#else
+
+TEST(dwarfsextract_test, archive_formats_disabled) {
+  utility::filesystem_extractor_archive_format const format{.name = "gnutar"};
+  EXPECT_FALSE(utility::filesystem_extractor::supports_format(format));
+
+  library_dependencies deps;
+  utility::filesystem_extractor::add_library_dependencies(deps);
+  EXPECT_TRUE(deps.as_set().empty());
+
+  auto t = dwarfsextract_tester::create_with_image();
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  std::ostringstream out;
+
+  EXPECT_THAT(
+      [&] { extractor.open_archive("output.tar", format); },
+      ::testing::ThrowsMessage<dwarfs::runtime_error>(
+          ::testing::HasSubstr("open_archive() not supported in this build")));
+  EXPECT_THAT(
+      [&] { extractor.open_stream(out, format); },
+      ::testing::ThrowsMessage<dwarfs::runtime_error>(
+          ::testing::HasSubstr("open_stream() not supported in this build")));
+  EXPECT_TRUE(out.str().empty());
+  EXPECT_FALSE(t.fa->get_file("output.tar"));
+}
+
 #endif
 
 class dwarfsextract_sparse_test
@@ -872,8 +905,6 @@ TEST_P(dwarfsextract_sparse_test, extract_sparse_files) {
   bool const is_shar = fmt.name.starts_with("shar");
 
   if (!is_shar and !is_ar) {
-    auto out = t.out();
-
     std::set<std::string> paths;
 
     if (fmt.is_disk) {
@@ -884,8 +915,10 @@ TEST_P(dwarfsextract_sparse_test, extract_sparse_files) {
               fs::relative(entry.path(), temp_dir->path())));
         }
       }
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
     } else {
-      ASSERT_NO_FATAL_FAILURE(read_archive_paths(out, paths));
+      ASSERT_NO_FATAL_FAILURE(read_archive_paths(t.out(), paths));
+#endif
     }
 
     if (fmt.is_disk) {

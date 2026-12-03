@@ -47,7 +47,6 @@
 
 #include <dwarfs/portability/unistd.h>
 
-#include <dwarfs/config.h>
 #include <dwarfs/file_access.h>
 #include <dwarfs/library_dependencies.h>
 #include <dwarfs/logger.h>
@@ -136,13 +135,11 @@ class libarchive_writer final : public filesystem_writer {
     }
   }
 
-  void open_archive(std::filesystem::path const& output [[maybe_unused]],
-                    filesystem_extractor_archive_format const& format
-                    [[maybe_unused]]);
+  void open_archive(std::filesystem::path const& output,
+                    filesystem_extractor_archive_format const& format);
 
-  void open_stream(std::ostream& os [[maybe_unused]],
-                   filesystem_extractor_archive_format const& format
-                   [[maybe_unused]]);
+  void open_stream(std::ostream& os,
+                   filesystem_extractor_archive_format const& format);
 
   void close() override;
 
@@ -213,8 +210,7 @@ class libarchive_writer final : public filesystem_writer {
     return ARCHIVE_OK;
   }
 
-  void configure_format(filesystem_extractor_archive_format const& format
-                        [[maybe_unused]],
+  void configure_format(filesystem_extractor_archive_format const& format,
                         std::filesystem::path const* output = nullptr);
 
   void closefd(int& fd) {
@@ -259,11 +255,8 @@ class libarchive_writer final : public filesystem_writer {
 };
 
 void libarchive_writer::open_archive(
-    std::filesystem::path const& output [[maybe_unused]],
-    filesystem_extractor_archive_format const& format [[maybe_unused]]) {
-#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
-  DWARFS_THROW(runtime_error, "open_archive() not supported in this build");
-#else
+    std::filesystem::path const& output,
+    filesystem_extractor_archive_format const& format) {
   LOG_DEBUG << "opening archive file in " << format.description();
 
   a_.reset(::archive_write_new());
@@ -285,15 +278,10 @@ void libarchive_writer::open_archive(
                  ::archive_write_open2(a_.get(), this, nullptr, on_stream_write,
                                        on_stream_close, on_stream_free));
   }
-#endif
 }
 
 void libarchive_writer::open_stream(
-    std::ostream& os [[maybe_unused]],
-    filesystem_extractor_archive_format const& format [[maybe_unused]]) {
-#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
-  DWARFS_THROW(runtime_error, "open_stream() not supported in this build");
-#else
+    std::ostream& os, filesystem_extractor_archive_format const& format) {
 #ifdef _WIN32
   if (::_pipe(pipefd_.data(), 8192, _O_BINARY) != 0) {
     DWARFS_THROW(system_error, "_pipe()");
@@ -318,7 +306,6 @@ void libarchive_writer::open_stream(
   configure_format(format);
 
   check_result(a_, ::archive_write_open_fd(a_.get(), pipefd_[1]));
-#endif
 }
 
 void libarchive_writer::close() {
@@ -629,9 +616,8 @@ void libarchive_writer::write_entry(::archive_entry* ae,
 }
 
 void libarchive_writer::configure_format(
-    filesystem_extractor_archive_format const& format [[maybe_unused]],
-    std::filesystem::path const* output [[maybe_unused]]) {
-#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+    filesystem_extractor_archive_format const& format,
+    std::filesystem::path const* output) {
   if (format.name == "auto") {
     if (!output || output->empty()) {
       DWARFS_THROW(runtime_error, "auto format requires output path");
@@ -659,7 +645,6 @@ void libarchive_writer::configure_format(
   check_result(a_,
                ::archive_write_set_options(a_.get(), format.options.c_str()));
   check_result(a_, ::archive_write_set_bytes_in_last_block(a_.get(), 1));
-#endif
 }
 
 void libarchive_writer::pump(std::ostream& os, int fd) {
@@ -754,10 +739,7 @@ void add_libarchive_dependencies(library_dependencies& deps) {
 }
 
 bool libarchive_supports_format(
-    filesystem_extractor_archive_format const& format [[maybe_unused]]) {
-#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
-  return false;
-#else
+    filesystem_extractor_archive_format const& format) {
   std::unique_ptr<struct ::archive, decltype(&::archive_write_free)> ap(
       ::archive_write_new(), ::archive_write_free);
 
@@ -775,7 +757,6 @@ bool libarchive_supports_format(
                                    true);
                              }) &&
          supported(&::archive_write_set_options, format.options);
-#endif
 }
 
 } // namespace dwarfs::utility::internal

@@ -249,7 +249,7 @@ add_library(
 
   src/utility/filesystem_extractor.cpp
   src/utility/filesystem_extractor_archive_format.cpp
-  src/utility/internal/libarchive_writer.cpp
+  $<$<NOT:$<BOOL:${DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT}>>:src/utility/internal/libarchive_writer.cpp>
   src/utility/internal/native_disk_writer.cpp
 )
 
@@ -391,7 +391,9 @@ if(ENABLE_STACKTRACE)
   target_link_libraries(dwarfs_common PUBLIC cpptrace::cpptrace)
 endif()
 
-target_link_libraries(dwarfs_extractor PRIVATE PkgConfig::LIBARCHIVE)
+if(NOT DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT)
+  target_link_libraries(dwarfs_extractor PRIVATE PkgConfig::LIBARCHIVE)
+endif()
 
 target_include_directories(dwarfs_common SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
 
