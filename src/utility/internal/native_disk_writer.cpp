@@ -197,35 +197,37 @@ class disk_write_ops {
   void clear_directory_cache() noexcept {}
 
   void create_directory(fs::path const& path) {
-    auto parent = open_parent(path);
+    auto const has_parent = path.has_parent_path();
+    auto parent = has_parent ? open_parent(path) : native_handle{};
+    auto const parent_fd = has_parent ? parent.get() : root_.get();
     auto const name = path.filename();
+    struct ::stat st;
 
-    if (::mkdirat(parent.get(), name.c_str(), 0700) != 0) {
+    auto stat_directory = [&] {
+      if (::fstatat(parent_fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        fail("fstatat", path);
+      }
+    };
+
+    if (::mkdirat(parent_fd, name.c_str(), 0700) == 0) {
+      stat_directory();
+    } else {
       if (errno != EEXIST) {
         fail("mkdirat", path);
       }
 
-      struct ::stat st;
-
-      if (::fstatat(parent.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) !=
-          0) {
-        fail("fstatat", path);
-      }
+      stat_directory();
 
       // Replace any conflicting leaf entries, except for directories.
       if (!S_ISDIR(st.st_mode)) {
-        remove_entry(parent.get(), path);
+        remove_entry(parent_fd, path);
 
-        if (::mkdirat(parent.get(), name.c_str(), 0700) != 0) {
+        if (::mkdirat(parent_fd, name.c_str(), 0700) != 0) {
           fail("mkdirat", path);
         }
+
+        stat_directory();
       }
-    }
-
-    struct ::stat st;
-
-    if (::fstatat(parent.get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-      fail("fstatat", path);
     }
 
     if (!S_ISDIR(st.st_mode)) {
@@ -239,20 +241,18 @@ class disk_write_ops {
       if (!supports_path_handles()) {
         // Do not let libc's O_PATH emulation open a substituted special file
         // on a kernel that silently ignores O_PATH.
-        auto dir = open_directory(parent.get(), name);
+        auto dir = open_directory(parent_fd, name);
 
         if (::fchmod(dir.get(), mode) != 0) {
           fail("fchmod directory", path);
         }
       } else
 #endif
-          if (::fchmodat(parent.get(), name.c_str(), mode,
-                         AT_SYMLINK_NOFOLLOW) != 0) {
+          if (::fchmodat(parent_fd, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) !=
+              0) {
         fail("fchmodat directory", path);
       }
     }
-
-    auto dir = open_directory(parent.get(), name);
   }
 
   native_handle
