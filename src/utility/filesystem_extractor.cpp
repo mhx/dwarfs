@@ -26,6 +26,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <exception>
@@ -61,6 +62,7 @@
 #include <dwarfs/portability/jthread.h>
 #include <dwarfs/reader/detail/file_reader.h>
 #include <dwarfs/reader/filesystem_v2.h>
+#include <dwarfs/sys_string.h>
 #include <dwarfs/util.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 #include <dwarfs/utility/filesystem_extractor_archive_format.h>
@@ -847,12 +849,13 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     }
 
     auto inode = entry.inode();
+    auto const unix_path = entry.unix_path();
 
     switch (inode.type()) {
     case posix_file_type::block:
     case posix_file_type::character:
       if (opts.skip_devices) {
-        LOG_TRACE << "skipping device " << entry.unix_path();
+        LOG_TRACE << "skipping device " << unix_path;
         return;
       }
       break;
@@ -860,7 +863,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     case posix_file_type::socket:
     case posix_file_type::fifo:
       if (opts.skip_specials) {
-        LOG_TRACE << "skipping special file " << entry.unix_path();
+        LOG_TRACE << "skipping special file " << unix_path;
         return;
       }
       break;
@@ -870,7 +873,6 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     }
 
     if (matcher) {
-      auto const unix_path = entry.unix_path();
       LOG_TRACE << "checking " << unix_path;
       if (inode.is_directory()) {
         if (!matched_dirs.contains(unix_path)) {
@@ -890,10 +892,12 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     auto ae = ::archive_entry_new();
     auto stat = fs.getattr(inode);
 
+    // libarchive expects portable archive pathnames
 #ifdef _WIN32
-    ::archive_entry_copy_pathname_w(ae, entry.wpath().c_str());
+    ::archive_entry_copy_pathname_w(ae,
+                                    string_to_sys_string(unix_path).c_str());
 #else
-    ::archive_entry_copy_pathname(ae, entry.path().c_str());
+    ::archive_entry_copy_pathname(ae, unix_path.c_str());
 #endif
 
     stat.ensure_valid(file_stat::all_valid);
@@ -920,7 +924,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 
     if (inode.is_symlink()) {
       std::error_code ec;
-      auto link = fs.readlink(inode, ec);
+      auto const link = fs.readlink(inode, reader::readlink_mode::posix, ec);
       if (ec) {
         LOG_ERROR << "readlink() failed: " << ec.message();
       }
@@ -929,13 +933,17 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
         LOG_TRACE << "progress: " << bytes_written_.load() << " bytes written";
       }
 #ifdef _WIN32
+      auto linkpath = string_to_sys_string(link);
+
       if (sparse_mode == sparse_file_mode::sparse_disk) {
         ::archive_entry_set_symlink_type(
-            ae, symlink_type_in_image(
-                    fs, entry.unix_path(),
-                    fs.readlink(inode, reader::readlink_mode::posix)));
+            ae, symlink_type_in_image(fs, unix_path, link));
+
+        // The Windows disk backend needs native symbolic links,
+        // but archive formats must use portable path separators.
+        std::ranges::replace(linkpath, L'/', L'\\');
       }
-      std::filesystem::path linkpath(string_to_u8string(link));
+
       ::archive_entry_copy_symlink_w(ae, linkpath.c_str());
 #else
       ::archive_entry_copy_symlink(ae, link.c_str());
