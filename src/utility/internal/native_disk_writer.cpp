@@ -237,21 +237,7 @@ class disk_write_ops {
     // Keep directories accessible until their children have been created.
     if ((st.st_mode & 0700) != 0700) {
       auto const mode = (st.st_mode & 07777) | 0700;
-#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
-      if (!supports_path_handles()) {
-        // Do not let libc's O_PATH emulation open a substituted special file
-        // on a kernel that silently ignores O_PATH.
-        auto dir = open_directory(parent_fd, name);
-
-        if (::fchmod(dir.get(), mode) != 0) {
-          fail("fchmod directory", path);
-        }
-      } else
-#endif
-          if (::fchmodat(parent_fd, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) !=
-              0) {
-        fail("fchmodat directory", path);
-      }
+      make_directory_accessible(parent_fd, name, path, mode);
     }
   }
 
@@ -493,6 +479,43 @@ class disk_write_ops {
   }
 #endif
 
+  void make_directory_accessible(int parent, fs::path const& name,
+                                 fs::path const& path, mode_t mode) {
+    // Use a directory descriptor where possible. Older libc versions and
+    // systems without procfs may not support fchmodat with no-follow flags.
+    auto const fd = ::openat(parent, name.c_str(),
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+
+    if (fd >= 0) {
+      native_handle dir(fd);
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+      ensure_cloexec(dir, path);
+#endif
+      if (::fchmod(dir.get(), mode) != 0) {
+        fail("fchmod directory", path);
+      }
+      return;
+    }
+
+    auto const err = errno;
+
+    // A mode-0000 or search-only directory may not be openable for reading.
+    // Do not let libc's O_PATH emulation open a substituted special file
+    // on a kernel that silently ignores O_PATH.
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+    if (!supports_path_handles()) {
+      fail("open directory", path, err);
+    }
+#endif
+    if (err != EACCES && err != EPERM) {
+      fail("open directory", path, err);
+    }
+
+    if (::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) != 0) {
+      fail("fchmodat directory", path);
+    }
+  }
+
   native_handle open_directory(int parent, fs::path const& name) const {
     auto const fd = ::openat(parent, name.c_str(),
                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -661,7 +684,15 @@ class disk_write_ops {
 #endif
           if (::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) !=
               0) {
-        warn_metadata("fchmodat", entry.path, errno);
+        auto const err = errno;
+
+        if (err == ENOTSUP || err == ENOSYS) {
+          if (!warned_special_mode_.exchange(true)) {
+            warn_metadata("fchmodat", entry.path, err);
+          }
+        } else {
+          warn_metadata("fchmodat", entry.path, err);
+        }
       }
     }
 
@@ -705,9 +736,9 @@ class disk_write_ops {
   bool needs_cloexec_{false};
   std::mutex path_handles_mx_;
   std::optional<bool> supports_path_handles_;
-  std::atomic<bool> warned_special_mode_{false};
   std::atomic<bool> use_path_timestamps_{true};
 #endif
+  std::atomic<bool> warned_special_mode_{false};
 };
 
 #else
