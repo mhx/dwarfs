@@ -732,6 +732,7 @@ if(WITH_TESTS)
       test/lazy_value_test.cpp
       test/mappable_file_test.cpp
       test/io_ops_test.cpp
+      test/native_disk_writer_test.cpp
       test/option_map_test.cpp
       test/options_test.cpp
       test/ordered_preparation_queue_test.cpp
@@ -767,6 +768,7 @@ if(WITH_TESTS)
       test/zstd_compressor_test.cpp
     )
 
+    target_link_libraries(dwarfs_utility_unit_tests PRIVATE dwarfs_extractor)
     target_include_directories(dwarfs_utility_unit_tests SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
 
     add_executable(dwarfs_container_tests
