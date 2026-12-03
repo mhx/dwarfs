@@ -37,6 +37,9 @@ to disk:
 
     dwarfsextract -i image.dwarfs -f cpio | cpio -id
 
+Make sure to check the [CAVEATS](#caveats) section below for common
+pitfalls when extracting files to archive formats.
+
 ## OPTIONS
 
 - `-i`, `--input=`*file*:
@@ -91,7 +94,8 @@ to disk:
   if no output directory is specified). For a full list of supported formats,
   see libarchive-formats(5). If an output file is specified, `--format=auto`
   can be used to automatically determine the format and filters from the
-  file name.
+  file name. Make sure to check the [CAVEATS](#caveats) section below for
+  common pitfalls when extracting files to archive formats.
 
 - `--format-filters=`*filters*:
   Comma-separated list of libarchive filters to apply to the selected format.
@@ -162,6 +166,38 @@ to disk:
   option will show the manual page. If supported by the terminal and a
   suitable pager (e.g. `less`) is found, the manual page is displayed
   in the pager.
+
+## CAVEATS
+
+### Building TAR archives
+
+When building TAR archives, `dwarfsextract` will *always* store regular
+files in "data order". This has both advantages and drawbacks. The advantage
+is that the resulting tarball may compress much better than if the same
+input files were stored using a regular `tar` binary, as "data order"
+usually means that files are already grouped by similarity.
+
+However, in order to store files in data order, `dwarfsextract` needs to
+first store the directory structure before storing the regular files.
+When GNU `tar` extracts such an archive, it may restore the attributes
+of a directory before all of its contents have been extracted, as it
+assumes that archive entries are grouped by directory. With restrictive
+permissions, this means the directory may no longer be writable, causing
+subsequent file extraction to fail. To work around this particular problem,
+you can call GNU `tar` with `--delay-directory-restore` to delay the
+restoration of directory attributes until after all files have been
+extracted.
+
+### Building ISO 9660 images
+
+When building ISO 9660 images, `dwarfsextract` will use `libarchive`'s
+defaults, which means both Rock Ridge and Joliet extensions are enabled.
+This is usually a good thing, but 7-Zip, while being able to read both
+extensions, will prefer Joliet over Rock Ridge. Since Joliet doesn't
+support symbolic links, these will not be preserved when extracting
+the ISO image with 7-Zip. If this rare use case is important to you,
+you can use `--format-options '!joliet'` to disable the Joliet
+extensions when creating the ISO image.
 
 ## ENVIRONMENT VARIABLES
 
