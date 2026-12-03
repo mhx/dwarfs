@@ -450,6 +450,34 @@ TEST_F(native_disk_writer_test, unsafe_parent) {
   EXPECT_EQ("inside", dwarfs::read_file(dir / "sub" / "file"));
 }
 
+TEST_F(native_disk_writer_test, nested_file_collisions) {
+  temporary_directory outside("dwarfs");
+  auto const external_file = outside.path() / "file";
+  auto const dir = destination_.path() / "dir";
+  dwarfs::write_file(external_file, "outside");
+  fs::create_directory(dir);
+  fs::create_symlink(external_file, dir / "symlink");
+  fs::create_hard_link(external_file, dir / "hardlink");
+
+  auto const entries = {add_file("dir/symlink", 2, "inside"),
+                        add_file("dir/hardlink", 3, "inside")};
+
+  begin();
+  writer_->submit(make_entry("dir", 1, posix_file_type::directory | 0755));
+  writer_->finish_directories();
+
+  for (auto const& entry : entries) {
+    writer_->submit(entry);
+  }
+
+  ASSERT_TRUE(finish());
+  EXPECT_FALSE(fs::is_symlink(dir / "symlink"));
+  EXPECT_FALSE(fs::equivalent(external_file, dir / "hardlink"));
+  EXPECT_EQ("inside", dwarfs::read_file(dir / "symlink"));
+  EXPECT_EQ("inside", dwarfs::read_file(dir / "hardlink"));
+  EXPECT_EQ("outside", dwarfs::read_file(external_file));
+}
+
 TEST_F(native_disk_writer_test, restrictive_directories) {
   auto const dir = destination_.path() / "dir";
   auto const sub = dir / "sub";

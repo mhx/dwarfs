@@ -261,13 +261,30 @@ class disk_write_ops {
       fail("invalid file size", path, EOVERFLOW);
     }
 
-    auto parent = open_parent(path);
+    constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+    auto const has_parent = path.has_parent_path();
+
+#ifdef DWARFS_HAVE_OPENAT2
+    if (use_openat2_ && has_parent) {
+      auto const fd = open_beneath(path, flags | O_LARGEFILE, 0600);
+
+      if (fd >= 0) {
+        return native_handle(fd);
+      }
+
+      // On collision, resolve the parent securely before replacing the leaf.
+      if (errno != EEXIST && !can_fallback_from_openat2(errno)) {
+        fail("openat2", path);
+      }
+    }
+#endif
+
+    auto parent = has_parent ? open_parent(path) : native_handle{};
+    auto const parent_fd = has_parent ? parent.get() : root_.get();
     auto const name = path.filename();
 
-    auto file = native_handle(create_entry(parent.get(), path, "openat", [&] {
-      return ::openat(parent.get(), name.c_str(),
-                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                      0600);
+    auto file = native_handle(create_entry(parent_fd, path, "openat", [&] {
+      return ::openat(parent_fd, name.c_str(), flags, 0600);
     }));
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
     ensure_cloexec(file, path);
