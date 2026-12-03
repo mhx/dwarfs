@@ -27,6 +27,7 @@ RUN pacman -Syu --noconfirm && pacman -S --noconfirm --needed \
         pkg-config \
         binutils \
         libarchive \
+        7zip \
         benchmark \
         boost \
         boost-libs \

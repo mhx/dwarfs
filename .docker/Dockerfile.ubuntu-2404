@@ -36,6 +36,8 @@ RUN apt update && apt upgrade -y && apt install -y \
         binutils-dev \
         libacl1-dev \
         libarchive-dev \
+        libarchive-tools \
+        7zip \
         libbenchmark-dev \
         libboost-chrono-dev \
         libbrotli-dev \

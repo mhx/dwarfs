@@ -15,6 +15,8 @@ RUN apk upgrade --no-cache && \
         curl \
         vim \
         tar \
+        libarchive-tools \
+        7zip \
         ripgrep \
         less \
         gcc \

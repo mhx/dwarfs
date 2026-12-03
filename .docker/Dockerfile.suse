@@ -29,6 +29,8 @@ RUN zypper -n refresh && zypper -n update && zypper -n in --no-recommends \
     pkgconf-pkg-config \
     binutils-devel \
     libarchive-devel \
+    bsdtar \
+    7zip \
     benchmark-devel \
     boost-devel \
     libboost_chrono-devel \
