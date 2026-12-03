@@ -39,7 +39,7 @@ BLOATY
 }
 
 my $BASE_IMAGE = <<'BASEIMAGE';
-FROM ghcr.io/mhx/dwarfs-alpine-base:edge@sha256:ebd3434aac72a1c803595419a39028d996d05fc8be16f52607618b71461bd9a8 AS base
+FROM ghcr.io/mhx/dwarfs-alpine-base:edge@sha256:dcfb5d3165c3b8e3490c29d1c12b3573f531ba4d3bcae29587bae01f56626581 AS base
 BASEIMAGE
 
 print <<ENDHEADER;

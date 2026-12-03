@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright (c) Marcus Holland-Moritz
 # SPDX-License-Identifier: MIT
 
-FROM opensuse/tumbleweed@sha256:572838c03f4ec87cb78b59bf05657f62794cb9bb0c876306ecc9387bdc31e5f8
+FROM opensuse/tumbleweed@sha256:2c58fc1107c741f8384cd5245ad91274aea85362699c870e1cefd0627006fb59
 
 RUN zypper -n refresh && zypper -n update && zypper -n in --no-recommends \
     bash-completion \
