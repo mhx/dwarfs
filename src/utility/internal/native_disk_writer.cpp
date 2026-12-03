@@ -163,13 +163,26 @@ class disk_write_ops {
   disk_write_ops(logger& lgr, fs::path const& output)
       : LOG_PROXY_INIT(lgr) {
     auto const path = output.empty() ? fs::path{"."} : output;
-    auto const fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    auto const fd =
+        ::openat(AT_FDCWD, path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 
     if (fd < 0) {
       fail("open extraction root", path);
     }
 
     root_ = native_handle(fd);
+
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+    // Linux before 2.6.23 silently ignores O_CLOEXEC.
+    auto const flags = ::fcntl(fd, F_GETFD);
+
+    if (flags < 0) {
+      fail("fcntl F_GETFD", path);
+    }
+
+    needs_cloexec_ = (flags & FD_CLOEXEC) == 0;
+    ensure_cloexec(root_, path);
+#endif
   }
 
   void clear_directory_cache() noexcept {}
@@ -211,10 +224,23 @@ class disk_write_ops {
     }
 
     // Keep directories accessible until their children have been created.
-    if ((st.st_mode & 0700) != 0700 &&
-        ::fchmodat(parent.get(), name.c_str(), (st.st_mode & 07777) | 0700,
-                   AT_SYMLINK_NOFOLLOW) != 0) {
-      fail("fchmodat directory", path);
+    if ((st.st_mode & 0700) != 0700) {
+      auto const mode = (st.st_mode & 07777) | 0700;
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+      if (!supports_path_handles()) {
+        // Do not let libc's O_PATH emulation open a substituted special file
+        // on a kernel that silently ignores O_PATH.
+        auto dir = open_directory(parent.get(), name);
+
+        if (::fchmod(dir.get(), mode) != 0) {
+          fail("fchmod directory", path);
+        }
+      } else
+#endif
+          if (::fchmodat(parent.get(), name.c_str(), mode,
+                         AT_SYMLINK_NOFOLLOW) != 0) {
+        fail("fchmodat directory", path);
+      }
     }
 
     auto dir = open_directory(parent.get(), name);
@@ -229,11 +255,15 @@ class disk_write_ops {
     auto parent = open_parent(path);
     auto const name = path.filename();
 
-    return native_handle(create_entry(parent.get(), path, "openat", [&] {
+    auto file = native_handle(create_entry(parent.get(), path, "openat", [&] {
       return ::openat(parent.get(), name.c_str(),
                       O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
                       0600);
     }));
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+    ensure_cloexec(file, path);
+#endif
+    return file;
   }
 
   void finish_file_size(native_handle const& file, fs::path const& path,
@@ -383,7 +413,39 @@ class disk_write_ops {
   }
 
  private:
-  static native_handle open_directory(int parent, fs::path const& name) {
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+  void ensure_cloexec(native_handle const& handle, fs::path const& path) const {
+    if (needs_cloexec_ && ::fcntl(handle.get(), F_SETFD, FD_CLOEXEC) != 0) {
+      fail("fcntl F_SETFD", path);
+    }
+  }
+
+  bool supports_path_handles() {
+    if (!supports_path_handles_) {
+#ifdef O_PATH
+      // O_PATH was introduced in Linux 2.6.39. Test the returned descriptor,
+      // since older kernels can silently ignore the flag.
+      auto const fd =
+          ::openat(root_.get(), ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+
+      if (fd >= 0) {
+        native_handle handle(fd);
+        ensure_cloexec(handle, ".");
+        auto const flags = ::fcntl(fd, F_GETFL);
+        supports_path_handles_ = flags >= 0 && (flags & O_PATH) != 0;
+      } else {
+        supports_path_handles_ = false;
+      }
+#else
+      supports_path_handles_ = false;
+#endif
+    }
+
+    return *supports_path_handles_;
+  }
+#endif
+
+  native_handle open_directory(int parent, fs::path const& name) const {
     auto const fd = ::openat(parent, name.c_str(),
                              O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 
@@ -391,7 +453,11 @@ class disk_write_ops {
       fail("open directory", name);
     }
 
-    return native_handle(fd);
+    native_handle dir(fd);
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+    ensure_cloexec(dir, name);
+#endif
+    return dir;
   }
 
   native_handle open_parent(fs::path const& path) const {
@@ -467,21 +533,53 @@ class disk_write_ops {
       mode &= ~(S_ISUID | S_ISGID);
     }
 
-    if (!stat.is_symlink() &&
-        ::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) != 0) {
-      fail("fchmodat", entry.path);
+    if (!stat.is_symlink()) {
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+      if (!supports_path_handles()) {
+        if (!warned_special_mode_) {
+          LOG_WARN << "cannot safely restore special file modes without O_PATH";
+          warned_special_mode_ = true;
+        }
+      } else
+#endif
+          if (::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) !=
+              0) {
+        fail("fchmodat", entry.path);
+      }
     }
 
     auto const times = get_times(stat);
 
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+    if (!use_path_timestamps_) {
+      return;
+    }
+#endif
+
     if (::utimensat(parent, name.c_str(), times.data(), AT_SYMLINK_NOFOLLOW) !=
         0) {
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+      // Linux before 2.6.22 cannot set symlink timestamps. futimesat would
+      // follow the leaf symlink, so it is not a safe fallback here.
+      if (errno == ENOSYS) {
+        LOG_WARN << "cannot safely restore symlink and special file timestamps "
+                    "without utimensat";
+        use_path_timestamps_ = false;
+        return;
+      }
+#endif
       fail("utimensat", entry.path);
     }
   }
 
   LOG_PROXY_DECL(debug_logger_policy);
   native_handle root_;
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+  bool needs_cloexec_{false};
+  std::optional<bool> supports_path_handles_;
+  bool warned_special_mode_{false};
+  bool use_path_timestamps_{true};
+#endif
 };
 
 #else

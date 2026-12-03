@@ -395,6 +395,10 @@ if(NOT DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT)
   target_link_libraries(dwarfs_extractor PRIVATE PkgConfig::LIBARCHIVE)
 endif()
 
+if(STATIC_BUILD_DO_NOT_USE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(dwarfs_extractor PRIVATE DWARFS_LEGACY_LINUX_KERNEL)
+endif()
+
 target_include_directories(dwarfs_common SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
 
 target_link_libraries(
