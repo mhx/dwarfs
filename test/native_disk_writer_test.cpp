@@ -650,8 +650,6 @@ TEST_P(native_disk_writer_test, invalid_file_data_range) {
   EXPECT_EQ("good", dwarfs::read_file(destination_.path() / "file"));
 }
 
-#ifndef _WIN32
-
 TEST_P(native_disk_writer_test, unsafe_parent) {
   temporary_directory outside("dwarfs");
   auto const dir = destination_.path() / "dir";
@@ -659,7 +657,11 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
   dwarfs::write_file(outside.path() / "file", "outside");
   dwarfs::write_file(outside.path() / "sub" / "file", "outside");
   fs::create_directory(dir);
-  fs::create_directory_symlink(outside.path(), dir / "link");
+  std::error_code ec;
+  fs::create_directory_symlink(outside.path(), dir / "link", ec);
+  if (ec) {
+    GTEST_SKIP() << "directory symlinks unavailable: " << ec.message();
+  }
 
   // Reject symlinks in both the final and intermediate parent components.
   auto const entries = {add_file("dir/link/file", 1, "inside"),
@@ -685,6 +687,43 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(dir / "sub" / "file"));
 }
+
+TEST_P(native_disk_writer_test, file_directory_collisions) {
+  auto const dir = destination_.path() / "dir";
+  fs::create_directories(dir / "existing");
+  fs::create_directory(dir / "make-file");
+  dwarfs::write_file(dir / "make-dir", "replace");
+  dwarfs::write_file(dir / "existing" / "keep", "outside");
+
+  auto const directories = {
+      make_entry("dir", 1, posix_file_type::directory | 0755),
+      make_entry("dir/existing", 2, posix_file_type::directory | 0755),
+      make_entry("dir/make-dir", 3, posix_file_type::directory | 0755),
+  };
+  auto const file = add_file("dir/make-file", 4, "inside");
+  auto const child = add_file("dir/make-dir/child", 5, "child");
+
+  begin();
+  submit_directories(directories);
+  writer_->submit(file);
+  writer_->submit(child);
+  ASSERT_TRUE(finish());
+
+  EXPECT_EQ("inside", dwarfs::read_file(dir / "make-file"));
+  EXPECT_EQ("child", dwarfs::read_file(dir / "make-dir" / "child"));
+  EXPECT_EQ("outside", dwarfs::read_file(dir / "existing" / "keep"));
+
+  // A file must not replace a nonempty directory.
+  auto const conflict = add_file("dir/existing", 6, "inside");
+  begin();
+  submit_directories();
+  writer_->submit(conflict);
+  EXPECT_THROW(finish(), fs::filesystem_error);
+  abort();
+  EXPECT_EQ("outside", dwarfs::read_file(dir / "existing" / "keep"));
+}
+
+#ifndef _WIN32
 
 TEST_P(native_disk_writer_test, nested_file_collisions) {
   temporary_directory outside("dwarfs");

@@ -251,6 +251,7 @@ add_library(
   src/utility/filesystem_extractor_archive_format.cpp
   $<$<NOT:$<BOOL:${DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT}>>:src/utility/internal/libarchive_writer.cpp>
   src/utility/internal/native_disk_writer.cpp
+  $<$<BOOL:${WIN32}>:src/utility/internal/windows_file_ops.cpp>
 )
 
 add_library(

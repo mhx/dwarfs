@@ -68,6 +68,7 @@
 
 #ifdef _WIN32
 #include <dwarfs/internal/lru_cache.h>
+#include <dwarfs/utility/internal/windows_file_ops.h>
 #endif
 #include <dwarfs/internal/worker_group.h>
 #include <dwarfs/utility/internal/native_disk_writer.h>
@@ -908,7 +909,7 @@ class disk_write_ops {
 
     for (auto const& path : std::views::reverse(ancestors)) {
       if (cache_enabled_) {
-        if (auto dir = try_pin_directory(path)) {
+        if (auto dir = try_pin_directory(nullptr, path)) {
           root_handles_.push_back(std::move(*dir));
           continue;
         }
@@ -919,7 +920,7 @@ class disk_write_ops {
         cache_enabled_ = false;
       }
 
-      root_handles_.push_back(open_directory(path));
+      root_handles_.push_back(open_directory(nullptr, path));
     }
   }
 
@@ -930,34 +931,48 @@ class disk_write_ops {
 
   void create_directory(fs::path const& path) {
     auto const parents = open_parents(path);
-    auto const full = root_ / path;
+    auto const parent = parent_handle(parents);
+    HANDLE handle{INVALID_HANDLE_VALUE};
 
-    auto const native = extended_path(full);
+    auto const create = [&] {
+      return windows_file_ops::try_open_relative(
+          parent, path, FILE_READ_ATTRIBUTES,
+          FILE_SHARE_READ | FILE_SHARE_WRITE,
+          windows_file_ops::open_mode::create_directory, handle);
+    };
 
-    if (!::CreateDirectoryW(native.c_str(), nullptr)) {
-      if (::GetLastError() != ERROR_ALREADY_EXISTS) {
-        fail("CreateDirectoryW", path);
+    if (auto const err = create(); err != ERROR_SUCCESS) {
+      if (err != ERROR_FILE_EXISTS && err != ERROR_ALREADY_EXISTS &&
+          err != ERROR_DIRECTORY && err != ERROR_ACCESS_DENIED) {
+        fail("NtCreateFile(directory)", path, err);
       }
 
-      auto const attrs = ::GetFileAttributesW(native.c_str());
-
-      if (attrs == INVALID_FILE_ATTRIBUTES) {
-        fail("GetFileAttributesW", path);
-      }
-
-      // Replace conflicting leaf entries.
-      if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-          (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-        clear_directory_cache();
-        remove_entry(full);
-
-        if (!::CreateDirectoryW(native.c_str(), nullptr)) {
-          fail("CreateDirectoryW", path);
+      // Keep existing directories, but replace conflicting leaf entries.
+      // Release the inspection handle before attempting removal.
+      {
+        auto existing = open_existing(parent, path, FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE);
+        auto const attrs = entry_attributes(existing, path);
+        if (is_safe_directory(attrs)) {
+          return;
         }
+        if (err == ERROR_ACCESS_DENIED &&
+            !(attrs &
+              (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))) {
+          fail("NtCreateFile(directory)", path, err);
+        }
+      }
+
+      clear_directory_cache();
+      remove_entry(parent, path);
+
+      if (auto const retry = create(); retry != ERROR_SUCCESS) {
+        fail("NtCreateFile(directory)", path, retry);
       }
     }
 
-    auto dir = open_directory(full);
+    native_handle dir(handle);
+    validate_directory(dir, path);
   }
 
   native_handle
@@ -967,17 +982,13 @@ class disk_write_ops {
     }
 
     auto const parents = open_parents(path);
-    auto const full = root_ / path;
-    auto const native = extended_path(full);
-
+    auto const parent = parent_handle(parents);
     HANDLE handle{INVALID_HANDLE_VALUE};
 
-    create_entry(full, "CreateFileW", [&] {
-      handle =
-          ::CreateFileW(native.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                        CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-      return handle != INVALID_HANDLE_VALUE ? DWORD{ERROR_SUCCESS}
-                                            : ::GetLastError();
+    create_entry(parent, path, "NtCreateFile", [&] {
+      return windows_file_ops::try_open_relative(
+          parent, path, GENERIC_WRITE, FILE_SHARE_READ,
+          windows_file_ops::open_mode::create_file, handle);
     });
 
     native_handle file(handle);
@@ -1049,12 +1060,13 @@ class disk_write_ops {
     auto const native = extended_path(full);
     auto const native_target = extended_path(root_ / target);
 
-    create_entry(full, "CreateHardLinkW", [&] {
+    // Keep creation and collision handling in the same namespace until
+    // CreateHardLinkW itself can be replaced by a handle-relative operation.
+    create_entry(nullptr, full, "CreateHardLinkW", [&] {
       // Release the source handle before removing a conflicting alias, which
       // might refer to the same file. The source handle denies delete sharing.
-      auto source = open(root_ / target, FILE_READ_ATTRIBUTES,
-                         FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
-                         FILE_FLAG_BACKUP_SEMANTICS);
+      auto source = open_existing(nullptr, root_ / target, FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE);
 
       return ::CreateHardLinkW(native.c_str(), native_target.c_str(), nullptr)
                  ? DWORD{ERROR_SUCCESS}
@@ -1089,7 +1101,7 @@ class disk_write_ops {
 
     constexpr DWORD kAllowUnprivilegedCreate = 0x2;
 
-    create_entry(full, "CreateSymbolicLinkW", [&] {
+    create_entry(nullptr, full, "CreateSymbolicLinkW", [&] {
       auto rv = ::CreateSymbolicLinkW(native.c_str(), linkpath.c_str(),
                                       flags | kAllowUnprivilegedCreate);
 
@@ -1100,9 +1112,8 @@ class disk_write_ops {
       return rv ? DWORD{ERROR_SUCCESS} : ::GetLastError();
     });
 
-    auto file =
-        open(full, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
-             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
+    auto file = open_existing(nullptr, full, FILE_WRITE_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE);
 
     set_file_metadata(file, entry);
   }
@@ -1140,7 +1151,9 @@ class disk_write_ops {
 
   void finish_directory(disk_entry const& entry) {
     auto const parents = open_parents_uncached(entry.path);
-    auto dir = open_directory(root_ / entry.path, FILE_WRITE_ATTRIBUTES);
+    auto dir = open_directory(parents.empty() ? root_handles_.back().get()
+                                              : parents.back().get(),
+                              entry.path, FILE_WRITE_ATTRIBUTES);
 
     set_file_metadata(dir, entry);
   }
@@ -1149,55 +1162,78 @@ class disk_write_ops {
     auto const parents = open_parents(path);
     std::lock_guard lock(replacement_mx_);
     clear_directory_cache();
-    remove_entry(root_ / path);
+    remove_entry(parent_handle(parents), path);
   }
 
  private:
-  static native_handle open(fs::path const& path, DWORD access, DWORD share,
-                            DWORD disposition, DWORD flags) {
-    auto const handle = ::CreateFileW(
-        extended_path(path).c_str(), access, share, nullptr, disposition,
-        flags | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  static DWORD try_open_existing(HANDLE parent, fs::path const& path,
+                                 DWORD access, DWORD share, HANDLE& handle) {
+    if (parent) {
+      return windows_file_ops::try_open_relative(
+          parent, path, access, share, windows_file_ops::open_mode::existing,
+          handle);
+    }
 
-    if (handle == INVALID_HANDLE_VALUE) {
-      fail("CreateFileW", path);
+    handle = ::CreateFileW(
+        extended_path(path).c_str(), access, share, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+
+    return handle != INVALID_HANDLE_VALUE ? DWORD{ERROR_SUCCESS}
+                                          : ::GetLastError();
+  }
+
+  static native_handle open_existing(HANDLE parent, fs::path const& path,
+                                     DWORD access, DWORD share) {
+    HANDLE handle{INVALID_HANDLE_VALUE};
+
+    if (auto const err = try_open_existing(parent, path, access, share, handle);
+        err != ERROR_SUCCESS) {
+      fail(parent ? "NtCreateFile" : "CreateFileW", path, err);
     }
 
     return native_handle(handle);
   }
 
-  static native_handle open_directory(fs::path const& path, DWORD access = 0) {
-    auto dir = open(path, access | FILE_READ_ATTRIBUTES,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS);
+  static native_handle
+  open_directory(HANDLE parent, fs::path const& path, DWORD access = 0) {
+    auto dir = open_existing(parent, path, access | FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE);
     validate_directory(dir, path);
     return dir;
   }
 
-  static void
-  validate_directory(native_handle const& dir, fs::path const& path) {
+  static DWORD
+  entry_attributes(native_handle const& entry, fs::path const& path) {
     FILE_ATTRIBUTE_TAG_INFO info{};
 
-    if (!::GetFileInformationByHandleEx(dir.get(), FileAttributeTagInfo, &info,
-                                        sizeof(info))) {
+    if (!::GetFileInformationByHandleEx(entry.get(), FileAttributeTagInfo,
+                                        &info, sizeof(info))) {
       fail("GetFileInformationByHandleEx", path);
     }
+    return info.FileAttributes;
+  }
 
-    if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+  static bool is_safe_directory(DWORD attrs) {
+    return (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
+           !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+  }
+
+  static void
+  validate_directory(native_handle const& dir, fs::path const& path) {
+    if (!is_safe_directory(entry_attributes(dir, path))) {
       fail("unsafe extraction directory", path, ERROR_DIRECTORY);
     }
   }
 
-  static std::optional<native_handle> try_pin_directory(fs::path const& path) {
+  static std::optional<native_handle>
+  try_pin_directory(HANDLE parent, fs::path const& path) {
     // Request traversal access, so an open handle without delete sharing
     // pins the directory for as long as a cached path refers to it.
-    auto const handle = ::CreateFileW(
-        extended_path(path).c_str(), FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    HANDLE handle{INVALID_HANDLE_VALUE};
 
-    if (handle == INVALID_HANDLE_VALUE) {
+    if (try_open_existing(parent, path, FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          handle) != ERROR_SUCCESS) {
       return std::nullopt;
     }
 
@@ -1212,7 +1248,9 @@ class disk_write_ops {
 
     for (auto const& component : path.parent_path()) {
       dir /= component;
-      parents.push_back(open_directory(dir));
+      auto const parent =
+          parents.empty() ? root_handles_.back().get() : parents.back().get();
+      parents.push_back(open_directory(parent, dir));
     }
 
     return parents;
@@ -1230,6 +1268,18 @@ class disk_write_ops {
     directory_chain_ptr cached;
     std::vector<native_handle> uncached;
   };
+
+  HANDLE parent_handle(parent_handles const& parents) const {
+    if (parents.cached && !parents.cached->empty()) {
+      return parents.cached->back()->handle.get();
+    }
+
+    if (!parents.uncached.empty()) {
+      return parents.uncached.back().get();
+    }
+
+    return root_handles_.back().get();
+  }
 
   static constexpr size_t kMaxCachedPaths{1024};
   static constexpr size_t kMaxCachedDirectoryRefs{8192};
@@ -1301,7 +1351,9 @@ class disk_write_ops {
 
     for (auto const& dir : std::views::reverse(missing)) {
       auto full = root_ / dir;
-      auto handle = try_pin_directory(full);
+      auto const parent =
+          dirs.empty() ? root_handles_.back().get() : dirs.back()->handle.get();
+      auto handle = try_pin_directory(parent, full);
 
       if (!handle) {
         // Preserve the existing access requirements on directories which
@@ -1323,7 +1375,8 @@ class disk_write_ops {
     return {std::move(chain), {}};
   }
 
-  static bool is_name_collision(fs::path const& path, DWORD err) {
+  static bool
+  is_name_collision(HANDLE parent, fs::path const& path, DWORD err) {
     if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
       return true;
     }
@@ -1331,8 +1384,20 @@ class disk_write_ops {
     // A conflicting directory, reparse point or read-only file can report
     // access denied rather than an explicit name collision. Check the leaf
     // attributes before attempting removal.
-    if (err == ERROR_ACCESS_DENIED) {
-      auto const attrs = ::GetFileAttributesW(extended_path(path).c_str());
+    if (err == ERROR_ACCESS_DENIED || err == ERROR_DIRECTORY) {
+      DWORD attrs{INVALID_FILE_ATTRIBUTES};
+      if (parent) {
+        HANDLE handle{INVALID_HANDLE_VALUE};
+        if (try_open_existing(parent, path, FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              handle) == ERROR_SUCCESS) {
+          native_handle entry(handle);
+          attrs = entry_attributes(entry, path);
+        }
+      } else {
+        attrs = ::GetFileAttributesW(extended_path(path).c_str());
+      }
 
       return attrs != INVALID_FILE_ATTRIBUTES &&
              (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
@@ -1343,8 +1408,8 @@ class disk_write_ops {
   }
 
   template <typename Create>
-  void
-  create_entry(fs::path const& path, char const* operation, Create&& create) {
+  void create_entry(HANDLE parent, fs::path const& path, char const* operation,
+                    Create&& create) {
     auto err = create();
 
     // Avoid an unnecessary removal attempt in a new directory.
@@ -1362,13 +1427,13 @@ class disk_write_ops {
         }
       }
 
-      if (!is_name_collision(path, err)) {
+      if (!is_name_collision(parent, path, err)) {
         fail(operation, path, err);
       }
 
       // Cached handles may refer to a conflicting directory...
       clear_directory_cache();
-      remove_entry(path);
+      remove_entry(parent, path);
       err = create();
 
       if (err != ERROR_SUCCESS) {
@@ -1377,15 +1442,13 @@ class disk_write_ops {
     }
   }
 
-  static void remove_entry(fs::path const& path) {
-    auto const handle = ::CreateFileW(
-        extended_path(path).c_str(), DELETE | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  static void remove_entry(HANDLE parent, fs::path const& path) {
+    HANDLE handle{INVALID_HANDLE_VALUE};
 
-    if (handle == INVALID_HANDLE_VALUE) {
-      auto const err = ::GetLastError();
-
+    if (auto const err =
+            try_open_existing(parent, path, DELETE | FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, handle);
+        err != ERROR_SUCCESS) {
       if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
         return;
       }
