@@ -910,42 +910,55 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
   uint64_t total_hardlink_size{0};
   uint64_t total_allocated_hardlink_size{0};
 
-  auto const dev_offset = find_inode_rank_offset(md_, inode_rank::INO_DEV);
+  auto const lnk_offset = find_inode_rank_offset(md_, inode_rank::INO_LNK);
   auto const reg_offset = find_inode_rank_offset(md_, inode_rank::INO_REG);
+  auto const dev_offset = find_inode_rank_offset(md_, inode_rank::INO_DEV);
+
+  dwarfs::container::auto_packed_int_vector<std::size_t> nlink_table;
+
+  if (options_.no_hardlink_table && lnk_offset < dev_offset) {
+    nlink_table.resize(dev_offset - lnk_offset);
+
+    for (auto const& de : md_.dir_entries().value()) {
+      auto const inode_num = de.inode_num().value();
+      assert(inode_num < md_.inodes()->size());
+
+      if (lnk_offset <= inode_num && inode_num < dev_offset) {
+        ++nlink_table[inode_num - lnk_offset];
+      }
+    }
+  }
+
+  auto const add_size = [&](auto inode_num, uint64_t size,
+                            uint64_t allocated_size) {
+    auto const nlink =
+        options_.no_hardlink_table
+            ? nlink_table[inode_num - lnk_offset]
+            : md_.inodes()->at(inode_num).nlink_minus_one().value() + 1;
+
+    total_fs_size += size;
+    total_allocated_fs_size += allocated_size;
+    total_hardlink_size += size * (nlink - 1);
+    total_allocated_hardlink_size += allocated_size * (nlink - 1);
+  };
 
   auto const& symlink_table = md_.symlink_table().value();
-  assert(symlink_table.size() ==
-         reg_offset - find_inode_rank_offset(md_, inode_rank::INO_LNK));
+  assert(symlink_table.size() == reg_offset - lnk_offset);
 
   if (!symlink_table.empty()) {
     // The metadata builder *always* works on thawed metadata, so we don't
     // need to consider packed symlinks here.
     auto const& symlinks = md_.symlinks().value();
 
-    for (auto const ix : symlink_table) {
+    for (auto ino = lnk_offset; ino < reg_offset; ++ino) {
+      auto const ix = symlink_table[ino - lnk_offset];
       assert(ix < symlinks.size());
       auto const size = symlinks[ix].size();
-      total_fs_size += size;
-      total_allocated_fs_size += size;
+      add_size(ino, size, size);
     }
   }
 
   if (reg_offset < dev_offset) {
-    dwarfs::container::auto_packed_int_vector<std::size_t> nlink_table;
-
-    if (options_.no_hardlink_table) {
-      nlink_table.resize(dev_offset - reg_offset);
-
-      for (auto&& de : md_.dir_entries().value()) {
-        auto const inode_num = de.inode_num().value();
-        assert(inode_num < md_.inodes()->size());
-
-        if (reg_offset <= inode_num && inode_num < dev_offset) {
-          ++nlink_table[inode_num - reg_offset];
-        }
-      }
-    }
-
     md_.reg_file_size_cache().ensure();
     auto& cache = md_.reg_file_size_cache().value();
     cache.min_chunk_count() = options_.inode_size_cache_min_chunk_count;
@@ -1010,15 +1023,7 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
       }
 
       for (uint32_t i = 0; i < shared_count; ++i) {
-        auto const nlink =
-            options_.no_hardlink_table
-                ? nlink_table[inode_num - reg_offset]
-                : md_.inodes()->at(inode_num).nlink_minus_one().value() + 1;
-
-        total_fs_size += info.size;
-        total_allocated_fs_size += info.allocated_size;
-        total_hardlink_size += info.size * (nlink - 1);
-        total_allocated_hardlink_size += info.allocated_size * (nlink - 1);
+        add_size(inode_num, info.size, info.allocated_size);
 
         ++inode_num;
       }
@@ -1079,7 +1084,7 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
   if (md_.total_allocated_hardlink_size().has_value() &&
       md_.total_allocated_hardlink_size().value() !=
           total_allocated_hardlink_size) {
-    if (total_allocated_hardlink_size == 0) {
+    if (total_hardlink_size == 0) {
       LOG_WARN << "clearing total allocated hardlink size";
       md_.total_allocated_hardlink_size().reset();
     } else {
@@ -1088,7 +1093,7 @@ void metadata_builder_<LoggerPolicy>::update_totals_and_size_cache() {
                << total_allocated_hardlink_size;
       md_.total_allocated_hardlink_size() = total_allocated_hardlink_size;
     }
-  } else if (total_allocated_hardlink_size != 0) {
+  } else if (total_hardlink_size != 0) {
     LOG_DEBUG << "setting total allocated hardlink size to "
               << total_allocated_hardlink_size;
     md_.total_allocated_hardlink_size() = total_allocated_hardlink_size;

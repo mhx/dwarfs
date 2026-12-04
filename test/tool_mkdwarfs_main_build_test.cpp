@@ -41,6 +41,7 @@
 #include <dwarfs/file_util.h>
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/reader/iovec_read_buf.h>
+#include <dwarfs/vfs_stat.h>
 #include <dwarfs/writer/filter_debug.h>
 
 #include "filter_test_data.h"
@@ -1714,9 +1715,49 @@ TEST_P(mkdwarfs_hardlink_test, non_file_hardlinks_are_preserved) {
 
   EXPECT_EQ(expected_hardlink_groups, hardlink_groups);
 
+  vfs_stat vfs;
+  fs.statvfs(&vfs);
+  EXPECT_EQ(3 * (128 + 7), vfs.total_fs_size);
+  EXPECT_EQ(vfs.total_fs_size, vfs.total_allocated_fs_size);
+  EXPECT_EQ(2 * (128 + 7), vfs.total_hardlink_size);
+  EXPECT_EQ(vfs.total_hardlink_size, vfs.total_allocated_hardlink_size);
+
   auto const features = fsinfo_json_features(fs);
   EXPECT_THAT(features, ::testing::UnorderedElementsAre(
                             "device_major_minor", "non_regfile_hardlinks"));
+}
+
+TEST_P(mkdwarfs_hardlink_test, symlink_hardlink_sizes) {
+  for (bool const sparse : {false, true}) {
+    SCOPED_TRACE(sparse);
+
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    t.os->add_symlink("/link", "target", {.ino = 600, .nlink = 2});
+    t.os->add_symlink("/alias", "target", {.ino = 600, .nlink = 2});
+    t.os->add_symlink("/independent", "target", {.ino = 601});
+
+    if (sparse) {
+      test_file_data contents;
+      contents.add_data(std::string(1024, 'x'));
+      contents.add_hole(2048);
+      t.os->add_file("/sparse", contents);
+    }
+
+    std::vector<std::string> args{"-i", "/", "-o", "-", "-l3"};
+    if (GetParam()) {
+      args.push_back("--no-hardlink-table");
+    }
+    ASSERT_EQ(0, t.run(args)) << t.err();
+    auto fs = t.fs_from_stdout();
+
+    vfs_stat vfs;
+    fs.statvfs(&vfs);
+    EXPECT_EQ(12 + (sparse ? 3072 : 0), vfs.total_fs_size);
+    EXPECT_EQ(12 + (sparse ? 1024 : 0), vfs.total_allocated_fs_size);
+    EXPECT_EQ(6, vfs.total_hardlink_size);
+    EXPECT_EQ(6, vfs.total_allocated_hardlink_size);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(dwarfs, mkdwarfs_hardlink_test, ::testing::Bool());
