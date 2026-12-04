@@ -47,6 +47,7 @@ _dwarfsextract_completion()
         --perfmon-trace
         --skip-devices
         --skip-specials
+        --source-os-hint
         --stdout-progress
         -f --format
         -h --help
@@ -59,6 +60,7 @@ _dwarfsextract_completion()
     )
 
     local OPTION_ARG__log_level=( error warn info verbose debug trace )
+    local OPTION_ARG__source_os_hint=( linux windows macos freebsd )
     local OPTION_ARG__perfmon=( filesystem_v2 metadata inode_reader_v2 block_cache )
     # libarchive write formats, see libarchive-formats(5)
     local OPTION_ARG__format=( auto 7zip ar arbsd argnu arsvr4 bsdtar cd9660
@@ -75,6 +77,10 @@ _dwarfsextract_completion()
     case $prev in
         --log-level)
             _comp_compgen -- -W '"${OPTION_ARG__log_level[@]}"'
+            return 0
+            ;;
+        --source-os-hint)
+            _comp_compgen -- -W '"${OPTION_ARG__source_os_hint[@]}"'
             return 0
             ;;
         --perfmon)

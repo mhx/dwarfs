@@ -141,6 +141,12 @@ pitfalls when extracting files to archive formats.
   fully decompressed yet will carry decompressor state along with it, which
   can use a significant amount of additional memory.
 
+- `--source-os-hint=`*osname*:
+  Provide a hint about the operating system that was used to create the source
+  file system. This is used whenever the source of the file system image cannot
+  be determined automatically and is needed to interpret the metadata correctly.
+  Supported values are `linux`, `windows`, `macos` and `freebsd`.
+
 - `--log-level=`*name*:
   Specify a logging level.
 

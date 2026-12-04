@@ -53,6 +53,7 @@ _arguments -S \
 	"--perfmon-trace=[write performance monitor trace file]:filename:_files" \
 	"--skip-devices[do not extract device files]" \
 	"--skip-specials[do not extract special files (sockets, fifos, etc.)]" \
+	"--source-os-hint=[hint for source OS]:os:(linux windows macos freebsd)" \
 	"--stdout-progress[write percentage progress to stdout]" \
 	{-f,--format=}"[output format]:format:(${__dwarfsextract_formats})" \
 	"(- *)"{-h,--help}"[output help message and exit]" \

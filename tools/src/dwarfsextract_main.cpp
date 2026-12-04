@@ -34,9 +34,15 @@
 #include <string_view>
 #include <vector>
 
+#include <fmt/format.h>
+#if FMT_VERSION >= 110000
+#include <fmt/ranges.h>
+#endif
+
 #include <dwarfs/command_line.h>
 #include <dwarfs/config.h>
 #include <dwarfs/decompressor_factory.h>
+#include <dwarfs/fs_source_os.h>
 #include <dwarfs/glob_matcher.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/os_access.h>
@@ -114,7 +120,7 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
   std::optional<sys_string> fs_image;
   sys_string output;
   std::vector<std::string> patterns;
-  std::string cache_size_str, image_offset;
+  std::string cache_size_str, image_offset, source_os_hint;
   logger_options logopts;
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
   utility::filesystem_extractor_archive_format format;
@@ -160,6 +166,9 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
   opts.add("num-disk-writers", num_disk_writers, "number of disk data writers",
            0);
   opts.add("cache-size,s", cache_size_str, "block cache size", "512m");
+  opts.add("source-os-hint", source_os_hint,
+           fmt::format("hint for source OS ({})",
+                       fmt::join(get_fs_source_os_names(), ", ")));
 #if DWARFS_PERFMON_ENABLED
   opts.add("perfmon", perfmon_str, "enable performance monitor");
   opts.add("perfmon-trace", trace_file, "write performance monitor trace file");
@@ -210,6 +219,15 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
     fsopts.block_cache.max_bytes = parse_size_with_unit(cache_size_str);
     fsopts.block_cache.num_workers = num_workers;
     fsopts.block_cache.disable_block_integrity_check = disable_integrity_check;
+
+    if (opts.contains("source-os-hint")) {
+      auto os = parse_fs_source_os(source_os_hint);
+      if (!os) {
+        iol.err << "error: invalid source OS hint: " << source_os_hint << "\n";
+        return 1;
+      }
+      fsopts.metadata.source_os_hint = os;
+    }
 
     std::shared_ptr<performance_monitor> perfmon;
 

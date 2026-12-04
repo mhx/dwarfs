@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <memory>
 #include <set>
 #include <string>
 #include <string_view>
@@ -541,3 +542,45 @@ INSTANTIATE_TEST_SUITE_P(
     dwarfs, dwarfsextract_sparse_test,
     ::testing::Combine(::testing::ValuesIn(supported_libarchive_formats(true)),
                        ::testing::Bool()));
+
+TEST(dwarfsextract_test, invalid_source_os_hint) {
+  auto t = dwarfsextract_tester::create_with_image();
+  EXPECT_EQ(1, t.run({"-i", "image.dwarfs", "--source-os-hint=invalid"}));
+  EXPECT_THAT(t.err(), ::testing::HasSubstr("invalid source OS hint: invalid"));
+}
+
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+TEST(dwarfsextract_test, source_os_hint_devices) {
+  auto const image = read_file(test_dir / "compat" / "dev-macos-0.12.4.dwarfs");
+  auto t = dwarfsextract_tester::create_with_image(image);
+
+  ASSERT_EQ(0, t.run({"-i", "image.dwarfs", "-f", "pax",
+                      "--source-os-hint=macos", "char"}))
+      << t.err();
+
+  auto const data = t.out();
+  std::unique_ptr<struct archive, decltype(&::archive_read_free)> ar(
+      ::archive_read_new(), ::archive_read_free);
+  ASSERT_TRUE(ar);
+  ASSERT_EQ(ARCHIVE_OK, ::archive_read_support_format_tar(ar.get()));
+  ASSERT_EQ(ARCHIVE_OK,
+            ::archive_read_open_memory(ar.get(), data.data(), data.size()));
+
+  bool found{false};
+  for (;;) {
+    struct archive_entry* entry;
+    int const ret = ::archive_read_next_header(ar.get(), &entry);
+    if (ret == ARCHIVE_EOF) {
+      break;
+    }
+    ASSERT_EQ(ARCHIVE_OK, ret) << ::archive_error_string(ar.get());
+    if (::archive_entry_filetype(entry) == AE_IFCHR) {
+      EXPECT_FALSE(found);
+      EXPECT_EQ(234, ::archive_entry_rdevmajor(entry));
+      EXPECT_EQ(123456, ::archive_entry_rdevminor(entry));
+      found = true;
+    }
+  }
+  EXPECT_TRUE(found);
+}
+#endif
