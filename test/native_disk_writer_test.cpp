@@ -1091,6 +1091,63 @@ TEST_P(native_disk_writer_test, failed_symlink_cleanup) {
   }
 }
 
+TEST_P(native_disk_writer_test, single_handle_directory_cache) {
+  auto const ancestor = destination_.path() / "ancestor";
+  auto const parent = ancestor / "parent";
+  auto const renamed = destination_.path() / "renamed";
+  ASSERT_TRUE(fs::create_directories(parent));
+
+  auto const entry =
+      make_entry("ancestor/parent/child", 1, posix_file_type::directory | 0755);
+  bool replay = false;
+  begin();
+  scope_exit cleanup([&] { writer_->abort(); });
+
+  // Only the requested parent should be cached. Probe the sharing and rename
+  // behavior during replay, after the directory worker has released its
+  // handles.
+  writer_->submit_directories(1, [&](size_t) {
+    if (std::exchange(replay, true)) {
+      auto const open_for_delete = [](fs::path const& path) {
+        return ::CreateFileW(
+            path.c_str(), DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      };
+
+      auto const parent_handle = open_for_delete(parent);
+      auto const err = ::GetLastError();
+      EXPECT_EQ(INVALID_HANDLE_VALUE, parent_handle);
+      if (parent_handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(parent_handle);
+      } else {
+        EXPECT_EQ(ERROR_SHARING_VIOLATION, err);
+      }
+
+      auto const ancestor_handle = open_for_delete(ancestor);
+      EXPECT_NE(INVALID_HANDLE_VALUE, ancestor_handle);
+      if (ancestor_handle != INVALID_HANDLE_VALUE) {
+        ::CloseHandle(ancestor_handle);
+      }
+
+      // Although no ancestor handle is cached, an open descendant must
+      // prevent moving the ancestor while its pathname is cached.
+      std::error_code ec;
+      fs::rename(ancestor, renamed, ec);
+      EXPECT_TRUE(ec);
+      if (!ec) {
+        fs::rename(renamed, ancestor);
+      }
+    }
+    return entry;
+  });
+
+  ASSERT_TRUE(finish());
+  EXPECT_TRUE(fs::is_directory(parent / "child"));
+  fs::rename(ancestor, renamed);
+  EXPECT_TRUE(fs::is_directory(renamed / "parent" / "child"));
+}
+
 TEST_P(native_disk_writer_test, directory_cache_eviction) {
   // More distinct parents than the Windows directory cache can hold.
   static constexpr int kNumDirectories = 1050;

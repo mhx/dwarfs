@@ -854,12 +854,12 @@ class disk_write_ops {
 
   void clear_directory_cache() noexcept {
     std::lock_guard lock(directory_cache_mx_);
-    clear_directory_cache_locked();
+    directory_cache_.clear();
   }
 
   void create_directory(fs::path const& path) {
-    auto const parents = open_parents(path);
-    auto const parent = parent_handle(parents);
+    auto const parent_dir = open_parent(path);
+    auto const parent = parent_handle(parent_dir);
     HANDLE handle{INVALID_HANDLE_VALUE};
 
     auto const create = [&] {
@@ -908,8 +908,8 @@ class disk_write_ops {
       fail("invalid file size", path, ERROR_INVALID_PARAMETER);
     }
 
-    auto const parents = open_parents(path);
-    auto const parent = parent_handle(parents);
+    auto const parent_dir = open_parent(path);
+    auto const parent = parent_handle(parent_dir);
     HANDLE handle{INVALID_HANDLE_VALUE};
 
     create_entry(parent, path, "NtCreateFile", [&] {
@@ -984,10 +984,10 @@ class disk_write_ops {
   }
 
   void create_hardlink(fs::path const& path, fs::path const& target) {
-    auto const parents = open_parents(path);
-    auto const target_parents = open_parents(target);
-    auto const parent = parent_handle(parents);
-    auto const target_parent = parent_handle(target_parents);
+    auto const parent_dir = open_parent(path);
+    auto const target_dir = open_parent(target);
+    auto const parent = parent_handle(parent_dir);
+    auto const target_parent = parent_handle(target_dir);
 
     create_entry(
         parent, path, "NtSetInformationFile(FileLinkInformation)", [&] {
@@ -1020,8 +1020,8 @@ class disk_write_ops {
 
     linkpath.make_preferred();
 
-    auto const parents = open_parents(entry.path);
-    auto const parent = parent_handle(parents);
+    auto const parent_dir = open_parent(entry.path);
+    auto const parent = parent_handle(parent_dir);
     auto const mode = entry.symlink_type == symlink_target_type::directory
                           ? windows_file_ops::open_mode::create_directory
                           : windows_file_ops::open_mode::create_file;
@@ -1090,16 +1090,16 @@ class disk_write_ops {
   }
 
   void finish_directory(disk_entry const& entry) {
-    auto const parents = open_parents(entry.path);
-    auto dir = open_directory(parent_handle(parents), entry.path,
+    auto const parent_dir = open_parent(entry.path);
+    auto dir = open_directory(parent_handle(parent_dir), entry.path,
                               FILE_WRITE_ATTRIBUTES);
 
     set_file_metadata(dir, entry);
   }
 
   void remove_file(fs::path const& path) {
-    auto const parents = open_parents(path);
-    remove_entry(parent_handle(parents), path);
+    auto const parent_dir = open_parent(path);
+    remove_entry(parent_handle(parent_dir), path);
   }
 
  private:
@@ -1191,97 +1191,51 @@ class disk_write_ops {
     return dir;
   }
 
-  std::vector<native_handle> open_parents_uncached(fs::path const& path) const {
-    std::vector<native_handle> parents;
-    fs::path dir;
+  using directory_ptr = std::shared_ptr<native_handle const>;
 
-    for (auto const& component : path.parent_path()) {
-      dir /= component;
-      auto const parent = parents.empty() ? root_.get() : parents.back().get();
-      parents.push_back(open_directory(parent, dir));
-    }
-
-    return parents;
+  HANDLE parent_handle(directory_ptr const& parent) const {
+    return parent ? parent->get() : root_.get();
   }
 
-  struct pinned_directory {
-    fs::path path;
-    native_handle handle;
-  };
+  directory_ptr open_parent_uncached(fs::path const& parent_path) const {
+    auto parents = std::make_shared<std::vector<native_handle>>();
+    fs::path dir;
 
-  using directory_chain = std::vector<std::shared_ptr<pinned_directory const>>;
-  using directory_chain_ptr = std::shared_ptr<directory_chain const>;
-
-  struct parent_handles {
-    directory_chain_ptr cached;
-    std::vector<native_handle> uncached;
-  };
-
-  HANDLE parent_handle(parent_handles const& parents) const {
-    if (parents.cached && !parents.cached->empty()) {
-      return parents.cached->back()->handle.get();
+    for (auto const& component : parent_path) {
+      dir /= component;
+      auto const parent =
+          parents->empty() ? root_.get() : parents->back().get();
+      parents->push_back(open_directory(parent, dir));
     }
 
-    if (!parents.uncached.empty()) {
-      return parents.uncached.back().get();
-    }
-
-    return root_.get();
+    return directory_ptr(parents, &parents->back());
   }
 
   static constexpr size_t kMaxCachedPaths{1024};
-  static constexpr size_t kMaxCachedDirectoryRefs{8192};
 
-  void cache_directory_chain(fs::path const& path,
-                             directory_chain_ptr const& chain) {
-    std::lock_guard lock(directory_cache_mx_);
-
-    // Another worker may have populated the cache while we were opening
-    // directories. Do not replace its chain or count its references twice.
-    if (!cache_enabled_ || chain->size() > kMaxCachedDirectoryRefs ||
-        directory_cache_.find(path.native()) != directory_cache_.end()) {
-      return;
-    }
-
-    while (!directory_cache_.empty() &&
-           (directory_cache_.size() >= kMaxCachedPaths ||
-            cached_directory_refs_ > kMaxCachedDirectoryRefs - chain->size())) {
-      auto it = std::prev(directory_cache_.end());
-      cached_directory_refs_ -= it->second->size();
-      directory_cache_.erase(it);
-    }
-
-    directory_cache_.set(path.native(), chain);
-    cached_directory_refs_ += chain->size();
-  }
-
-  void clear_directory_cache_locked() noexcept {
-    directory_cache_.clear();
-    cached_directory_refs_ = 0;
-  }
-
-  parent_handles open_parents(fs::path const& path) {
+  directory_ptr open_parent(fs::path const& path) {
     auto const parent_path = path.parent_path();
     if (parent_path.empty()) {
       return {};
     }
 
     std::vector<fs::path> missing;
-    directory_chain_ptr chain;
+    directory_ptr cached;
+    auto dir = parent_path;
 
     {
       std::unique_lock lock(directory_cache_mx_);
 
       if (!cache_enabled_) {
         lock.unlock();
-        return {{}, open_parents_uncached(path)};
+        return open_parent_uncached(parent_path);
       }
 
-      for (auto dir = parent_path; !dir.empty(); dir = dir.parent_path()) {
+      for (; !dir.empty(); dir = dir.parent_path()) {
         auto const it = directory_cache_.find(dir.native());
 
         if (it != directory_cache_.end()) {
-          chain = it->second;
+          cached = it->second;
           break;
         }
 
@@ -1289,47 +1243,50 @@ class disk_write_ops {
       }
     }
 
-    if (chain) {
-      auto const& dir = chain->back();
-      validate_directory(dir->handle, dir->path);
+    if (cached) {
+      validate_directory(*cached, dir);
     }
 
     if (missing.empty()) {
-      return {std::move(chain), {}};
+      return cached;
     }
 
-    // Build the missing suffix without holding the cache lock.
-    directory_chain dirs;
-    dirs.reserve((chain ? chain->size() : 0) + missing.size());
-    if (chain) {
-      dirs.insert(dirs.end(), chain->begin(), chain->end());
-    }
+    // A pinned directory denies delete sharing, and Windows refuses to
+    // rename a directory containing open descendants. Keep the current
+    // handle until its child is pinned. Open the missing suffix without
+    // holding the cache lock.
+    std::optional<native_handle> opened;
 
-    for (auto const& dir : std::views::reverse(missing)) {
-      auto const parent =
-          dirs.empty() ? root_.get() : dirs.back()->handle.get();
-      auto handle = try_pin_directory(parent, dir);
+    for (auto const& component : std::views::reverse(missing)) {
+      auto const parent = opened ? opened->get() : parent_handle(cached);
+      auto handle = try_pin_directory(parent, component);
 
       if (!handle) {
-        // Preserve the existing access requirements on directories which
-        // cannot be pinned.
         LOG_DEBUG << "directory cache disabled: cannot pin "
-                  << path_to_utf8_string_sanitized(dir);
+                  << path_to_utf8_string_sanitized(component);
         {
           std::lock_guard lock(directory_cache_mx_);
           cache_enabled_ = false;
-          clear_directory_cache_locked();
+          directory_cache_.clear();
         }
-        return {{}, open_parents_uncached(path)};
+        return open_parent_uncached(parent_path);
       }
 
-      dirs.push_back(std::make_shared<pinned_directory const>(
-          pinned_directory{dir, std::move(*handle)}));
+      opened.emplace(std::move(*handle));
     }
 
-    chain = std::make_shared<directory_chain const>(std::move(dirs));
-    cache_directory_chain(parent_path, chain);
-    return {std::move(chain), {}};
+    auto result = std::make_shared<native_handle const>(std::move(*opened));
+    {
+      std::lock_guard lock(directory_cache_mx_);
+
+      // Another worker may have populated the cache while we were opening
+      // directories. Keep its entry and let the LRU enforce the handle limit.
+      if (cache_enabled_ && directory_cache_.find(parent_path.native()) ==
+                                directory_cache_.end()) {
+        directory_cache_.set(parent_path.native(), result);
+      }
+    }
+    return result;
   }
 
   static DWORD try_entry_attributes(HANDLE parent, fs::path const& path) {
@@ -1508,8 +1465,7 @@ class disk_write_ops {
   native_handle root_;
   std::mutex directory_cache_mx_;
   std::atomic<bool> warned_sparse_unsupported_{false};
-  size_t cached_directory_refs_{0};
-  dwarfs::internal::lru_cache<fs::path::string_type, directory_chain_ptr>
+  dwarfs::internal::lru_cache<fs::path::string_type, directory_ptr>
       directory_cache_{kMaxCachedPaths};
 };
 
