@@ -108,10 +108,9 @@ class file_reader_backend : public filesystem_v2_lite::impl_lite {
   }
   void statvfs(vfs_stat*) const override { unexpected_call(); }
   int open(inode_view, std::error_code&) const override { unexpected_call(); }
-  file_off_t
-  seek(uint32_t, file_off_t, seek_whence, std::error_code&) const override {
-    unexpected_call();
-  }
+  MOCK_METHOD(file_off_t, seek,
+              (uint32_t, file_off_t, seek_whence, std::error_code&),
+              (const, override));
   size_t
   read(uint32_t, char*, size_t, file_off_t, std::error_code&) const override {
     unexpected_call();
@@ -170,6 +169,7 @@ class file_reader_test : public Test {
           file_stat st;
           st.set_mode(posix_file_type::regular);
           st.set_size(size);
+          st.set_ino(inode);
           return st;
         });
     sem.post(8);
@@ -190,7 +190,7 @@ class file_reader_test : public Test {
   }
 
   void expect_read(size_t n, file_off_t offset) {
-    EXPECT_CALL(*backend, readv(42, n, offset, kUnlimited, _))
+    EXPECT_CALL(*backend, readv(inode, n, offset, kUnlimited, _))
         .WillOnce([this](auto, size_t count, file_off_t off, auto, auto&) {
           read_result result;
           result.push_back(ready_range(
@@ -201,6 +201,7 @@ class file_reader_test : public Test {
 
   std::array<uint8_t, 8> const data{0, 1, 2, 3, 4, 5, 6, 7};
   file_size_t size{8};
+  uint32_t inode{42};
   decltype(make_inode_metadata()) meta{make_inode_metadata()};
   counting_semaphore sem;
   NiceMock<file_reader_backend>* backend{new NiceMock<file_reader_backend>};
@@ -241,6 +242,31 @@ TEST_F(file_reader_test, readv_overload_explicit_maxiov) {
   ranges = fs.readv(42, 4, 2, 1);
   ASSERT_EQ(ranges.size(), 1);
   EXPECT_THAT(as_span(ranges.front().get()), ElementsAre(2, 3, 4, 5));
+}
+
+TEST_F(file_reader_test, inode_offset) {
+  inode = 84;
+  auto fr = make_reader();
+  InSequence seq;
+  EXPECT_CALL(*backend, seek(inode, 0, seek_whence::data, _))
+      .WillOnce(Return(0));
+  EXPECT_CALL(*backend, seek(inode, 0, seek_whence::hole, _))
+      .WillOnce(Return(size));
+  EXPECT_CALL(*backend, seek(inode, size, seek_whence::data, _))
+      .WillOnce([](auto, auto, auto, std::error_code& ec) {
+        ec = std::make_error_code(std::errc::no_such_device_or_address);
+        return -1;
+      });
+  EXPECT_THAT(fr.extents(), ElementsAre(dwarfs::detail::file_extent_info{
+                                extent_kind::data, {0, size}}));
+
+  expect_read(size, 0);
+  auto iterable = fr.read_sequential(sem, size);
+  auto it = iterable.begin();
+  ASSERT_FALSE(it == iterable.end());
+  EXPECT_THAT(as_span(*it), ElementsAreArray(data));
+  ++it;
+  EXPECT_TRUE(it == iterable.end());
 }
 
 TEST_F(file_reader_test, invalid_byte_limit) {

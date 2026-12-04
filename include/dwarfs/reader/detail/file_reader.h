@@ -105,7 +105,7 @@ class file_reader {
 
  private:
   filesystem_v2_lite const& fs_;
-  inode_view iv_;
+  uint32_t inode_{0};
   file_size_t size_{0};
 };
 

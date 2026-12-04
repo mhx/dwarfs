@@ -29,6 +29,7 @@
 #include <array>
 #include <cassert>
 #include <limits>
+#include <utility>
 
 #include <dwarfs/binary_literals.h>
 #include <dwarfs/container/small_fifo.h>
@@ -171,10 +172,14 @@ block_range_iterable::iterator& block_range_iterable::iterator::operator++() {
 }
 
 file_reader::file_reader(filesystem_v2_lite const& fs, inode_view iv)
-    : fs_{fs}
-    , iv_{std::move(iv)} {
-  auto stat = fs_.getattr(iv_);
+    : fs_{fs} {
+  auto stat = fs_.getattr(std::move(iv));
   DWARFS_CHECK(stat.is_regular_file(), "not a regular file");
+  // seek() and readv() expect the externally visible inode number.
+  if (!std::in_range<uint32_t>(stat.ino())) {
+    DWARFS_THROW(runtime_error, "invalid source inode");
+  }
+  inode_ = stat.ino();
   size_ = stat.size();
 }
 
@@ -199,7 +204,7 @@ file_reader::read_sequential(std::span<file_range const> ranges,
   }
 
   auto state = std::make_shared<block_range_iterable::state>(
-      fs_, iv_.inode_num(), ranges, sem, max_bytes);
+      fs_, inode_, ranges, sem, max_bytes);
 
   if (!state->more()) {
     state.reset();
@@ -210,14 +215,13 @@ file_reader::read_sequential(std::span<file_range const> ranges,
 
 std::vector<dwarfs::detail::file_extent_info> file_reader::extents() const {
   std::vector<dwarfs::detail::file_extent_info> extents;
-  auto const inode = iv_.inode_num();
 
   auto whence = seek_whence::data;
   file_off_t offset{0};
 
   for (;;) {
     std::error_code ec;
-    auto rv = fs_.seek(inode, offset, whence, ec);
+    auto rv = fs_.seek(inode_, offset, whence, ec);
 
     if (ec) {
       if (ec == std::errc::no_such_device_or_address) {
