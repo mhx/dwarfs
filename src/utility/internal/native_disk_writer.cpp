@@ -963,7 +963,6 @@ class disk_write_ops {
         }
       }
 
-      clear_directory_cache();
       remove_entry(parent, path);
 
       if (auto const retry = create(); retry != ERROR_SUCCESS) {
@@ -1159,8 +1158,6 @@ class disk_write_ops {
 
   void remove_file(fs::path const& path) {
     auto const parents = open_parents(path);
-    std::lock_guard lock(replacement_mx_);
-    clear_directory_cache();
     remove_entry(parent_handle(parents), path);
   }
 
@@ -1374,6 +1371,24 @@ class disk_write_ops {
     return {std::move(chain), {}};
   }
 
+  static DWORD try_entry_attributes(HANDLE parent, fs::path const& path) {
+    if (!parent) {
+      return ::GetFileAttributesW(extended_path(path).c_str());
+    }
+
+    HANDLE handle{INVALID_HANDLE_VALUE};
+
+    if (try_open_existing(parent, path, FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE |
+                              FILE_SHARE_DELETE,
+                          handle) == ERROR_SUCCESS) {
+      native_handle entry(handle);
+      return entry_attributes(entry, path);
+    }
+
+    return INVALID_FILE_ATTRIBUTES;
+  }
+
   static bool
   is_name_collision(HANDLE parent, fs::path const& path, DWORD err) {
     if (err == ERROR_FILE_EXISTS || err == ERROR_ALREADY_EXISTS) {
@@ -1384,19 +1399,7 @@ class disk_write_ops {
     // access denied rather than an explicit name collision. Check the leaf
     // attributes before attempting removal.
     if (err == ERROR_ACCESS_DENIED || err == ERROR_DIRECTORY) {
-      DWORD attrs{INVALID_FILE_ATTRIBUTES};
-      if (parent) {
-        HANDLE handle{INVALID_HANDLE_VALUE};
-        if (try_open_existing(parent, path, FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE |
-                                  FILE_SHARE_DELETE,
-                              handle) == ERROR_SUCCESS) {
-          native_handle entry(handle);
-          attrs = entry_attributes(entry, path);
-        }
-      } else {
-        attrs = ::GetFileAttributesW(extended_path(path).c_str());
-      }
+      auto const attrs = try_entry_attributes(parent, path);
 
       return attrs != INVALID_FILE_ATTRIBUTES &&
              (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT |
@@ -1413,11 +1416,7 @@ class disk_write_ops {
 
     // Avoid an unnecessary removal attempt in a new directory.
     if (err != ERROR_SUCCESS) {
-      // Different existing paths can be hardlinks to the same inode. Only one
-      // removal handle may be open at a time.
-      std::lock_guard lock(replacement_mx_);
-
-      // The first attempt may have raced with removal of another hardlink.
+      // Retry transient sharing or access errors before inspecting the leaf.
       if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
         err = create();
 
@@ -1430,8 +1429,6 @@ class disk_write_ops {
         fail(operation, path, err);
       }
 
-      // Cached handles may refer to a conflicting directory...
-      clear_directory_cache();
       remove_entry(parent, path);
       err = create();
 
@@ -1441,13 +1438,29 @@ class disk_write_ops {
     }
   }
 
-  static void remove_entry(HANDLE parent, fs::path const& path) {
+  void remove_entry(HANDLE parent, fs::path const& path) {
     HANDLE handle{INVALID_HANDLE_VALUE};
+    constexpr DWORD kShare =
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    auto const open = [&] {
+      return try_open_existing(parent, path, DELETE | FILE_READ_ATTRIBUTES,
+                               kShare, handle);
+    };
 
-    if (auto const err =
-            try_open_existing(parent, path, DELETE | FILE_READ_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE, handle);
-        err != ERROR_SUCCESS) {
+    auto err = open();
+
+    if (err == ERROR_SHARING_VIOLATION) {
+      // A cached directory handle can deny delete sharing. Only invalidate
+      // the cache for a directory conflict, not for ordinary file removal.
+      auto const attrs = try_entry_attributes(parent, path);
+      if (attrs != INVALID_FILE_ATTRIBUTES &&
+          (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        clear_directory_cache();
+        err = open();
+      }
+    }
+
+    if (err != ERROR_SUCCESS) {
       if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
         return;
       }
@@ -1462,13 +1475,24 @@ class disk_write_ops {
     // have other hardlinks outside the extraction root.
     FILE_DISPOSITION_INFO_EX extended{};
     extended.Flags = FILE_DISPOSITION_FLAG_DELETE |
-                     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
+                     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE |
+                     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
 
     // The SDK hides FileDispositionInfoEx when targeting older versions of
     // Windows.
     constexpr auto kFileDispositionInfoEx =
         static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
 
+    if (::SetFileInformationByHandle(file.get(), kFileDispositionInfoEx,
+                                     &extended, sizeof(extended))) {
+      file.close(path);
+      return;
+    }
+
+    // Some Windows versions/filesystems support the extended disposition
+    // without POSIX semantics. Keep the existing read-only handling.
+    extended.Flags = FILE_DISPOSITION_FLAG_DELETE |
+                     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
     if (::SetFileInformationByHandle(file.get(), kFileDispositionInfoEx,
                                      &extended, sizeof(extended))) {
       file.close(path);
@@ -1524,7 +1548,6 @@ class disk_write_ops {
   LOG_PROXY_DECL(debug_logger_policy);
   fs::path root_;
   std::vector<native_handle> root_handles_;
-  std::mutex replacement_mx_;
   std::mutex directory_cache_mx_;
   bool cache_enabled_{true};
   size_t cached_directory_refs_{0};

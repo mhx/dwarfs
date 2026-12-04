@@ -50,6 +50,7 @@
 
 #include <dwarfs/error.h>
 #include <dwarfs/file_util.h>
+#include <dwarfs/portability/windows.h>
 #include <dwarfs/scope_exit.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
@@ -816,6 +817,64 @@ TEST_P(native_disk_writer_test, restrictive_directories) {
 }
 
 #else
+
+#ifdef FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE
+TEST_P(native_disk_writer_test, replace_open_file) {
+  auto const root = destination_.path();
+  constexpr DWORD kShare =
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+  // Probe the destination filesystem so that a regression in the writer
+  // cannot cause this test to be skipped.
+  auto const probe = root / "probe";
+  dwarfs::write_file(probe, "probe");
+  auto const probe_handle =
+      ::CreateFileW(probe.c_str(), DELETE | FILE_READ_ATTRIBUTES, kShare,
+                    nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(INVALID_HANDLE_VALUE, probe_handle);
+  FILE_DISPOSITION_INFO_EX disposition{};
+  disposition.Flags = FILE_DISPOSITION_FLAG_DELETE |
+                      FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE |
+                      FILE_DISPOSITION_FLAG_POSIX_SEMANTICS;
+  constexpr auto kFileDispositionInfoEx =
+      static_cast<FILE_INFO_BY_HANDLE_CLASS>(21);
+  auto const supported = ::SetFileInformationByHandle(
+      probe_handle, kFileDispositionInfoEx, &disposition, sizeof(disposition));
+  auto const err = supported ? DWORD{ERROR_SUCCESS} : ::GetLastError();
+  ASSERT_TRUE(::CloseHandle(probe_handle));
+
+  if (!supported &&
+      (err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED ||
+       err == ERROR_INVALID_FUNCTION || err == ERROR_INVALID_LEVEL)) {
+    GTEST_SKIP() << "POSIX deletion not supported: " << err;
+  }
+
+  ASSERT_TRUE(supported) << err;
+  ASSERT_FALSE(fs::exists(probe));
+
+  auto const path = root / "file";
+  dwarfs::write_file(path, "before");
+  auto const reader =
+      ::CreateFileW(path.c_str(), GENERIC_READ, kShare, nullptr, OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+  ASSERT_NE(INVALID_HANDLE_VALUE, reader);
+  scope_exit close_reader([&] { ::CloseHandle(reader); });
+
+  auto const entry = add_file("file", 1, "after");
+  begin();
+  submit_directories();
+  writer_->submit(entry);
+  ASSERT_TRUE(finish());
+  EXPECT_EQ("after", dwarfs::read_file(path));
+
+  // The old handle must still refer to the unmodified old file.
+  char buf[6]{};
+  DWORD bytes_read{0};
+  ASSERT_TRUE(::ReadFile(reader, buf, sizeof(buf), &bytes_read, nullptr));
+  ASSERT_EQ(sizeof(buf), bytes_read);
+  EXPECT_EQ("before", std::string(buf, bytes_read));
+}
+#endif
 
 TEST_P(native_disk_writer_test, directory_cache_eviction) {
   // More distinct parents than the Windows directory cache can hold.
