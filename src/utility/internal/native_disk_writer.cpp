@@ -1435,7 +1435,7 @@ class native_disk_writer final : public filesystem_writer {
   }
 
   void submit(filesystem_entry input) override {
-    DWARFS_CHECK(source_, "no extraction active");
+    DWARFS_CHECK(source_ && workers_, "no extraction active");
     check_worker_error();
 
     disk_entry entry{.path = fs::path(string_to_u8string(input.path)),
@@ -1522,19 +1522,22 @@ class native_disk_writer final : public filesystem_writer {
   }
 
   void finish_directories() override {
-    workers_->wait();
-    check_worker_error();
+    DWARFS_CHECK(source_ && workers_, "no extraction active");
 
     // Directory creation must remain in parent-before-child order. Only
     // start the full pool once the directory phase has completed.
     if (workers_->size() != num_workers_) {
+      workers_->wait();
+      check_worker_error();
       workers_.reset();
       start_workers(num_workers_);
+    } else {
+      check_worker_error();
     }
   }
 
   bool finish() override {
-    DWARFS_CHECK(source_, "no extraction active");
+    DWARFS_CHECK(source_ && workers_, "no extraction active");
 
     workers_->wait();
     check_worker_error();
@@ -1626,7 +1629,10 @@ class native_disk_writer final : public filesystem_writer {
       // The first failing worker publishes the exception before setting
       // hard_error_. Only the submitting thread checks it, and abort() joins
       // before clearing it.
-      std::rethrow_exception(worker_error_);
+      if (worker_error_) {
+        std::rethrow_exception(worker_error_);
+      }
+      DWARFS_THROW(runtime_error, "extraction aborted");
     }
   }
 
@@ -1690,6 +1696,13 @@ class native_disk_writer final : public filesystem_writer {
 
     if (data.contents) {
       for (;;) {
+        if (hard_error_.load(std::memory_order_relaxed)) {
+          // Cancel this file.
+          file.close(entry.path);
+          ops_->remove_file(entry.path);
+          return false;
+        }
+
         std::optional<file_data_block> block;
 
         try {

@@ -100,7 +100,8 @@ class filesystem_writer {
         progress_callback progress) = 0;
 
   // Submit directories in parent-before-child order, then call
-  // finish_directories() before submitting non-directory entries.
+  // finish_directories() before submitting non-directory entries. This
+  // preserves creation order but need not wait for directory jobs to finish.
   virtual void submit(filesystem_entry entry) = 0;
   virtual void finish_directories() = 0;
   virtual bool finish() = 0;

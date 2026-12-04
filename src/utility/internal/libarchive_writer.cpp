@@ -150,7 +150,7 @@ class libarchive_writer final : public filesystem_writer {
   void submit(filesystem_entry entry) override;
 
   void finish_directories() override {
-    workers_->wait();
+    DWARFS_CHECK(source_ && workers_, "no extraction active");
     check_worker_error();
   }
 
@@ -386,7 +386,7 @@ libarchive_writer::begin(file_data_source& source,
     DWARFS_THROW(runtime_error, "archive writer not available");
   }
 
-  DWARFS_CHECK(!workers_, "extraction already active");
+  DWARFS_CHECK(!source_, "extraction already active");
 
   source_ = &source;
   progress_ = std::move(progress);
@@ -420,6 +420,7 @@ libarchive_writer::begin(file_data_source& source,
 }
 
 void libarchive_writer::submit(filesystem_entry entry) {
+  DWARFS_CHECK(source_ && workers_, "no extraction active");
   check_worker_error();
 
   auto ae = entry_ptr(::archive_entry_new(), ::archive_entry_free);
@@ -488,6 +489,7 @@ void libarchive_writer::submit(filesystem_entry entry) {
 }
 
 bool libarchive_writer::finish() {
+  DWARFS_CHECK(source_ && workers_, "no extraction active");
   workers_->wait();
   check_worker_error();
 

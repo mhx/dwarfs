@@ -75,6 +75,7 @@ struct file_data {
   std::vector<data_block> blocks;
   std::optional<size_t> fail_after{};
   std::function<void()> before_read{};
+  std::function<void()> on_destroy{};
 };
 
 class test_data_cursor final : public file_data_cursor {
@@ -85,7 +86,13 @@ class test_data_cursor final : public file_data_cursor {
     ++live_cursors_;
   }
 
-  ~test_data_cursor() override { --live_cursors_; }
+  ~test_data_cursor() override {
+    --live_cursors_;
+
+    if (data_.on_destroy) {
+      data_.on_destroy();
+    }
+  }
 
   std::optional<file_data_block> next() override {
     if (index_ == 0 && data_.before_read) {
@@ -736,6 +743,56 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
   EXPECT_EQ(11, progress_.load());
   EXPECT_EQ("first", dwarfs::read_file(destination_.path() / "first"));
   EXPECT_EQ("second", dwarfs::read_file(destination_.path() / "second"));
+}
+
+TEST_P(native_disk_writer_test, cancel_in_progress_write) {
+  if (GetParam() == 0) {
+    GTEST_SKIP() << "requires multiple writers";
+  }
+
+  auto const first = make_entry("first", 1, posix_file_type::regular | 0644, 8);
+  source_.files[1] = {8, {{0, "aaaa"}, {4, "bbbb"}}};
+  auto const second = add_file("second", 2, "data");
+  source_.files.at(2).fail_after = 0;
+
+  std::promise<void> first_block_written;
+  auto const first_ready = first_block_written.get_future().share();
+  std::promise<void> failed_cursor_destroyed;
+  auto const failure_ready = failed_cursor_destroyed.get_future().share();
+
+  // Fail the second job only after the first has written one block. The
+  // failing job releases its cursor after publishing the worker error.
+  source_.files.at(2).before_read = [first_ready] {
+    if (first_ready.wait_for(std::chrono::seconds(10)) !=
+        std::future_status::ready) {
+      DWARFS_THROW(dwarfs::runtime_error, "timed out waiting for first block");
+    }
+  };
+  source_.files.at(2).on_destroy = [&] { failed_cursor_destroyed.set_value(); };
+
+  scope_exit cleanup([&] { writer_->abort(); });
+
+  writer_->begin(source_, {}, [&](uint64_t bytes) {
+    if (progress_.fetch_add(bytes) == 0) {
+      first_block_written.set_value();
+      if (failure_ready.wait_for(std::chrono::seconds(10)) !=
+          std::future_status::ready) {
+        DWARFS_THROW(dwarfs::runtime_error,
+                     "timed out waiting for worker error");
+      }
+    }
+  });
+  writer_->finish_directories();
+  writer_->submit(first);
+  writer_->submit(second);
+
+  EXPECT_THAT([&] { finish(); },
+              ::testing::ThrowsMessage<dwarfs::runtime_error>(
+                  ::testing::HasSubstr("injected read error")));
+  abort();
+
+  EXPECT_EQ(4, progress_.load());
+  EXPECT_FALSE(fs::exists(destination_.path() / "first"));
 }
 
 TEST_P(native_disk_writer_test, existing_hardlinks) {
