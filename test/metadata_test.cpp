@@ -453,6 +453,75 @@ TEST(metadata, source_system_conflicts_with_legacy_devices) {
                                "source_system are present")));
 }
 
+TEST(metadata, preferred_path_separator_hint) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+  reader::filesystem_v2 fs(
+      lgr, os, test::make_real_file_view(test_dir / "winlink.dwarfs"));
+  auto md = *fs.unpacked_metadata();
+  ASSERT_EQ(md.preferred_path_separator(), static_cast<uint32_t>('\\'));
+
+  for (auto const separator : {
+           std::optional<uint32_t>{},
+           std::optional<uint32_t>{'/'},
+           std::optional<uint32_t>{'\\'},
+       }) {
+    SCOPED_TRACE(separator.value_or(0));
+
+    md.preferred_path_separator().reset();
+
+    if (separator) {
+      md.preferred_path_separator() = *separator;
+    }
+
+    auto const [schema, data] =
+        writer::internal::metadata_freezer(lgr).freeze(md);
+
+    for (auto const hint :
+         {std::optional<fs_source_os>{}, std::optional{fs_source_os::unknown},
+          std::optional{fs_source_os::os_linux},
+          std::optional{fs_source_os::os_windows},
+          std::optional{fs_source_os::os_macos},
+          std::optional{fs_source_os::os_freebsd}}) {
+      SCOPED_TRACE(hint.value_or(fs_source_os::unknown));
+
+      reader::internal::metadata_v2 mv2(lgr, schema.span(), data.span(),
+                                        {.source_os_hint = hint});
+
+      auto const link = mv2.find("link.txt");
+      ASSERT_TRUE(link);
+      ASSERT_TRUE(link->inode().is_symlink());
+
+      bool const windows =
+          hint == fs_source_os::os_windows ||
+          (hint.value_or(fs_source_os::unknown) == fs_source_os::unknown &&
+           separator == static_cast<uint32_t>('\\'));
+
+      std::error_code ec;
+      EXPECT_EQ("subdir\\test.txt",
+                mv2.readlink(link->inode(), reader::readlink_mode::raw, ec));
+      EXPECT_FALSE(ec);
+      EXPECT_EQ(windows ? "subdir/test.txt" : "subdir\\test.txt",
+                mv2.readlink(link->inode(), reader::readlink_mode::posix, ec));
+      EXPECT_FALSE(ec);
+#ifdef _WIN32
+      EXPECT_EQ(
+          "subdir\\test.txt",
+          mv2.readlink(link->inode(), reader::readlink_mode::preferred, ec));
+#else
+      EXPECT_EQ(
+          windows ? "subdir/test.txt" : "subdir\\test.txt",
+          mv2.readlink(link->inode(), reader::readlink_mode::preferred, ec));
+#endif
+      EXPECT_FALSE(ec);
+
+      auto const thawed = reader::internal::metadata_v2_utils(mv2).thaw();
+      EXPECT_EQ(md.preferred_path_separator(),
+                thawed->preferred_path_separator());
+    }
+  }
+}
+
 TEST(metadata, source_system_skips_path_separator_repair) {
   test::test_logger lgr;
   test::os_access_mock os;

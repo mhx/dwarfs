@@ -738,6 +738,23 @@ class metadata_v2_data {
   std::string link_value(inode_view_impl const& iv,
                          readlink_mode mode = readlink_mode::raw) const;
 
+  char get_preferred_path_separator() const {
+    if (auto const os = options_.source_os_hint) {
+      switch (*os) {
+      case fs_source_os::unknown:
+        break;
+      case fs_source_os::os_windows:
+        return '\\';
+      case fs_source_os::os_linux:
+      case fs_source_os::os_macos:
+      case fs_source_os::os_freebsd:
+        return '/';
+      }
+    }
+
+    return meta_.preferred_path_separator().value_or('/');
+  }
+
   device_number_layout get_device_number_layout() const {
     assert(!meta_.source_system());
 
@@ -800,6 +817,7 @@ class metadata_v2_data {
   std::span<uint8_t const> data_;
   MappedFrozen<thrift::metadata::metadata> meta_;
   metadata_options const options_;
+  char const preferred_path_separator_;
   global_metadata const global_;
   sparse_chunk_codec const chunk_codec_;
   chunk_range_context const chunk_range_ctx_{meta_, chunk_codec_};
@@ -849,6 +867,7 @@ metadata_v2_data::metadata_v2_data(
     , meta_{check_frozen(
           map_frozen<thrift::metadata::metadata>(lgr, schema, data_))}
     , options_{options}
+    , preferred_path_separator_{get_preferred_path_separator()}
     , global_{lgr, check_metadata_consistency(
                        lgr, meta_, uncompressed_block_size,
                        options.check_consistency || force_consistency_check)}
@@ -1466,17 +1485,13 @@ std::string metadata_v2_data::link_value(inode_view_impl const& iv,
       symlinks_[meta_.symlink_table()[iv.inode_num() - symlink_inode_offset_]];
 
   if (mode != readlink_mode::raw) {
-    char meta_preferred = '/';
-    if (auto ps = meta_.preferred_path_separator()) {
-      meta_preferred = static_cast<char>(*ps);
-    }
     char host_preferred =
         static_cast<char>(std::filesystem::path::preferred_separator);
     if (mode == readlink_mode::posix) {
       host_preferred = '/';
     }
-    if (meta_preferred != host_preferred) {
-      std::ranges::replace(rv, meta_preferred, host_preferred);
+    if (preferred_path_separator_ != host_preferred) {
+      std::ranges::replace(rv, preferred_path_separator_, host_preferred);
     }
   }
 
