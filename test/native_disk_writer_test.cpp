@@ -1034,6 +1034,89 @@ TEST_P(native_disk_writer_test, existing_hardlinks) {
   EXPECT_EQ("outside", dwarfs::read_file(external_file));
 }
 
+TEST_P(native_disk_writer_test, hardlink_alias_collisions) {
+  temporary_directory outside("dwarfs");
+  auto const external_file = outside.path() / "file";
+  dwarfs::write_file(external_file, "outside");
+
+  auto const root = destination_.path();
+  fs::create_directory(root / "other");
+  fs::create_hard_link(external_file, root / "other" / "alias");
+  fs::create_hard_link(external_file, root / "alias");
+
+  auto entry = add_file("dir/file", 3, "inside");
+  entry.stat.set_nlink(3);
+
+  // Exercise both initial replacement and re-extraction of the same group.
+  for (int i = 0; i < 2; ++i) {
+    SCOPED_TRACE(i);
+
+    begin();
+    submit_directories(
+        {make_entry("dir", 1, posix_file_type::directory | 0755),
+         make_entry("other", 2, posix_file_type::directory | 0755)});
+    writer_->submit(entry, [index = 0]() mutable -> std::optional<std::string> {
+      switch (index++) {
+      case 0:
+        return "other/alias";
+      case 1:
+        return "alias";
+      default:
+        return std::nullopt;
+      }
+    });
+    ASSERT_TRUE(finish());
+
+    EXPECT_EQ("inside", dwarfs::read_file(root / "dir" / "file"));
+    EXPECT_TRUE(
+        fs::equivalent(root / "dir" / "file", root / "other" / "alias"));
+    EXPECT_TRUE(fs::equivalent(root / "dir" / "file", root / "alias"));
+    EXPECT_FALSE(fs::equivalent(external_file, root / "alias"));
+    EXPECT_EQ("outside", dwarfs::read_file(external_file));
+  }
+}
+
+TEST_P(native_disk_writer_test, hardlinked_symlink) {
+  auto const root = destination_.path();
+  std::error_code ec;
+  fs::create_symlink("missing", root / "probe", ec);
+  if (ec) {
+    GTEST_SKIP() << "file symlinks unavailable: " << ec.message();
+  }
+  fs::remove(root / "probe");
+
+  auto entry = make_entry("link", 1, posix_file_type::symlink | 0777, 7, 2);
+  entry.symlink_target = "missing";
+  entry.symlink_type = symlink_target_type::file;
+
+  begin();
+  submit_directories({make_entry("dir", 2, posix_file_type::directory | 0755)});
+  writer_->submit(entry,
+                  [done = false]() mutable -> std::optional<std::string> {
+                    if (std::exchange(done, true)) {
+                      return std::nullopt;
+                    }
+                    return "dir/alias";
+                  });
+  ASSERT_TRUE(finish());
+
+  // A dangling target makes following the symlink during hardlink creation
+  // fail. Inspect the links themselves, not their (nonexistent) targets.
+  auto const primary = root / "link";
+  auto const alias = root / "dir" / "alias";
+  ASSERT_TRUE(fs::is_symlink(primary));
+  ASSERT_TRUE(fs::is_symlink(alias));
+  EXPECT_EQ(fs::path("missing"), fs::read_symlink(primary));
+  EXPECT_EQ(fs::path("missing"), fs::read_symlink(alias));
+  file_stat const primary_stat(primary);
+  file_stat const alias_stat(alias);
+  ASSERT_FALSE(primary_stat.error());
+  ASSERT_FALSE(alias_stat.error());
+  EXPECT_EQ(primary_stat.ino(), alias_stat.ino());
+  EXPECT_EQ(2, primary_stat.nlink());
+  EXPECT_EQ(2, alias_stat.nlink());
+}
+
 TEST_P(native_disk_writer_test, many_hardlink_groups) {
   static constexpr size_t kNumFiles = 256;
   std::promise<void> release;

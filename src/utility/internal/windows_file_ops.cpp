@@ -38,9 +38,18 @@
 #include <windows.h>
 #include <winternl.h>
 
+#include <algorithm>
+#include <cstddef>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 #include <dwarfs/utility/internal/windows_file_ops.h>
+
+// The user-mode SDK does not expose all of the native file information APIs.
+extern "C" NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(
+    HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation,
+    ULONG Length, FILE_INFORMATION_CLASS FileInformationClass);
 
 namespace dwarfs::utility::internal::windows_file_ops {
 
@@ -86,6 +95,46 @@ DWORD try_open_relative(HANDLE parent, std::filesystem::path const& path,
       FILE_ATTRIBUTE_NORMAL, share, disposition,
       options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr,
       0);
+
+  return status >= 0 ? DWORD{ERROR_SUCCESS} : ::RtlNtStatusToDosError(status);
+}
+
+DWORD try_create_hardlink(HANDLE source, HANDLE parent,
+                          std::filesystem::path const& path) {
+  auto const leaf = path.filename();
+  auto const& name = leaf.native();
+
+  if (name.size() > std::numeric_limits<USHORT>::max() / sizeof(wchar_t)) {
+    return ERROR_FILENAME_EXCED_RANGE;
+  }
+
+  // FILE_LINK_INFORMATION is defined in the WDK, not the user-mode SDK.
+  // Use the original information class, which predates FileLinkInformationEx.
+  struct file_link_information {
+    BOOLEAN replace_if_exists;
+    HANDLE root_directory;
+    ULONG file_name_length;
+    WCHAR file_name[1];
+  };
+  constexpr auto kFileLinkInformation = static_cast<FILE_INFORMATION_CLASS>(11);
+  constexpr auto kNameOffset = offsetof(file_link_information, file_name);
+  auto const name_bytes = name.size() * sizeof(wchar_t);
+  file_link_information info{};
+  info.root_directory = parent;
+  info.file_name_length = static_cast<ULONG>(name_bytes);
+
+  // The counted filename follows the header in the same buffer. Keep at least
+  // sizeof(info) bytes even for short names, and do not write past
+  // file_name[1].
+  std::vector<std::byte> buffer(
+      std::max(sizeof(info), kNameOffset + name_bytes));
+  std::memcpy(buffer.data(), &info, kNameOffset);
+  std::memcpy(buffer.data() + kNameOffset, name.data(), name_bytes);
+
+  IO_STATUS_BLOCK iosb{};
+  auto const status = ::NtSetInformationFile(source, &iosb, buffer.data(),
+                                             static_cast<ULONG>(buffer.size()),
+                                             kFileLinkInformation);
 
   return status >= 0 ? DWORD{ERROR_SUCCESS} : ::RtlNtStatusToDosError(status);
 }

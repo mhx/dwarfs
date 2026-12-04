@@ -45,6 +45,11 @@ DWORD try_open_relative(HANDLE parent, std::filesystem::path const& path,
                         DWORD access, DWORD share, open_mode mode,
                         HANDLE& handle);
 
+// Create a new hardlink to the opened source without replacing an existing
+// name. Both handles must remain valid for the duration of the call.
+DWORD try_create_hardlink(HANDLE source, HANDLE parent,
+                          std::filesystem::path const& path);
+
 } // namespace dwarfs::utility::internal::windows_file_ops
 
 #endif

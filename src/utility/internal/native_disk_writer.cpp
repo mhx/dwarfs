@@ -1056,22 +1056,21 @@ class disk_write_ops {
   void create_hardlink(fs::path const& path, fs::path const& target) {
     auto const parents = open_parents(path);
     auto const target_parents = open_parents(target);
-    auto const full = root_ / path;
-    auto const native = extended_path(full);
-    auto const native_target = extended_path(root_ / target);
+    auto const parent = parent_handle(parents);
+    auto const target_parent = parent_handle(target_parents);
 
-    // Keep creation and collision handling in the same namespace until
-    // CreateHardLinkW itself can be replaced by a handle-relative operation.
-    create_entry(nullptr, full, "CreateHardLinkW", [&] {
-      // Release the source handle before removing a conflicting alias, which
-      // might refer to the same file. The source handle denies delete sharing.
-      auto source = open_existing(nullptr, root_ / target, FILE_READ_ATTRIBUTES,
-                                  FILE_SHARE_READ | FILE_SHARE_WRITE);
+    create_entry(
+        parent, path, "NtSetInformationFile(FileLinkInformation)", [&] {
+          // Release the source handle before removing a conflicting alias,
+          // which might refer to the same file. The source handle denies
+          // delete sharing.
+          auto source =
+              open_existing(target_parent, target, FILE_READ_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE);
 
-      return ::CreateHardLinkW(native.c_str(), native_target.c_str(), nullptr)
-                 ? DWORD{ERROR_SUCCESS}
-                 : ::GetLastError();
-    });
+          return windows_file_ops::try_create_hardlink(source.get(), parent,
+                                                       path);
+        });
   }
 
   void create_symlink(disk_entry const& entry) {
