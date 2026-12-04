@@ -732,6 +732,14 @@ BENCHMARK_DEFINE_F(filesystem_walk, walk_data_order)
   }
 }
 
+BENCHMARK_DEFINE_F(filesystem_walk, entries_in_data_order)
+(::benchmark::State& state) {
+  for (auto _ : state) {
+    auto entries = fs->entries_in_data_order();
+    ::benchmark::DoNotOptimize(&entries);
+  }
+}
+
 BENCHMARK_DEFINE_F(filesystem_walk, walk_directories)
 (::benchmark::State& state) {
   for (auto _ : state) {
@@ -796,6 +804,8 @@ BENCHMARK_REGISTER_F(filesystem, seek512)->Apply(PackParamsNone);
 
 BENCHMARK_REGISTER_F(filesystem_walk, walk)->Unit(benchmark::kMillisecond);
 BENCHMARK_REGISTER_F(filesystem_walk, walk_data_order)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_REGISTER_F(filesystem_walk, entries_in_data_order)
     ->Unit(benchmark::kMillisecond);
 BENCHMARK_REGISTER_F(filesystem_walk, walk_directories)
     ->Unit(benchmark::kMillisecond);
