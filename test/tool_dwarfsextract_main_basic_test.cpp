@@ -292,6 +292,60 @@ TEST(dwarfsextract_test, injected_writer) {
   extractor.close();
 }
 
+TEST(dwarfsextract_test, unfiltered_progress) {
+  for (bool const symlinks : {false, true}) {
+    SCOPED_TRACE(fmt::format("symlinks={}", symlinks));
+
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    test_file_data sparse;
+    sparse.add_data(std::string(1024, 'x'));
+    sparse.add_hole(2048);
+    sparse.add_data(std::string(512, 'y'));
+    sparse.add_hole(1024);
+    auto const stat = t.os->add_file("/sparse", sparse, {.nlink = 2});
+    t.os->add("/alias", stat);
+    t.os->add_file("/other", "other");
+    t.os->add_file("/empty", "");
+    if (symlinks) {
+      t.os->add_symlink("/link", "sparse", {.ino = 600, .nlink = 2});
+      t.os->add_symlink("/link_alias", "sparse", {.ino = 600, .nlink = 2});
+    }
+
+    ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+    auto fs = t.fs_from_file("image.dwarfs");
+
+    utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+    auto mock = std::make_unique<recording_writer>();
+    auto* recorder = mock.get();
+    extractor.open_writer(std::move(mock));
+
+    for (auto const mode : {extraction::file_data_mode::data_extents_only,
+                            extraction::file_data_mode::logical_contents}) {
+      recorder->mode = mode;
+      uint64_t const file_bytes =
+          mode == extraction::file_data_mode::data_extents_only ? 1536 : 4608;
+
+      for (bool const disable_hardlinks : {false, true}) {
+        SCOPED_TRACE(fmt::format("file_bytes={}, disable_hardlinks={}",
+                                 file_bytes, disable_hardlinks));
+        utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
+                                                   .enable_progress = true,
+                                                   .disable_hardlinks =
+                                                       disable_hardlinks};
+        ASSERT_TRUE(extractor.extract(fs, opts));
+        auto const expected =
+            (disable_hardlinks ? 2 : 1) * (file_bytes + (symlinks ? 6 : 0)) + 5;
+        auto const pi = extractor.get_progress();
+        EXPECT_EQ(expected, pi.total_bytes);
+        EXPECT_EQ(expected, pi.extracted_bytes);
+      }
+    }
+
+    extractor.close();
+  }
+}
+
 class dwarfsextract_native_disk_writer_test
     : public ::testing::TestWithParam<size_t> {};
 

@@ -47,6 +47,7 @@
 #include <dwarfs/util.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
+#include <dwarfs/vfs_stat.h>
 
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 #include <dwarfs/utility/internal/libarchive_writer.h>
@@ -338,7 +339,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   // on macOS 13 due to clang not knowing how to hash std::filesystem::path.
   std::unordered_set<std::string> matched_dirs;
 
-  if (matcher || opts.enable_progress) {
+  if (matcher) {
     std::unordered_set<file_stat::ino_type> seen_hardlinks;
     uint64_t match_count{0};
     uint64_t data_size{0};
@@ -393,6 +394,21 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 
       LOG_VERBOSE << "found " << match_count << " matching files";
     }
+  } else if (opts.enable_progress) {
+    vfs_stat vfs;
+    fs.statvfs(&vfs);
+
+    bool const allocated = caps.data_mode == file_data_mode::data_extents_only;
+    auto data_size =
+        allocated ? vfs.total_allocated_fs_size : vfs.total_fs_size;
+
+    if (!caps.supports_hardlinks) {
+      data_size += allocated ? vfs.total_allocated_hardlink_size
+                             : vfs.total_hardlink_size;
+    }
+
+    std::lock_guard lock(progress_mx_);
+    bytes_total_ = data_size;
   }
 
   auto submit = [&](auto const& entry) {
