@@ -1428,7 +1428,7 @@ TEST_F(metadata_v2_walk_test, too_few_entries_in_data_order) {
   raw.directories()->at(0).first_entry() = 2;
   with_metadata(raw, [](metadata_v2 const& mv2) {
     EXPECT_THAT([&] { (void)mv2.entries_in_data_order(); },
-                throws_error("unexpected file/other index"));
+                throws_error("unexpected number of directories"));
   });
 }
 

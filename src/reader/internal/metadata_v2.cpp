@@ -2277,38 +2277,60 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
     auto tv = LOG_TIMED_VERBOSE;
 
     if (auto dep = meta_.dir_entries()) {
-      // 1. collect and partition non-files / files
+      // 1. collect and partition directories / other non-files / files
       entries.resize(dep->size());
 
-      // we use this first to build a mapping from self_index to inode number
-      std::vector<uint32_t> first_chunk_block(dep->size());
+      // Initially maps non-directory self_index to inode number. For regular
+      // files, the first data block is subsequently stored in the upper 32
+      // bits.
+      std::vector<uint64_t> sort_keys(dep->size());
+      auto const less_by_sort_key = [&sort_keys](auto const& a, auto const& b) {
+        return sort_keys[a.first] < sort_keys[b.first];
+      };
+
+      auto const dir_count = static_cast<size_t>(symlink_inode_offset_);
+      assert(dir_count <= entries.size());
+
+      auto const dirs_end = entries.begin() + dir_count;
       auto mid = entries.begin();
 
       {
         auto td = LOG_TIMED_DEBUG;
 
-        size_t other_ix = 0;
+        size_t dir_ix = 0;
+        size_t other_ix = dir_count;
         size_t file_ix = entries.size();
 
         walk_tree(LOG_PROXY_ARG_[&, de = *dep, beg = file_inode_offset_,
                                  end = dev_inode_offset_](
             uint32_t self_index, uint32_t parent_index) {
-          if (self_index >= de.size() || other_ix >= file_ix) {
+          if (self_index >= de.size() || other_ix > file_ix) {
             DWARFS_THROW(runtime_error,
                          "invalid directory traversal: too many entries");
           }
+
           int ino = de[self_index].inode_num();
           size_t index;
 
-          if (beg <= ino && ino < end) {
-            index = --file_ix;
-            first_chunk_block[self_index] = ino;
+          if (ino < symlink_inode_offset_) {
+            index = dir_ix++;
           } else {
-            index = other_ix++;
+            sort_keys[self_index] = ino;
+            if (beg <= ino && ino < end) {
+              index = --file_ix;
+            } else {
+              index = other_ix++;
+            }
           }
 
           entries[index] = {self_index, parent_index};
         });
+
+        if (dir_ix != dir_count) {
+          DWARFS_THROWF(runtime_error,
+                        "unexpected number of directories: {} != {}", dir_ix,
+                        dir_count);
+        }
 
         if (file_ix != other_ix) {
           DWARFS_THROWF(runtime_error, "unexpected file/other index: {} != {}",
@@ -2322,18 +2344,26 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
            << std::distance(mid, entries.end()) << " files)";
       }
 
-      // 2. order files by chunk block number
-      // 2a. build mapping inode -> first chunk block
+      // 2. group non-directory, non-file entries by inode number
+      {
+        auto td = LOG_TIMED_DEBUG;
+
+        std::stable_sort(dirs_end, mid, less_by_sort_key);
+
+        td << "sorted " << std::distance(dirs_end, mid)
+           << " non-directory, non-file entries";
+      }
+
+      // 3. order files by first data block, then by inode number
+      // 3a. add first data block to the regular-file sort keys
 
       {
         auto td = LOG_TIMED_DEBUG;
 
-        for (auto& fcb : first_chunk_block) {
-          int const ino = fcb;
+        for (auto& key : sort_keys) {
+          int const ino = static_cast<int>(key);
 
-          fcb = 0;
-
-          if (ino >= file_inode_offset_) {
+          if (ino >= file_inode_offset_ && ino < dev_inode_offset_) {
             std::error_code ec;
             auto cr = get_chunk_range(ino, ec);
 
@@ -2341,25 +2371,21 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
 
             for (auto const& chunk : cr) {
               if (chunk.is_data()) {
-                fcb = chunk.block();
+                key |= uint64_t{chunk.block()} << 32;
                 break;
               }
             }
           }
         }
 
-        td << "prepare first chunk block vector";
+        td << "prepare composite sort keys";
       }
 
-      // 2b. sort second partition accordingly
+      // 3b. sort file partition accordingly
       {
         auto td = LOG_TIMED_DEBUG;
 
-        std::stable_sort(mid, entries.end(),
-                         [&first_chunk_block](auto const& a, auto const& b) {
-                           return first_chunk_block[a.first] <
-                                  first_chunk_block[b.first];
-                         });
+        std::stable_sort(mid, entries.end(), less_by_sort_key);
 
         td << "final sort of " << std::distance(mid, entries.end())
            << " file entries";
