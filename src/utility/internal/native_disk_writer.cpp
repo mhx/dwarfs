@@ -952,12 +952,12 @@ class disk_write_ops {
       {
         auto existing = open_existing(parent, path, FILE_READ_ATTRIBUTES,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE);
-        auto const attrs = entry_attributes(existing, path);
-        if (is_safe_directory(attrs)) {
+        auto const info = entry_attribute_info(existing, path);
+        if (is_safe_directory(info)) {
           return;
         }
         if (err == ERROR_ACCESS_DENIED &&
-            !(attrs &
+            !(info.FileAttributes &
               (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY))) {
           fail("NtCreateFile(directory)", path, err);
         }
@@ -1003,8 +1003,11 @@ class disk_write_ops {
           fail("FSCTL_SET_SPARSE", path, err);
         }
 
-        LOG_WARN << "destination filesystem does not support sparse files: "
-                 << path_to_utf8_string_sanitized(path);
+        if (!warned_sparse_unsupported_.exchange(true,
+                                                 std::memory_order_relaxed)) {
+          LOG_WARN << "destination filesystem does not support sparse files: "
+                   << path_to_utf8_string_sanitized(path);
+        }
       }
     }
 
@@ -1073,7 +1076,6 @@ class disk_write_ops {
   }
 
   void create_symlink(disk_entry const& entry) {
-    auto const parents = open_parents(entry.path);
     auto const full = root_ / entry.path;
     auto const& target = entry.symlink_target.value();
 
@@ -1098,6 +1100,8 @@ class disk_write_ops {
                       : 0;
 
     constexpr DWORD kAllowUnprivilegedCreate = 0x2;
+
+    auto const parents = open_parents(entry.path, true);
 
     create_entry(nullptr, full, "CreateSymbolicLinkW", [&] {
       auto rv = ::CreateSymbolicLinkW(native.c_str(), linkpath.c_str(),
@@ -1148,10 +1152,9 @@ class disk_write_ops {
   }
 
   void finish_directory(disk_entry const& entry) {
-    auto const parents = open_parents_uncached(entry.path);
-    auto dir = open_directory(parents.empty() ? root_handles_.back().get()
-                                              : parents.back().get(),
-                              entry.path, FILE_WRITE_ATTRIBUTES);
+    auto const parents = open_parents(entry.path);
+    auto dir = open_directory(parent_handle(parents), entry.path,
+                              FILE_WRITE_ATTRIBUTES);
 
     set_file_metadata(dir, entry);
   }
@@ -1198,25 +1201,26 @@ class disk_write_ops {
     return dir;
   }
 
-  static DWORD
-  entry_attributes(native_handle const& entry, fs::path const& path) {
+  static FILE_ATTRIBUTE_TAG_INFO
+  entry_attribute_info(native_handle const& entry, fs::path const& path) {
     FILE_ATTRIBUTE_TAG_INFO info{};
 
     if (!::GetFileInformationByHandleEx(entry.get(), FileAttributeTagInfo,
                                         &info, sizeof(info))) {
       fail("GetFileInformationByHandleEx", path);
     }
-    return info.FileAttributes;
+    return info;
   }
 
-  static bool is_safe_directory(DWORD attrs) {
-    return (attrs & FILE_ATTRIBUTE_DIRECTORY) &&
-           !(attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+  static bool is_safe_directory(FILE_ATTRIBUTE_TAG_INFO const& info) {
+    return (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+           (!(info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !IsReparseTagNameSurrogate(info.ReparseTag));
   }
 
   static void
   validate_directory(native_handle const& dir, fs::path const& path) {
-    if (!is_safe_directory(entry_attributes(dir, path))) {
+    if (!is_safe_directory(entry_attribute_info(dir, path))) {
       fail("unsafe extraction directory", path, ERROR_DIRECTORY);
     }
   }
@@ -1282,7 +1286,12 @@ class disk_write_ops {
 
   void cache_directory_chain(fs::path const& path,
                              directory_chain_ptr const& chain) {
-    if (chain->size() > kMaxCachedDirectoryRefs) {
+    std::lock_guard lock(directory_cache_mx_);
+
+    // Another worker may have populated the cache while we were opening
+    // directories. Do not replace its chain or count its references twice.
+    if (!cache_enabled_ || chain->size() > kMaxCachedDirectoryRefs ||
+        directory_cache_.find(path.native()) != directory_cache_.end()) {
       return;
     }
 
@@ -1303,38 +1312,43 @@ class disk_write_ops {
     cached_directory_refs_ = 0;
   }
 
-  parent_handles open_parents(fs::path const& path) {
-    std::unique_lock lock(directory_cache_mx_);
-
-    if (!cache_enabled_) {
-      lock.unlock();
-      return {{}, open_parents_uncached(path)};
+  parent_handles
+  open_parents(fs::path const& path, bool validate_ancestors = false) {
+    auto const parent_path = path.parent_path();
+    if (parent_path.empty()) {
+      return {};
     }
 
     std::vector<fs::path> missing;
     directory_chain_ptr chain;
 
-    for (auto dir = path.parent_path(); !dir.empty(); dir = dir.parent_path()) {
-      auto const it = directory_cache_.find(dir.native());
+    {
+      std::unique_lock lock(directory_cache_mx_);
 
-      if (it != directory_cache_.end()) {
-        chain = it->second;
-        break;
+      if (!cache_enabled_) {
+        lock.unlock();
+        return {{}, open_parents_uncached(path)};
       }
 
-      missing.push_back(dir);
-    }
+      for (auto dir = parent_path; !dir.empty(); dir = dir.parent_path()) {
+        auto const it = directory_cache_.find(dir.native());
 
-    // On a cache hit, the shared chain keeps the handles alive even if another
-    // worker evicts the entry. Validate without holding the lock.
-    if (missing.empty()) {
-      lock.unlock();
+        if (it != directory_cache_.end()) {
+          chain = it->second;
+          break;
+        }
+
+        missing.push_back(dir);
+      }
     }
 
     if (chain) {
-      // A pinned directory cannot normally be renamed or replaced, but its
-      // reparse tag can still change in place. Do not cache this check.
-      for (auto const& dir : *chain) {
+      if (validate_ancestors) {
+        for (auto const& dir : *chain) {
+          validate_directory(dir->handle, dir->path);
+        }
+      } else {
+        auto const& dir = chain->back();
         validate_directory(dir->handle, dir->path);
       }
     }
@@ -1343,7 +1357,12 @@ class disk_write_ops {
       return {std::move(chain), {}};
     }
 
-    auto dirs = chain ? *chain : directory_chain{};
+    // Build the missing suffix without holding the cache lock.
+    directory_chain dirs;
+    dirs.reserve((chain ? chain->size() : 0) + missing.size());
+    if (chain) {
+      dirs.insert(dirs.end(), chain->begin(), chain->end());
+    }
 
     for (auto const& dir : std::views::reverse(missing)) {
       auto full = root_ / dir;
@@ -1356,18 +1375,20 @@ class disk_write_ops {
         // cannot be pinned.
         LOG_DEBUG << "directory cache disabled: cannot pin "
                   << path_to_utf8_string_sanitized(full);
-        cache_enabled_ = false;
-        clear_directory_cache_locked();
-        lock.unlock();
+        {
+          std::lock_guard lock(directory_cache_mx_);
+          cache_enabled_ = false;
+          clear_directory_cache_locked();
+        }
         return {{}, open_parents_uncached(path)};
       }
 
       dirs.push_back(std::make_shared<pinned_directory const>(
           pinned_directory{std::move(full), std::move(*handle)}));
-      chain = std::make_shared<directory_chain const>(dirs);
-      cache_directory_chain(dir, chain);
     }
 
+    chain = std::make_shared<directory_chain const>(std::move(dirs));
+    cache_directory_chain(parent_path, chain);
     return {std::move(chain), {}};
   }
 
@@ -1383,7 +1404,7 @@ class disk_write_ops {
                               FILE_SHARE_DELETE,
                           handle) == ERROR_SUCCESS) {
       native_handle entry(handle);
-      return entry_attributes(entry, path);
+      return entry_attribute_info(entry, path).FileAttributes;
     }
 
     return INVALID_FILE_ATTRIBUTES;
@@ -1550,6 +1571,7 @@ class disk_write_ops {
   std::vector<native_handle> root_handles_;
   std::mutex directory_cache_mx_;
   bool cache_enabled_{true};
+  std::atomic<bool> warned_sparse_unsupported_{false};
   size_t cached_directory_refs_{0};
   dwarfs::internal::lru_cache<fs::path::string_type, directory_chain_ptr>
       directory_cache_{kMaxCachedPaths};
@@ -1699,8 +1721,6 @@ class native_disk_writer final : public filesystem_writer {
     check_worker_error();
     workers_.reset();
 
-    ops_->clear_directory_cache();
-
     // Restore directory metadata in reverse creation order.
     while (directories_written_ > 0) {
       finish_next_directory();
@@ -1740,6 +1760,11 @@ class native_disk_writer final : public filesystem_writer {
           // abort() must not throw
         }
       }
+    }
+
+    // Directory replay may have populated the cache again.
+    if (ops_) {
+      ops_->clear_directory_cache();
     }
 
     directory_source_ = {};

@@ -475,6 +475,15 @@ TEST_P(native_disk_writer_test, directory_replay) {
 
     EXPECT_FALSE(fs::exists(destination_.path() / untouched.path));
     EXPECT_FALSE(fs::exists(destination_.path() / missing_parent.path));
+
+#ifdef _WIN32
+    // Directory replay can populate the cache on both finish and abort.
+    // Neither operation may leave a cached handle pinning a directory.
+    auto const dir = destination_.path() / directory.path;
+    auto const renamed = destination_.path() / "renamed";
+    fs::rename(dir, renamed);
+    fs::rename(renamed, dir);
+#endif
   }
 }
 
@@ -664,9 +673,14 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
     GTEST_SKIP() << "directory symlinks unavailable: " << ec.message();
   }
 
-  // Reject symlinks in both the final and intermediate parent components.
+  // Reject symlinks in both the final and intermediate parent components,
+  // including when creating a symlink.
+  auto link =
+      make_entry("dir/link/sub/symlink", 4, posix_file_type::symlink | 0777, 4);
+  link.symlink_target = "file";
+  link.symlink_type = symlink_target_type::file;
   auto const entries = {add_file("dir/link/file", 1, "inside"),
-                        add_file("dir/link/sub/file", 2, "inside")};
+                        add_file("dir/link/sub/file", 2, "inside"), link};
 
   for (auto const& entry : entries) {
     SCOPED_TRACE(entry.path);
@@ -677,6 +691,8 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
     abort();
     EXPECT_EQ("outside", dwarfs::read_file(outside.path() / "file"));
     EXPECT_EQ("outside", dwarfs::read_file(outside.path() / "sub" / "file"));
+    EXPECT_FALSE(
+        fs::exists(fs::symlink_status(outside.path() / "sub" / "symlink")));
     EXPECT_TRUE(fs::is_symlink(dir / "link"));
   }
 
@@ -875,6 +891,41 @@ TEST_P(native_disk_writer_test, replace_open_file) {
   EXPECT_EQ("before", std::string(buf, bytes_read));
 }
 #endif
+
+TEST_P(native_disk_writer_test, symlink_in_cached_directory) {
+  auto const root = destination_.path();
+  std::error_code ec;
+  fs::create_symlink("missing", root / "probe", ec);
+
+  if (ec) {
+    GTEST_SKIP() << "file symlinks unavailable: " << ec.message();
+  }
+
+  fs::remove(root / "probe");
+
+  auto const entry = add_file("dir/sub/file", 4, "inside");
+  auto link = make_entry("dir/sub/link", 5, posix_file_type::symlink | 0777, 4);
+  link.symlink_target = "file";
+  link.symlink_type = symlink_target_type::file;
+
+  for (int i = 0; i < 2; ++i) {
+    begin();
+    // Creating the third directory populates the cache for dir/sub before
+    // either of the non-directory entries is submitted.
+    submit_directories(
+        {make_entry("dir", 1, posix_file_type::directory | 0755),
+         make_entry("dir/sub", 2, posix_file_type::directory | 0755),
+         make_entry("dir/sub/child", 3, posix_file_type::directory | 0755)});
+    writer_->submit(entry);
+    writer_->submit(link);
+    ASSERT_TRUE(finish());
+
+    auto const path = root / "dir" / "sub" / "link";
+    EXPECT_TRUE(fs::is_symlink(path));
+    EXPECT_EQ(fs::path("file"), fs::read_symlink(path));
+    EXPECT_EQ("inside", dwarfs::read_file(path));
+  }
+}
 
 TEST_P(native_disk_writer_test, directory_cache_eviction) {
   // More distinct parents than the Windows directory cache can hold.
