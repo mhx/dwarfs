@@ -31,6 +31,7 @@
 #include <filesystem>
 #include <map>
 #include <random>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1286,6 +1287,96 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
         "foo/1/2/3/4/5/6/7/8/9",
     };
     EXPECT_EQ(expected_dirs, dirs);
+  }
+
+  {
+    // Filtering data order must keep only selected names and their ancestors,
+    // without changing either directory order or data order.
+    std::set<std::string> const wanted{"bench.sh", "foo/1/2/3/x",
+                                       "foo/1/2/3/4/5/6/7/8/9/j"};
+    std::set<std::string> kept = wanted;
+
+    for (auto const& path : wanted) {
+      auto entry = fs.find(path);
+      ASSERT_TRUE(entry) << path;
+      while (auto parent = entry->parent()) {
+        kept.insert(parent->unix_path());
+        entry = *parent;
+      }
+    }
+
+    std::vector<std::string> expected;
+    std::vector<std::string> all;
+    std::set<std::string> all_kept;
+    size_t non_dirs = 0;
+
+    for (auto const& entry : fs.entries_in_data_order()) {
+      auto path = entry.unix_path();
+      if (kept.contains(path)) {
+        expected.push_back(path);
+      }
+      if (!entry.inode().is_directory()) {
+        ++non_dirs;
+        all_kept.insert(path);
+        for (auto parent = entry.parent(); parent; parent = parent->parent()) {
+          all_kept.insert(parent->unix_path());
+        }
+      }
+      all.push_back(std::move(path));
+    }
+
+    std::erase_if(all,
+                  [&](auto const& path) { return !all_kept.contains(path); });
+
+    ASSERT_EQ(kept.size(), expected.size());
+
+    size_t calls = 0;
+    auto selected = fs.entries_in_data_order();
+    selected.filter([&](auto const& entry) {
+      EXPECT_FALSE(entry.inode().is_directory());
+      ++calls;
+      return wanted.contains(entry.unix_path());
+    });
+    EXPECT_EQ(non_dirs, calls);
+
+    std::vector<std::string> paths;
+    for (auto const& entry : selected) {
+      paths.push_back(entry.unix_path());
+    }
+    EXPECT_EQ(expected, paths);
+
+    // Filtering again only visits the remaining non-directories, and can
+    // discard more ancestors without changing their order.
+    calls = 0;
+    selected.filter([&](auto const& entry) {
+      ++calls;
+      return entry.unix_path() == "bench.sh";
+    });
+    EXPECT_EQ(wanted.size(), calls);
+    ASSERT_EQ(2, selected.size());
+    EXPECT_TRUE(selected.at(0).is_root());
+    EXPECT_EQ("bench.sh", selected.at(1).unix_path());
+    selected.filter([](auto const&) { return false; });
+    EXPECT_EQ(0, selected.size());
+    selected.filter([](auto const&) { return true; });
+    EXPECT_EQ(0, selected.size());
+
+    auto all_entries = fs.entries_in_data_order();
+    all_entries.filter([](auto const&) { return true; });
+    paths.clear();
+    for (auto const& entry : all_entries) {
+      paths.push_back(entry.unix_path());
+    }
+    EXPECT_EQ(all, paths);
+    all_entries.filter([](auto const&) { return false; });
+    EXPECT_EQ(0, all_entries.size());
+
+    auto failing = fs.entries_in_data_order();
+    EXPECT_THROW(failing.filter([](auto const&) -> bool {
+      throw std::runtime_error("filter failed");
+    }),
+                 std::runtime_error);
+    EXPECT_EQ(0, failing.size());
   }
 }
 

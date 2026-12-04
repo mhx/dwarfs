@@ -33,7 +33,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <unordered_set>
 #include <utility>
 
 #include <dwarfs/config.h>
@@ -320,9 +319,6 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   auto directories = fs.directory_entries();
   // Hardlink jobs can refer to this range until all workers have joined.
   std::optional<reader::dir_entry_view_iterable> entries;
-  // Don't use an unordered_set<std::filesystem::path> here, this will break
-  // on macOS 13 due to clang not knowing how to hash std::filesystem::path.
-  std::unordered_set<std::string> matched_dirs;
   bool finished = false;
   scope_exit cleanup([&] {
     if (!finished) {
@@ -338,66 +334,70 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   auto const caps = writer_->begin(source, opts, std::move(report));
 
   // Asynchronously prepare walking all entries in data order
-  std::packaged_task prepare_entries(
-      [&fs] { return fs.entries_in_data_order(); });
+  std::packaged_task prepare_entries([&fs, matcher] {
+    auto entries = fs.entries_in_data_order();
+    if (matcher) {
+      entries.filter([matcher](auto const& entry) {
+        return matcher->match(entry.unix_path());
+      });
+    }
+    return entries;
+  });
   auto ordered_entries = prepare_entries.get_future();
   compat::jthread prepare_thread(std::move(prepare_entries));
 
+  size_t dir_count = directories.size();
+
   if (matcher) {
-    std::unordered_set<file_stat::ino_type> seen_hardlinks;
-    uint64_t match_count{0};
-    uint64_t data_size{0};
+    // The ordered range contains only matching entries and their ancestors.
+    entries.emplace(ordered_entries.get());
+    dir_count = 0;
 
-    // Collect all directories that contain matching files to make sure
-    // we descend into them during the extraction walk below.
-    fs.walk([&](auto entry) {
-      auto inode = entry.inode();
-
-      if (inode.is_directory() ||
-          (matcher && !matcher->match(entry.unix_path()))) {
-        return;
-      }
-
-      ++match_count;
-
-      if (opts.enable_progress && !skip_entry(inode.type(), opts) &&
-          (inode.is_regular_file() || inode.is_symlink())) {
-        auto const stat = fs.getattr(inode);
-        if (!caps.supports_hardlinks || stat.nlink() == 1 ||
-            seen_hardlinks.insert(stat.ino()).second) {
-          bool const allocated =
-              inode.is_regular_file() &&
-              caps.data_mode == file_data_mode::data_extents_only;
-          data_size += allocated ? stat.allocated_size() : stat.size();
-        }
-      }
-
-      if (matcher) {
-        while (auto parent = entry.parent()) {
-          if (!matched_dirs.insert(parent->unix_path()).second) {
-            break;
-          }
-          entry = *parent;
-        }
-      }
-    });
+    while (dir_count < entries->size() &&
+           entries->at(dir_count).inode().is_directory()) {
+      ++dir_count;
+    }
 
     if (opts.enable_progress) {
+      uint64_t data_size{0};
+      std::optional<uint32_t> counted_hardlink_inode;
+
+      for (size_t i = dir_count; i < entries->size(); ++i) {
+        auto const inode = entries->at(i).inode();
+
+        if (inode.is_regular_file() || inode.is_symlink()) {
+          auto const ino = inode.inode_num();
+
+          if (!caps.supports_hardlinks || counted_hardlink_inode != ino) {
+            auto const stat = fs.getattr(inode);
+            bool const allocated =
+                inode.is_regular_file() &&
+                caps.data_mode == file_data_mode::data_extents_only;
+
+            data_size += allocated ? stat.allocated_size() : stat.size();
+
+            if (caps.supports_hardlinks && stat.nlink() > 1) {
+              counted_hardlink_inode = ino;
+            }
+          }
+        }
+      }
+
       std::lock_guard lock(progress_mx_);
       bytes_total_ = data_size;
     }
 
-    if (matcher) {
-      if (match_count == 0) {
-        LOG_WARN << "no matching files found";
-        writer_->submit_directories(0, {});
-        auto const success = writer_->finish();
-        finished = true;
-        return success;
-      }
+    auto const match_count = entries->size() - dir_count;
 
-      LOG_VERBOSE << "found " << match_count << " matching files";
+    if (match_count == 0) {
+      LOG_WARN << "no matching files found";
+      writer_->submit_directories(0, {});
+      auto const success = writer_->finish();
+      finished = true;
+      return success;
     }
+
+    LOG_VERBOSE << "found " << match_count << " matching files";
   } else if (opts.enable_progress) {
     vfs_stat vfs;
     fs.statvfs(&vfs);
@@ -416,24 +416,22 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   }
 
   writer_->submit_directories(
-      directories.size(), [&](size_t index) -> std::optional<filesystem_entry> {
-        auto const entry = directories.at(index);
+      dir_count, [&](size_t index) -> std::optional<filesystem_entry> {
+        auto const entry = matcher ? entries->at(index) : directories.at(index);
         if (entry.is_root()) {
           return std::nullopt;
         }
-        auto path = entry.unix_path();
-        if (matcher && !matched_dirs.contains(path)) {
-          return std::nullopt;
-        }
-        return filesystem_entry{.path = std::move(path),
+        return filesystem_entry{.path = entry.unix_path(),
                                 .stat = fs.getattr(entry.inode())};
       });
 
-  entries.emplace(ordered_entries.get());
+  if (!entries) {
+    entries.emplace(ordered_entries.get());
+  }
 
   auto const count = entries->size();
 
-  for (size_t i = 0; i < count; ++i) {
+  for (size_t i = matcher ? dir_count : 0; i < count; ++i) {
     auto const entry = entries->at(i);
     auto inode = entry.inode();
 
@@ -441,13 +439,8 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
       continue;
     }
 
-    auto path = entry.unix_path();
-
-    if (matcher && !matcher->match(path)) {
-      continue;
-    }
-
-    filesystem_entry output{.path = std::move(path), .stat = fs.getattr(inode)};
+    filesystem_entry output{.path = entry.unix_path(),
+                            .stat = fs.getattr(inode)};
 
     if (inode.is_symlink()) {
       std::error_code ec;
@@ -467,8 +460,8 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 #endif
     }
 
-    // Data order groups all names of an inode together. The first selected
-    // name is the primary, remaining selected names are produced lazily.
+    // Data order groups all selected names of an inode together. The first
+    // name is the primary, remaining names are produced lazily.
     filesystem_writer::hardlink_source aliases;
 
     if (caps.supports_hardlinks && output.stat.nlink() > 1) {
@@ -481,16 +474,11 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
       }
 
       if (first != end) {
-        aliases = [range = &*entries, matcher, index = first,
+        aliases = [range = &*entries, index = first,
                    end]() mutable -> std::optional<std::string> {
-          while (index < end) {
-            auto path = range->at(index++).unix_path();
-
-            if (!matcher || matcher->match(path)) {
-              return path;
-            }
+          if (index < end) {
+            return range->at(index++).unix_path();
           }
-
           return std::nullopt;
         };
 

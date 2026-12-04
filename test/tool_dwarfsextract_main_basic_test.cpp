@@ -305,7 +305,7 @@ TEST(dwarfsextract_test, injected_writer) {
   extractor.close();
 }
 
-TEST(dwarfsextract_test, unfiltered_progress) {
+TEST(dwarfsextract_test, progress_totals) {
   for (bool const symlinks : {false, true}) {
     SCOPED_TRACE(fmt::format("symlinks={}", symlinks));
 
@@ -342,16 +342,24 @@ TEST(dwarfsextract_test, unfiltered_progress) {
       for (bool const disable_hardlinks : {false, true}) {
         SCOPED_TRACE(fmt::format("file_bytes={}, disable_hardlinks={}",
                                  file_bytes, disable_hardlinks));
+
         utility::filesystem_extractor_options opts{.max_queued_bytes = 127,
                                                    .enable_progress = true,
                                                    .disable_hardlinks =
                                                        disable_hardlinks};
-        ASSERT_TRUE(extractor.extract(fs, opts));
+
         auto const expected =
             (disable_hardlinks ? 2 : 1) * (file_bytes + (symlinks ? 6 : 0)) + 5;
-        auto const pi = extractor.get_progress();
-        EXPECT_EQ(expected, pi.total_bytes);
-        EXPECT_EQ(expected, pi.extracted_bytes);
+        glob_matcher matcher{"*"};
+
+        for (bool const matched : {false, true}) {
+          SCOPED_TRACE(matched ? "matched" : "unfiltered");
+          ASSERT_TRUE(
+              extractor.extract(fs, matched ? &matcher : nullptr, opts));
+          auto const pi = extractor.get_progress();
+          EXPECT_EQ(expected, pi.total_bytes);
+          EXPECT_EQ(expected, pi.extracted_bytes);
+        }
       }
     }
 

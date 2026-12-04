@@ -195,4 +195,10 @@ dir_entry_view dir_entry_view_iterable::at(size_t index) const {
   return range_->at(index);
 }
 
+void dir_entry_view_iterable::filter(filter_type const& predicate) {
+  if (predicate) {
+    range_->filter(predicate);
+  }
+}
+
 } // namespace dwarfs::reader
