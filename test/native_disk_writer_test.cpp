@@ -501,18 +501,23 @@ TEST_P(native_disk_writer_test, invalid_root) {
 }
 
 TEST_P(native_disk_writer_test, invalid_path) {
-  std::vector<std::string> paths{"",
-                                 ".",
-                                 "..",
-                                 "/absolute",
-                                 "dir/../file",
-                                 "dir/./file",
-                                 "dir/",
-                                 std::string{"embedded\0nul", 12}};
+  std::vector<std::string> paths{
+      "",          ".",           "..",
+      "/absolute", "dir/../file", "dir/./file",
+      "dir//file", "dir/",        std::string{"embedded\0nul", 12},
+  };
 #ifdef _WIN32
   paths.insert(paths.end(),
-               {"C:relative", "C:/absolute", "//host/share/file",
-                "invalid?name", "trailing.", "trailing ", "control\x01"});
+               {
+                   "C:relative",  "C:/absolute",     "//host/share/file",
+                   "dir\\file",   "dir\\..\\file",   "\\absolute",
+                   "dir/\\file",  "invalid?name",    "Foo::Bar.3pm",
+                   "trailing.",   "trailing ",       "control\x01",
+                   "CON",         "con.txt",         "dir/PrN.log",
+                   "AUX",         "NUL .txt",        "COM1",
+                   "lPt9.txt",    "COM\xc2\xb9.txt", "LPT\xc2\xb2",
+                   "LPT\xc2\xb3", "CONIN$",          "CONOUT$.txt",
+               });
 #endif
 
   for (auto const& path : paths) {
@@ -527,6 +532,63 @@ TEST_P(native_disk_writer_test, invalid_path) {
     EXPECT_TRUE(source_.prepared.empty());
     EXPECT_TRUE(fs::is_empty(destination_.path()));
   }
+}
+
+TEST_P(native_disk_writer_test, valid_path_components) {
+  std::vector<std::string> names{"file",    ".hidden", "a b",      "a..b",
+                                 "console", "COM10",   "LPT1x.txt"};
+#ifndef _WIN32
+  names.insert(names.end(), {"a\\b", "Foo::Bar.3pm", "a?b", "CON", "file."});
+#endif
+
+  begin();
+  submit_directories({make_entry("dir", 1, posix_file_type::directory | 0755)});
+  for (size_t i = 0; i < names.size(); ++i) {
+    writer_->submit(add_file("dir/" + names[i], i + 2, "inside"));
+  }
+  ASSERT_TRUE(finish());
+
+  for (auto const& name : names) {
+    EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "dir" / name));
+  }
+}
+
+TEST_P(native_disk_writer_test, invalid_directory_path) {
+  auto const dir = make_entry("dir", 1, posix_file_type::directory | 0755);
+  auto const invalid =
+      make_entry("dir//nested", 2, posix_file_type::directory | 0755);
+  begin();
+  EXPECT_THAT([&] { submit_directories({dir, invalid}); },
+              ::testing::ThrowsMessage<fs::filesystem_error>(
+                  ::testing::HasSubstr("invalid extraction path")));
+  abort();
+  EXPECT_FALSE(fs::exists(destination_.path() / "dir" / "nested"));
+}
+
+TEST_P(native_disk_writer_test, invalid_hardlink_path) {
+  auto const dir = make_entry("dir", 1, posix_file_type::directory | 0755);
+  auto const primary =
+      make_entry("primary", 2, posix_file_type::regular | 0644, 0, 2);
+
+  begin();
+  submit_directories({dir});
+  writer_->submit(primary,
+                  [done = false]() mutable -> std::optional<std::string> {
+                    if (std::exchange(done, true)) {
+                      return std::nullopt;
+                    }
+#ifdef _WIN32
+                    return "dir\\alias";
+#else
+                    return "dir//alias";
+#endif
+                  });
+  EXPECT_THAT([&] { finish(); },
+              ::testing::ThrowsMessage<fs::filesystem_error>(
+                  ::testing::HasSubstr("invalid extraction path")));
+  abort();
+  EXPECT_TRUE(fs::exists(destination_.path() / "primary"));
+  EXPECT_FALSE(fs::exists(destination_.path() / "dir" / "alias"));
 }
 
 TEST_P(native_disk_writer_test, invalid_file_data_range) {

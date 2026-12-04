@@ -1384,6 +1384,19 @@ TEST_F(metadata_v2_walk_test, valid_tree) {
   });
 }
 
+TEST_F(metadata_v2_walk_test, unix_path_preserves_backslash) {
+  auto raw = make_metadata();
+  raw.names()->at(0) = "a\\b";
+
+  with_metadata(raw, [](metadata_v2 const& mv2) {
+    mv2.walk([](auto const& entry) {
+      if (!entry.is_root()) {
+        EXPECT_EQ("a\\b", entry.unix_path());
+      }
+    });
+  });
+}
+
 TEST_F(metadata_v2_walk_test, cyclic_directory) {
   auto raw = make_metadata();
   raw.dir_entries()->at(1).inode_num() = 0;

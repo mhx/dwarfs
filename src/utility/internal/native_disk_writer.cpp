@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -87,33 +88,71 @@ struct disk_entry {
   symlink_target_type symlink_type;
 };
 
-void validate_path(fs::path const& path) {
-  auto invalid = [&] {
-    throw fs::filesystem_error(
-        "invalid extraction path", path,
-        std::make_error_code(std::errc::invalid_argument));
-  };
+[[noreturn]] void invalid_path(std::string const& path) {
+  throw fs::filesystem_error("invalid extraction path: " + path,
+                             std::make_error_code(std::errc::invalid_argument));
+}
 
-  if (path.empty() || path.has_root_path()) {
-    invalid();
+#ifdef _WIN32
+bool is_reserved_windows_name(std::string_view name) {
+  auto stem = name.substr(0, name.find('.'));
+  while (stem.ends_with(' ')) {
+    stem.remove_suffix(1);
   }
 
-  for (auto const& component : path) {
-    auto const& name = component.native();
+  auto const equal = [](std::string_view a, std::string_view b) {
+    return std::ranges::equal(a, b, [](char lhs, char rhs) {
+      return (lhs >= 'a' && lhs <= 'z' ? lhs - 'a' + 'A' : lhs) == rhs;
+    });
+  };
 
-    if (name.empty() || component == "." || component == ".." ||
-        name.find(fs::path::value_type{}) != fs::path::string_type::npos) {
-      invalid();
+  if (equal(stem, "CON") || equal(stem, "PRN") || equal(stem, "AUX") ||
+      equal(stem, "NUL") || equal(stem, "CONIN$") || equal(stem, "CONOUT$")) {
+    return true;
+  }
+
+  if (stem.size() > 3 &&
+      (equal(stem.substr(0, 3), "COM") || equal(stem.substr(0, 3), "LPT"))) {
+    auto const suffix = stem.substr(3);
+    // Windows also treats COM¹, LPT², etc. as reserved names...
+    return (suffix.size() == 1 && suffix[0] >= '1' && suffix[0] <= '9') ||
+           suffix == "\xc2\xb9" || suffix == "\xc2\xb2" || suffix == "\xc2\xb3";
+  }
+
+  return false;
+}
+#endif
+
+// Entry paths are always UTF-8 with '/' separators.
+void validate_path(std::string const& path) {
+  if (path.contains('\0')) {
+    invalid_path(path);
+  }
+
+  std::string_view remaining(path);
+
+  for (;;) {
+    auto const sep = remaining.find('/');
+    auto const name = remaining.substr(0, sep);
+
+    if (name.empty() || name == "." || name == "..") {
+      invalid_path(path);
     }
 
 #ifdef _WIN32
-    if (name.find_first_of(L"<>:\"|?*") != std::wstring::npos ||
-        name.back() == L'.' || name.back() == L' ' ||
-        !is_well_formed_utf16_path(component) ||
-        std::ranges::any_of(name, [](wchar_t c) { return c < 32; })) {
-      invalid();
+    if (name.find_first_of("\\<>:\"|?*") != std::string_view::npos ||
+        name.back() == '.' || name.back() == ' ' ||
+        std::ranges::any_of(name, [](unsigned char c) { return c < 32; }) ||
+        is_reserved_windows_name(name)) {
+      invalid_path(path);
     }
 #endif
+
+    if (sep == std::string_view::npos) {
+      break;
+    }
+
+    remaining.remove_prefix(sep + 1);
   }
 }
 
@@ -1594,9 +1633,14 @@ class native_disk_writer final : public filesystem_writer {
 
  private:
   static fs::path make_disk_path(std::string const& input) {
+    validate_path(input);
     fs::path path(string_to_u8string(input));
+#ifdef _WIN32
+    if (!is_well_formed_utf16_path(path)) {
+      invalid_path(input);
+    }
     path.make_preferred();
-    validate_path(path);
+#endif
     return path;
   }
 
