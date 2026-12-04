@@ -963,6 +963,8 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
   EXPECT_EQ(1, vfsbuf.bsize);
   EXPECT_EQ(1, vfsbuf.frsize);
   EXPECT_EQ(expected_blocks, vfsbuf.blocks);
+  EXPECT_EQ(vfsbuf.total_fs_size, vfsbuf.total_allocated_fs_size);
+  EXPECT_EQ(vfsbuf.total_hardlink_size, vfsbuf.total_allocated_hardlink_size);
   EXPECT_EQ(33 + 3 * has_devices, vfsbuf.files);
   EXPECT_TRUE(vfsbuf.readonly);
   EXPECT_GT(vfsbuf.namemax, 0);

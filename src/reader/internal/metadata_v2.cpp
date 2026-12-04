@@ -1537,7 +1537,8 @@ void metadata_v2_data::statvfs(vfs_stat* stbuf) const {
     stbuf->total_allocated_hardlink_size = *thls;
   } else if (nlinks_.has_value()) {
     stbuf->total_allocated_hardlink_size =
-        nlinks_->total_allocated_hardlink_size.value_or(0);
+        nlinks_->total_allocated_hardlink_size.value_or(
+            stbuf->total_hardlink_size);
   } else {
     stbuf->total_allocated_hardlink_size = stbuf->total_hardlink_size;
   }
