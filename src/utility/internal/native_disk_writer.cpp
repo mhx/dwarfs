@@ -59,6 +59,11 @@
 #define DWARFS_HAVE_OPENAT2
 #endif
 #endif
+
+#if defined(DWARFS_HAVE_OPENAT2) ||                                            \
+    (defined(__APPLE__) && defined(O_NOFOLLOW_ANY))
+#define DWARFS_HAVE_OPEN_BENEATH
+#endif
 #endif
 
 #include <dwarfs/logger.h>
@@ -235,6 +240,23 @@ class native_handle {
   int fd_{-1};
 };
 
+// Own a nested directory descriptor, or borrow the extraction root.
+class parent_handle {
+ public:
+  explicit parent_handle(int fd)
+      : fd_{fd} {}
+
+  explicit parent_handle(native_handle dir)
+      : dir_{std::move(dir)}
+      , fd_{dir_.get()} {}
+
+  int get() const { return fd_; }
+
+ private:
+  native_handle dir_;
+  int fd_;
+};
+
 // All image paths are resolved relative to an open directory.
 class disk_write_ops {
  public:
@@ -267,9 +289,8 @@ class disk_write_ops {
   void clear_directory_cache() noexcept {}
 
   void create_directory(fs::path const& path) {
-    auto const has_parent = path.has_parent_path();
-    auto parent = has_parent ? open_parent(path) : native_handle{};
-    auto const parent_fd = has_parent ? parent.get() : root_.get();
+    auto parent = open_parent(path);
+    auto const parent_fd = parent.get();
     auto const name = path.filename();
     struct ::stat st;
 
@@ -318,30 +339,44 @@ class disk_write_ops {
     }
 
     constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
-    auto const has_parent = path.has_parent_path();
+    bool collision = false;
 
-#ifdef DWARFS_HAVE_OPENAT2
-    if (use_openat2_ && has_parent) {
-      auto const fd = open_beneath(path, flags | O_LARGEFILE, 0600);
+#ifdef DWARFS_HAVE_OPEN_BENEATH
+    if (can_open_beneath() && path.has_parent_path()) {
+      auto const fd = open_beneath(path, flags, 0600);
 
       if (fd >= 0) {
         return native_handle(fd);
       }
 
+      auto const err = errno;
+      collision = err == EEXIST;
+
       // On collision, resolve the parent securely before replacing the leaf.
-      if (errno != EEXIST && !can_fallback_from_openat2(errno)) {
-        fail("openat2", path);
+      // O_NOFOLLOW_ANY may reject a leaf symlink with ELOOP, so let the
+      // parent-relative path distinguish it from a symlink in a parent.
+      auto fallback = can_fallback_from_open_beneath(err);
+
+#if defined(__APPLE__) && defined(O_NOFOLLOW_ANY)
+      fallback = fallback || err == ELOOP;
+#endif
+
+      if (!collision && !fallback) {
+        fail("open file", path, err);
       }
     }
 #endif
 
-    auto parent = has_parent ? open_parent(path) : native_handle{};
-    auto const parent_fd = has_parent ? parent.get() : root_.get();
+    auto parent = open_parent(path);
+    auto const parent_fd = parent.get();
     auto const name = path.filename();
 
-    auto file = native_handle(create_entry(parent_fd, path, "openat", [&] {
+    auto create = [&] {
       return ::openat(parent_fd, name.c_str(), flags, 0600);
-    }));
+    };
+
+    auto file = native_handle(
+        create_entry(parent_fd, path, "openat", create, collision));
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
     ensure_cloexec(file, path);
 #endif
@@ -486,8 +521,8 @@ class disk_write_ops {
   }
 
   void finish_directory(disk_entry const& entry) {
-#ifdef DWARFS_HAVE_OPENAT2
-    if (use_openat2_ && entry.path.has_parent_path()) {
+#ifdef DWARFS_HAVE_OPEN_BENEATH
+    if (can_open_beneath() && entry.path.has_parent_path()) {
       auto const fd = open_beneath(entry.path, O_RDONLY | O_DIRECTORY |
                                                    O_NOFOLLOW | O_CLOEXEC);
 
@@ -496,16 +531,14 @@ class disk_write_ops {
         return;
       }
 
-      if (!can_fallback_from_openat2(errno)) {
+      if (!can_fallback_from_open_beneath(errno)) {
         fail("open directory", entry.path);
       }
     }
 #endif
 
-    auto const has_parent = entry.path.has_parent_path();
-    auto parent = has_parent ? open_parent(entry.path) : native_handle{};
-    auto dir = open_directory(has_parent ? parent.get() : root_.get(),
-                              entry.path.filename());
+    auto parent = open_parent(entry.path);
+    auto dir = open_directory(parent.get(), entry.path.filename());
 
     set_file_metadata(dir, entry);
   }
@@ -593,14 +626,31 @@ class disk_write_ops {
     return dir;
   }
 
+#ifdef DWARFS_HAVE_OPEN_BENEATH
+  bool can_open_beneath() const {
 #ifdef DWARFS_HAVE_OPENAT2
-  int open_beneath(fs::path const& path, uint64_t flags, uint64_t mode = 0) {
+    return use_openat2_;
+#else
+    // Older Darwin kernels may ignore an unknown flag.
+    if (__builtin_available(macOS 11.0, *)) {
+      return true;
+    }
+    return false;
+#endif
+  }
+
+  int open_beneath(fs::path const& path, int flags, mode_t mode = 0) {
+#ifdef DWARFS_HAVE_OPENAT2
     if (!use_openat2_) {
       errno = ENOSYS;
       return -1;
     }
 
-    struct ::open_how const how{.flags = flags,
+    if (flags & O_CREAT) {
+      flags |= O_LARGEFILE;
+    }
+
+    struct ::open_how const how{.flags = static_cast<uint64_t>(flags),
                                 .mode = mode,
                                 .resolve =
                                     RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
@@ -612,33 +662,38 @@ class disk_write_ops {
     }
 
     return static_cast<int>(fd);
+#else
+    // Darwin rejects O_NOFOLLOW and O_NOFOLLOW_ANY used together.
+    return ::openat(root_.get(), path.c_str(),
+                    (flags & ~O_NOFOLLOW) | O_NOFOLLOW_ANY, mode);
+#endif
   }
 
-  static bool can_fallback_from_openat2(int err) {
+  static bool can_fallback_from_open_beneath(int err) {
     // Older kernels, emulators and syscall filters may not support openat2.
     // A component-wise walk also supports paths longer than PATH_MAX.
     return err == ENOSYS || err == EPERM || err == ENAMETOOLONG;
   }
 #endif
 
-  native_handle open_parent(fs::path const& path) {
+  parent_handle open_parent(fs::path const& path) {
     auto const parent = path.parent_path();
 
     if (parent.empty()) {
-      return open_directory(root_.get(), ".");
+      return parent_handle(root_.get());
     }
 
-#ifdef DWARFS_HAVE_OPENAT2
+#ifdef DWARFS_HAVE_OPEN_BENEATH
     // Resolve nested parents in a single syscall without following symlinks.
-    if (use_openat2_ && std::next(parent.begin()) != parent.end()) {
+    if (can_open_beneath() && std::next(parent.begin()) != parent.end()) {
       auto const fd =
           open_beneath(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
 
       if (fd >= 0) {
-        return native_handle(fd);
+        return parent_handle(native_handle(fd));
       }
 
-      if (!can_fallback_from_openat2(errno)) {
+      if (!can_fallback_from_open_beneath(errno)) {
         fail("open directory", parent);
       }
     }
@@ -652,17 +707,18 @@ class disk_write_ops {
       fd = dir.get();
     }
 
-    return dir;
+    return parent_handle(std::move(dir));
   }
 
   template <typename Create>
-  static int create_entry(int parent, fs::path const& path,
-                          char const* operation, Create&& create) {
-    auto rv = create();
-
+  static int
+  create_entry(int parent, fs::path const& path, char const* operation,
+               Create&& create, bool collision = false) {
     // Avoid an unnecessary unlink when extracting into a new directory.
     // Exclusive creation never truncates an existing file or follows a link.
-    if (rv < 0 && errno == EEXIST) {
+    auto rv = collision ? -1 : create();
+
+    if (collision || (rv < 0 && errno == EEXIST)) {
       remove_entry(parent, path);
       rv = create();
     }

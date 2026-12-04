@@ -813,17 +813,22 @@ TEST_P(native_disk_writer_test, file_directory_collisions) {
 TEST_P(native_disk_writer_test, nested_file_collisions) {
   temporary_directory outside("dwarfs");
   auto const external_file = outside.path() / "file";
-  auto const dir = destination_.path() / "dir";
+  auto const dir = destination_.path() / "dir" / "sub";
   dwarfs::write_file(external_file, "outside");
-  fs::create_directory(dir);
+  fs::create_directories(dir);
   fs::create_symlink(external_file, dir / "symlink");
   fs::create_hard_link(external_file, dir / "hardlink");
+  fs::create_symlink("missing", dir / "dangling");
 
-  auto const entries = {add_file("dir/symlink", 2, "inside"),
-                        add_file("dir/hardlink", 3, "inside")};
+  auto const entries = {add_file("dir/sub/symlink", 3, "inside"),
+                        add_file("dir/sub/hardlink", 4, "inside"),
+                        add_file("dir/sub/dangling", 5, "inside")};
 
   begin();
-  submit_directories({make_entry("dir", 1, posix_file_type::directory | 0755)});
+  submit_directories({
+      make_entry("dir", 1, posix_file_type::directory | 0755),
+      make_entry("dir/sub", 2, posix_file_type::directory | 0755),
+  });
 
   for (auto const& entry : entries) {
     writer_->submit(entry);
@@ -831,9 +836,11 @@ TEST_P(native_disk_writer_test, nested_file_collisions) {
 
   ASSERT_TRUE(finish());
   EXPECT_FALSE(fs::is_symlink(dir / "symlink"));
+  EXPECT_FALSE(fs::is_symlink(dir / "dangling"));
   EXPECT_FALSE(fs::equivalent(external_file, dir / "hardlink"));
   EXPECT_EQ("inside", dwarfs::read_file(dir / "symlink"));
   EXPECT_EQ("inside", dwarfs::read_file(dir / "hardlink"));
+  EXPECT_EQ("inside", dwarfs::read_file(dir / "dangling"));
   EXPECT_EQ("outside", dwarfs::read_file(external_file));
 }
 
