@@ -53,6 +53,11 @@ class global_metadata;
 
 } // namespace internal
 
+enum class path_style {
+  posix,
+  windows,
+};
+
 // TODO: move this elsewhere
 enum class readlink_mode {
   raw,

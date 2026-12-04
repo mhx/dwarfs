@@ -497,6 +497,10 @@ TEST(metadata, preferred_path_separator_hint) {
           (hint.value_or(fs_source_os::unknown) == fs_source_os::unknown &&
            separator == static_cast<uint32_t>('\\'));
 
+      EXPECT_EQ(windows ? reader::path_style::windows
+                        : reader::path_style::posix,
+                mv2.source_path_style());
+
       std::error_code ec;
       EXPECT_EQ("subdir\\test.txt",
                 mv2.readlink(link->inode(), reader::readlink_mode::raw, ec));

@@ -128,6 +128,7 @@ class file_reader_backend : public filesystem_v2_lite::impl_lite {
   size_t block_size() const override { unexpected_call(); }
   file_off_t image_offset() const override { unexpected_call(); }
   file_size_t image_size() const override { unexpected_call(); }
+  path_style source_path_style() const override { unexpected_call(); }
   bool has_symlinks() const override { unexpected_call(); }
   bool has_sparse_files() const override { unexpected_call(); }
   std::optional<bool> is_hollow() const override { unexpected_call(); }

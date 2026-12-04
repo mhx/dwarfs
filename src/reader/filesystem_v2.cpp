@@ -317,6 +317,7 @@ class filesystem_ final {
   size_t block_size() const { return meta_.block_size(); }
   file_off_t image_offset() const { return make_fs_parser().image_offset(); }
   file_size_t image_size() const { return make_fs_parser().image_size(); }
+  path_style source_path_style() const { return meta_.source_path_style(); }
   bool has_symlinks() const { return meta_.has_symlinks(); }
   bool has_sparse_files() const { return meta_.has_sparse_files(); }
   std::optional<bool> is_hollow() const { return meta_.is_hollow(); }
@@ -1343,6 +1344,9 @@ class filesystem_common_ : public Base {
   size_t block_size() const override { return fs_.block_size(); }
   file_off_t image_offset() const override { return fs_.image_offset(); }
   file_size_t image_size() const override { return fs_.image_size(); }
+  path_style source_path_style() const override {
+    return fs_.source_path_style();
+  }
   bool has_symlinks() const override { return fs_.has_symlinks(); }
   bool has_sparse_files() const override { return fs_.has_sparse_files(); }
   std::optional<bool> is_hollow() const override { return fs_.is_hollow(); }

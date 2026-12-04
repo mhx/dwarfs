@@ -317,6 +317,8 @@ class filesystem_v2_lite {
   file_off_t image_offset() const { return lite_->image_offset(); }
   file_size_t image_size() const { return lite_->image_size(); }
 
+  path_style source_path_style() const { return lite_->source_path_style(); }
+
   bool has_symlinks() const { return lite_->has_symlinks(); }
 
   bool has_sparse_files() const { return lite_->has_sparse_files(); }
@@ -381,6 +383,7 @@ class filesystem_v2_lite {
     virtual size_t block_size() const = 0;
     virtual file_off_t image_offset() const = 0;
     virtual file_size_t image_size() const = 0;
+    virtual path_style source_path_style() const = 0;
     virtual bool has_symlinks() const = 0;
     virtual bool has_sparse_files() const = 0;
     virtual std::optional<bool> is_hollow() const = 0;

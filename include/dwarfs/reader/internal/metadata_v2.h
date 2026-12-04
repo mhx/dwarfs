@@ -163,6 +163,8 @@ class metadata_v2 {
 
   size_t block_size() const { return impl_->block_size(); }
 
+  path_style source_path_style() const { return impl_->source_path_style(); }
+
   bool has_symlinks() const { return impl_->has_symlinks(); }
 
   bool has_sparse_files() const { return impl_->has_sparse_files(); }
@@ -234,6 +236,7 @@ class metadata_v2 {
 
     virtual size_t block_size() const = 0;
 
+    virtual path_style source_path_style() const = 0;
     virtual bool has_symlinks() const = 0;
 
     virtual bool has_sparse_files() const = 0;

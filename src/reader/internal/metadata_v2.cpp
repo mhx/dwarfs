@@ -386,6 +386,11 @@ class metadata_v2_data {
 
   size_t block_size() const { return meta_.block_size(); }
 
+  path_style source_path_style() const {
+    return preferred_path_separator_ == '\\' ? path_style::windows
+                                             : path_style::posix;
+  }
+
   bool has_symlinks() const { return !meta_.symlink_table().empty(); }
 
   bool has_sparse_files() const { return meta_.hole_block_index().has_value(); }
@@ -2873,6 +2878,10 @@ class metadata_ final : public metadata_v2::impl {
   }
 
   size_t block_size() const override { return data_.block_size(); }
+
+  path_style source_path_style() const override {
+    return data_.source_path_style();
+  }
 
   bool has_symlinks() const override { return data_.has_symlinks(); }
 

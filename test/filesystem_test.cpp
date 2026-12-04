@@ -22,6 +22,8 @@
  */
 
 #include <filesystem>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 #include <gmock/gmock.h>
@@ -48,6 +50,44 @@ namespace {
 auto test_dir = fs::path(TEST_DATA_DIR).make_preferred();
 
 } // namespace
+
+TEST(filesystem, source_path_style) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+
+  for (auto const* image : {"unixlink.dwarfs", "winlink.dwarfs"}) {
+    SCOPED_TRACE(image);
+
+    auto const mm = test::make_real_file_view(test_dir / image);
+    auto const stored = std::string_view(image) == "winlink.dwarfs"
+                            ? reader::path_style::windows
+                            : reader::path_style::posix;
+
+    for (auto const hint : {
+             std::optional<fs_source_os>{},
+             std::optional{fs_source_os::unknown},
+             std::optional{fs_source_os::os_linux},
+             std::optional{fs_source_os::os_windows},
+         }) {
+      SCOPED_TRACE(hint.value_or(fs_source_os::unknown));
+
+      reader::filesystem_options opts;
+      opts.metadata.source_os_hint = hint;
+      auto expected = stored;
+
+      if (hint == fs_source_os::os_windows) {
+        expected = reader::path_style::windows;
+      } else if (hint == fs_source_os::os_linux) {
+        expected = reader::path_style::posix;
+      }
+
+      reader::filesystem_v2_lite lite(lgr, os, mm, opts);
+      EXPECT_EQ(expected, lite.source_path_style());
+      reader::filesystem_v2 full(lgr, os, mm, opts);
+      EXPECT_EQ(expected, full.source_path_style());
+    }
+  }
+}
 
 TEST(filesystem, metadata_symlink_win) {
   test::test_logger lgr;
