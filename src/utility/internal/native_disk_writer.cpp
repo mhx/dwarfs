@@ -260,6 +260,7 @@ class disk_write_ops {
 
     needs_cloexec_ = (flags & FD_CLOEXEC) == 0;
     ensure_cloexec(root_, path);
+    supports_path_handles_ = probe_path_handles();
 #endif
   }
 
@@ -427,6 +428,7 @@ class disk_write_ops {
     auto parent = open_parent(entry.path);
     auto const name = entry.path.filename();
     auto const type = entry.stat.type();
+    auto const mode = entry.stat.mode() & 0777;
     dev_t device{0};
 
     if (entry.stat.is_device()) {
@@ -447,10 +449,10 @@ class disk_write_ops {
       if (__builtin_available(macOS 13.0, *)) {
 #endif
         if (type == posix_file_type::fifo) {
-          return ::mkfifoat(parent.get(), name.c_str(), 0600);
+          return ::mkfifoat(parent.get(), name.c_str(), mode);
         }
 
-        return ::mknodat(parent.get(), name.c_str(), type | 0600, device);
+        return ::mknodat(parent.get(), name.c_str(), type | mode, device);
 #ifdef __APPLE__
       } else {
         fail("special file extraction requires macOS 13", entry.path, ENOTSUP);
@@ -521,30 +523,21 @@ class disk_write_ops {
     }
   }
 
-  bool supports_path_handles() {
-    std::lock_guard lock(path_handles_mx_);
-
-    if (!supports_path_handles_) {
+  bool probe_path_handles() const {
 #ifdef O_PATH
-      // O_PATH was introduced in Linux 2.6.39. Test the returned descriptor,
-      // since older kernels can silently ignore the flag.
-      auto const fd =
-          ::openat(root_.get(), ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    // O_PATH was introduced in Linux 2.6.39. Test the returned descriptor,
+    // since older kernels can silently ignore the flag.
+    auto const fd =
+        ::openat(root_.get(), ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
 
-      if (fd >= 0) {
-        native_handle handle(fd);
-        ensure_cloexec(handle, ".");
-        auto const flags = ::fcntl(fd, F_GETFL);
-        supports_path_handles_ = flags >= 0 && (flags & O_PATH) != 0;
-      } else {
-        supports_path_handles_ = false;
-      }
-#else
-      supports_path_handles_ = false;
-#endif
+    if (fd >= 0) {
+      native_handle handle(fd);
+      ensure_cloexec(handle, ".");
+      auto const flags = ::fcntl(fd, F_GETFL);
+      return flags >= 0 && (flags & O_PATH) != 0;
     }
-
-    return *supports_path_handles_;
+#endif
+    return false;
   }
 #endif
 
@@ -572,7 +565,7 @@ class disk_write_ops {
     // Do not let libc's O_PATH emulation open a substituted special file
     // on a kernel that silently ignores O_PATH.
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
-    if (!supports_path_handles()) {
+    if (!supports_path_handles_) {
       fail("open directory", path, err);
     }
 #endif
@@ -732,6 +725,38 @@ class disk_write_ops {
              << std::error_code(err, std::generic_category()).message();
   }
 
+  void restore_special_mode(int parent, fs::path const& name,
+                            fs::path const& path, mode_t mode) {
+    // The creation mode may have been filtered by umask or a default ACL.
+    // Check after restoring ownership, which can also change mode bits.
+    struct ::stat st;
+    if (::fstatat(parent, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        (st.st_mode & 07777) == mode) {
+      return;
+    }
+
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+    if (!supports_path_handles_) {
+      if (!warned_special_mode_.exchange(true, std::memory_order_relaxed)) {
+        LOG_WARN << "cannot safely restore special file modes without O_PATH";
+      }
+      return;
+    }
+#endif
+
+    if (::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) != 0) {
+      auto const err = errno;
+
+      if (err == ENOTSUP || err == ENOSYS) {
+        if (!warned_special_mode_.exchange(true, std::memory_order_relaxed)) {
+          warn_metadata("fchmodat", path, err);
+        }
+      } else {
+        warn_metadata("fchmodat", path, err);
+      }
+    }
+  }
+
   void set_path_metadata(int parent, disk_entry const& entry) {
     auto const name = entry.path.filename();
     auto const& stat = entry.stat;
@@ -744,25 +769,7 @@ class disk_write_ops {
     }
 
     if (!stat.is_symlink()) {
-#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
-      if (!supports_path_handles()) {
-        if (!warned_special_mode_.exchange(true)) {
-          LOG_WARN << "cannot safely restore special file modes without O_PATH";
-        }
-      } else
-#endif
-          if (::fchmodat(parent, name.c_str(), mode, AT_SYMLINK_NOFOLLOW) !=
-              0) {
-        auto const err = errno;
-
-        if (err == ENOTSUP || err == ENOSYS) {
-          if (!warned_special_mode_.exchange(true)) {
-            warn_metadata("fchmodat", entry.path, err);
-          }
-        } else {
-          warn_metadata("fchmodat", entry.path, err);
-        }
-      }
+      restore_special_mode(parent, name, entry.path, mode);
     }
 
     auto const times = get_times(stat);
@@ -803,8 +810,7 @@ class disk_write_ops {
 #endif
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
   bool needs_cloexec_{false};
-  std::mutex path_handles_mx_;
-  std::optional<bool> supports_path_handles_;
+  bool supports_path_handles_{false};
   std::atomic<bool> use_path_timestamps_{true};
 #endif
   std::atomic<bool> warned_special_mode_{false};

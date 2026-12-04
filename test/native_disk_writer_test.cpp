@@ -46,6 +46,7 @@
 #include <fmt/format.h>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -309,24 +310,32 @@ TEST_P(native_disk_writer_test, fifo) {
   }
 #endif
 
-  auto const entry = make_entry("pipe", 1, posix_file_type::fifo | 0640);
+  // Exercise both the creation mode and restoration of bits masked by umask.
+  // The writer must not change the process umask to work around this.
+  auto const old_mask = ::umask(0);
+  scope_exit restore_mask([&] { ::umask(old_mask); });
 
-  for (int i = 0; i < 2; ++i) {
-    begin();
-    submit_directories();
-    writer_->submit(entry);
-    ASSERT_TRUE(finish());
-    ASSERT_EQ(fs::file_type::fifo,
-              fs::symlink_status(destination_.path() / "pipe").type());
+  for (auto const mask : {mode_t{0}, mode_t{0077}}) {
+    SCOPED_TRACE(mask);
+    ::umask(mask);
+
+    for (auto const mode : {0640, 0000, 0666}) {
+      SCOPED_TRACE(mode);
+      auto const entry = make_entry("pipe", 1, posix_file_type::fifo | mode);
+
+      begin();
+      submit_directories();
+      writer_->submit(entry);
+      ASSERT_TRUE(finish());
+      EXPECT_EQ(mask, ::umask(mask));
+
+      auto const status = fs::symlink_status(destination_.path() / "pipe");
+      EXPECT_EQ(fs::file_type::fifo, status.type());
+      EXPECT_EQ(static_cast<fs::perms>(mode), status.permissions());
+    }
   }
 
   writer_->close();
-
-  auto const status = fs::symlink_status(destination_.path() / "pipe");
-  EXPECT_EQ(fs::file_type::fifo, status.type());
-  EXPECT_EQ(fs::perms::owner_read | fs::perms::owner_write |
-                fs::perms::group_read,
-            status.permissions());
 }
 #endif
 
