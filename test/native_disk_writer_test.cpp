@@ -332,19 +332,18 @@ TEST_P(native_disk_writer_test, read_error) {
   std::string const second(4096, 'b');
   auto const bad = make_entry("bad", 1, posix_file_type::regular | 0644,
                               first.size() + second.size(), 3);
-  auto alias1 = bad;
-  auto alias2 = bad;
-  alias1.path = "alias1";
-  alias2.path = "alias2";
   auto const good = add_file("good", 2, "inside");
   auto const empty = make_entry("empty", 3, posix_file_type::regular | 0644);
 
   auto extract = [&](bool continue_on_error) {
     begin({.continue_on_error = continue_on_error});
     submit_directories();
-    writer_->submit(bad);
-    writer_->submit(alias1);
-    writer_->submit(alias2);
+    writer_->submit(bad, [i = 0]() mutable -> std::optional<std::string> {
+      if (i < 2) {
+        return fmt::format("alias{}", ++i);
+      }
+      return std::nullopt;
+    });
     writer_->submit(good);
     writer_->submit(empty);
     return finish();
@@ -376,8 +375,8 @@ TEST_P(native_disk_writer_test, read_error) {
                 first.size() + second.size() + good.stat.size());
     }
 
-    // Both error paths must release all read leases and reset hardlink state
-    // before the writer can be used again.
+    // Both error paths must release all read leases before the writer can
+    // be used again.
     source_.files.at(1).fail_after.reset();
     ASSERT_TRUE(extract(continue_on_error));
     EXPECT_EQ(first.size() + second.size() + good.stat.size(),
@@ -724,6 +723,8 @@ TEST_P(native_disk_writer_test, concurrent_writes) {
   auto second = add_file("dir/sub/second", 4, std::string(4096, 'b'));
   static constexpr size_t kNumAliases = 8;
   first.stat.set_nlink(kNumAliases + 1);
+  auto const released = std::make_shared<std::atomic<bool>>(false);
+  source_.files.at(3).on_destroy = [released] { *released = true; };
 
   if (GetParam() > 0) {
     auto barrier = std::make_shared<read_barrier>();
@@ -735,13 +736,14 @@ TEST_P(native_disk_writer_test, concurrent_writes) {
   submit_directories(
       {make_entry("dir", 1, posix_file_type::directory | 0755),
        make_entry("dir/sub", 2, posix_file_type::directory | 0755)});
-  writer_->submit(first);
-
-  for (size_t i = 0; i < kNumAliases; ++i) {
-    auto alias = first;
-    alias.path = fmt::format("dir/sub/alias{}", i);
-    writer_->submit(std::move(alias));
-  }
+  writer_->submit(
+      first, [released, i = size_t{0}]() mutable -> std::optional<std::string> {
+        EXPECT_TRUE(released->load());
+        if (i < kNumAliases) {
+          return fmt::format("dir/sub/alias{}", i++);
+        }
+        return std::nullopt;
+      });
 
   writer_->submit(second);
   ASSERT_TRUE(finish());
@@ -896,7 +898,7 @@ TEST_P(native_disk_writer_test, existing_hardlinks) {
   EXPECT_EQ("outside", dwarfs::read_file(external_file));
 }
 
-TEST_P(native_disk_writer_test, hardlink_map_growth) {
+TEST_P(native_disk_writer_test, many_hardlink_groups) {
   static constexpr size_t kNumFiles = 256;
   std::promise<void> release;
   auto ready = release.get_future().share();
@@ -908,8 +910,8 @@ TEST_P(native_disk_writer_test, hardlink_map_growth) {
     entries.push_back(std::move(entry));
   }
 
-  // Keep the first primary's cursor alive while the submitting thread grows
-  // the hardlink map. The failure must still be visible to the alias job.
+  // Keep the first primary's cursor alive while other groups are submitted.
+  // Its failure must not affect any other group.
   source_.files.at(1).before_read = [ready] {
     if (ready.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
       DWARFS_THROW(dwarfs::runtime_error, "timed out waiting for submission");
@@ -921,10 +923,13 @@ TEST_P(native_disk_writer_test, hardlink_map_growth) {
   submit_directories();
 
   for (size_t i = 0; i < entries.size(); ++i) {
-    writer_->submit(entries[i]);
-    auto alias = entries[i];
-    alias.path = fmt::format("alias{}", i);
-    writer_->submit(std::move(alias));
+    writer_->submit(entries[i],
+                    [i, done = false]() mutable -> std::optional<std::string> {
+                      if (std::exchange(done, true)) {
+                        return std::nullopt;
+                      }
+                      return fmt::format("alias{}", i);
+                    });
   }
 
   release.set_value();

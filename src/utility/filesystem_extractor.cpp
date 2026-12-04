@@ -32,6 +32,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -317,6 +318,8 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   extraction_data_source source(fs, opts.max_queued_bytes);
   // Keep this alive for delayed directory replay.
   auto directories = fs.directory_entries();
+  // Hardlink jobs can refer to this range until all workers have joined.
+  std::optional<reader::dir_entry_view_iterable> entries;
   // Don't use an unordered_set<std::filesystem::path> here, this will break
   // on macOS 13 due to clang not knowing how to hash std::filesystem::path.
   std::unordered_set<std::string> matched_dirs;
@@ -412,23 +415,36 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     bytes_total_ = data_size;
   }
 
-  auto submit = [&](auto const& entry) {
-    if (entry.is_root()) {
-      return;
-    }
+  writer_->submit_directories(
+      directories.size(), [&](size_t index) -> std::optional<filesystem_entry> {
+        auto const entry = directories.at(index);
+        if (entry.is_root()) {
+          return std::nullopt;
+        }
+        auto path = entry.unix_path();
+        if (matcher && !matched_dirs.contains(path)) {
+          return std::nullopt;
+        }
+        return filesystem_entry{.path = std::move(path),
+                                .stat = fs.getattr(entry.inode())};
+      });
 
+  entries.emplace(ordered_entries.get());
+
+  auto const count = entries->size();
+
+  for (size_t i = 0; i < count; ++i) {
+    auto const entry = entries->at(i);
     auto inode = entry.inode();
 
-    if (skip_entry(inode.type(), opts)) {
-      return;
+    if (inode.is_directory() || skip_entry(inode.type(), opts)) {
+      continue;
     }
 
     auto path = entry.unix_path();
 
-    if (matcher) {
-      if (!matcher->match(path)) {
-        return;
-      }
+    if (matcher && !matcher->match(path)) {
+      continue;
     }
 
     filesystem_entry output{.path = std::move(path), .stat = fs.getattr(inode)};
@@ -451,27 +467,38 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 #endif
     }
 
-    writer_->submit(std::move(output));
-  };
+    // Data order groups all names of an inode together. The first selected
+    // name is the primary, remaining selected names are produced lazily.
+    filesystem_writer::hardlink_source aliases;
 
-  writer_->submit_directories(
-      directories.size(), [&](size_t index) -> std::optional<filesystem_entry> {
-        auto const entry = directories.at(index);
-        if (entry.is_root()) {
-          return std::nullopt;
-        }
-        auto path = entry.unix_path();
-        if (matcher && !matched_dirs.contains(path)) {
-          return std::nullopt;
-        }
-        return filesystem_entry{.path = std::move(path),
-                                .stat = fs.getattr(entry.inode())};
-      });
+    if (caps.supports_hardlinks && output.stat.nlink() > 1) {
+      auto const ino = inode.inode_num();
+      auto const first = i + 1;
+      auto end = first;
 
-  for (auto const& entry : ordered_entries.get()) {
-    if (!entry.inode().is_directory()) {
-      submit(entry);
+      while (end < count && entries->at(end).inode().inode_num() == ino) {
+        ++end;
+      }
+
+      if (first != end) {
+        aliases = [range = &*entries, matcher, index = first,
+                   end]() mutable -> std::optional<std::string> {
+          while (index < end) {
+            auto path = range->at(index++).unix_path();
+
+            if (!matcher || matcher->match(path)) {
+              return path;
+            }
+          }
+
+          return std::nullopt;
+        };
+
+        i = end - 1;
+      }
     }
+
+    writer_->submit(std::move(output), std::move(aliases));
   }
 
   auto const success = writer_->finish();

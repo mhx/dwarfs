@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <gmock/gmock.h>
 
@@ -112,7 +113,6 @@ class recording_writer final : public extraction::filesystem_writer {
         progress_callback progress) override {
     source_ = &source;
     progress_ = std::move(progress);
-    seen_.clear();
     paths.clear();
     contents.clear();
     directories_finished_ = false;
@@ -120,7 +120,18 @@ class recording_writer final : public extraction::filesystem_writer {
     return {.supports_hardlinks = hardlinks_, .data_mode = mode};
   }
 
-  void submit(extraction::filesystem_entry entry) override {
+  void
+  submit(extraction::filesystem_entry entry, hardlink_source aliases) override {
+    submit_entry(entry);
+    if (aliases) {
+      EXPECT_TRUE(hardlinks_);
+      while (auto path = aliases()) {
+        paths.push_back(std::move(*path));
+      }
+    }
+  }
+
+  void submit_entry(extraction::filesystem_entry const& entry) {
     auto const& path = entry.path;
 
     paths.push_back(path);
@@ -131,10 +142,6 @@ class recording_writer final : public extraction::filesystem_writer {
     }
 
     EXPECT_TRUE(directories_finished_);
-
-    if (hardlinks_ && !seen_.insert(entry.stat.ino()).second) {
-      return;
-    }
 
     if (entry.stat.is_symlink()) {
       EXPECT_EQ(entry.symlink_target, "sparse");
@@ -183,7 +190,7 @@ class recording_writer final : public extraction::filesystem_writer {
   void submit_directories(size_t count, directory_source source) override {
     for (size_t i = 0; i < count; ++i) {
       if (auto entry = source(i)) {
-        submit(std::move(*entry));
+        submit_entry(*entry);
       }
     }
     directories_finished_ = true;
@@ -217,7 +224,6 @@ class recording_writer final : public extraction::filesystem_writer {
   progress_callback progress_;
   bool directories_finished_{false};
   bool hardlinks_{false};
-  std::set<file_stat::ino_type> seen_;
   std::unique_ptr<extraction::file_data_cursor> held_;
 };
 
@@ -431,6 +437,56 @@ TEST_P(dwarfsextract_native_disk_writer_test, native_disk_writer) {
   EXPECT_FALSE(fs::equivalent(second_file, second.path() / "dir/alias"));
   EXPECT_FALSE(fs::equivalent(first_file, external_file));
   EXPECT_EQ("outside", dwarfs::read_file(external_file));
+}
+
+TEST_P(dwarfsextract_native_disk_writer_test, matched_hardlink_group) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_dir("/dir");
+  std::string const payload(4096, 'z');
+  auto const stat = t.os->add_file("/a", payload, {.nlink = 4});
+  t.os->add("/b", stat);
+  t.os->add("/dir/c", stat);
+  t.os->add("/dir/d", stat);
+  t.os->add_file("/independent", payload);
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+  auto source = t.fs_from_file("image.dwarfs");
+
+  // Select neither the first nor every subsequent name of this inode.
+  // Use the reader's actual data order rather than assuming a primary name.
+  auto const first = source.find("a");
+  ASSERT_TRUE(first);
+  auto const ino = first->inode().inode_num();
+  std::vector<std::string> paths;
+
+  for (auto const& entry : source.entries_in_data_order()) {
+    if (entry.inode().inode_num() == ino) {
+      paths.push_back(entry.unix_path());
+    }
+  }
+
+  ASSERT_EQ(4, paths.size());
+  glob_matcher matcher{paths[1], paths[3], "independent"};
+
+  temporary_directory destination("dwarfs");
+  utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+  extractor.open_disk(destination.path(), GetParam());
+  ASSERT_TRUE(extractor.extract(
+      source, &matcher, {.max_queued_bytes = 127, .enable_progress = true}));
+
+  auto const progress = extractor.get_progress();
+  EXPECT_EQ(2 * payload.size(), progress.total_bytes);
+  EXPECT_EQ(2 * payload.size(), progress.extracted_bytes);
+  extractor.close();
+
+  auto const root = destination.path();
+  EXPECT_FALSE(fs::exists(root / paths[0]));
+  EXPECT_FALSE(fs::exists(root / paths[2]));
+  EXPECT_EQ(payload, dwarfs::read_file(root / paths[1]));
+  EXPECT_EQ(payload, dwarfs::read_file(root / paths[3]));
+  EXPECT_EQ(payload, dwarfs::read_file(root / "independent"));
+  EXPECT_TRUE(fs::equivalent(root / paths[1], root / paths[3]));
+  EXPECT_FALSE(fs::equivalent(root / paths[1], root / "independent"));
 }
 
 TEST_P(dwarfsextract_native_disk_writer_test,

@@ -38,7 +38,6 @@
 #include <optional>
 #include <ranges>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -1434,41 +1433,18 @@ class native_disk_writer final : public filesystem_writer {
             .data_mode = file_data_mode::data_extents_only};
   }
 
-  void submit(filesystem_entry input) override {
+  void submit(filesystem_entry input, hardlink_source aliases) override {
     DWARFS_CHECK(source_ && workers_, "no extraction active");
     check_worker_error();
 
     auto entry = make_disk_entry(std::move(input));
     DWARFS_CHECK(!entry.stat.is_directory(), "unexpected directory entry");
+    DWARFS_CHECK(!aliases || hardlinks_, "unexpected hardlink aliases");
 
-    auto const inode = entry.stat.ino();
-    hardlink_info* primary{nullptr};
-    hardlink_info const* link_target{nullptr};
-
-    if (!entry.stat.is_directory() && hardlinks_ && entry.stat.nlink() > 1) {
-      auto [it, inserted] = links_.try_emplace(inode, entry.path);
-
-      if (inserted) {
-        primary = &it->second;
-      } else {
-        link_target = &it->second;
-      }
-    }
-
-    // The single worker processes jobs in submission order, so the primary
-    // entry is complete (or has failed) before any alias. With multiple
-    // workers, defer aliases instead of blocking a worker waiting for
-    // another job to complete.
-    if (link_target && num_workers_ > 1) {
-      deferred_links_.emplace_back(std::move(entry), link_target);
-      return;
-    }
-
-    // Initiate reads on the submitting thread, in source data order, before
-    // handing the entry to the writer. Hardlink aliases need no read lease.
+    // Initiate reads on the submitting thread, in source data order.
     prepared_file_data data;
 
-    if (!link_target && entry.stat.is_regular_file()) {
+    if (entry.stat.is_regular_file()) {
       auto const size = entry.stat.size();
 
       if (size < 0) {
@@ -1476,20 +1452,42 @@ class native_disk_writer final : public filesystem_writer {
       }
 
       if (size > 0) {
-        data = source_->prepare_file(inode, file_data_mode::data_extents_only);
+        data = source_->prepare_file(entry.stat.ino(),
+                                     file_data_mode::data_extents_only);
       }
     }
 
     check_worker_error();
 
-    enqueue([this, entry = std::move(entry), data = std::move(data), primary,
-             link_target]() mutable {
+    enqueue([this, entry = std::move(entry), data = std::move(data),
+             aliases = std::move(aliases)]() mutable {
       log_entry(entry);
+      bool const success = write_entry(entry, data);
 
-      if (link_target) {
-        write_hardlink(entry, *link_target);
-      } else if (!write_entry(entry, data) && primary) {
-        primary->failed = true;
+      if (aliases) {
+        // Release read leases before doing potentially many metadata-only
+        // operations. No alias ever needs to wait for another worker.
+        data = {};
+
+        while (!hard_error_.load(std::memory_order_relaxed)) {
+          auto path = aliases();
+
+          if (!path) {
+            break;
+          }
+
+          auto alias = make_disk_path(*path);
+
+          if (success) {
+            LOG_DEBUG << "extracting hardlink "
+                      << path_to_utf8_string_sanitized(alias);
+            ops_->create_hardlink(alias, entry.path);
+          } else {
+            LOG_WARN << "skipping hardlink to failed entry: "
+                     << path_to_utf8_string_sanitized(alias);
+            ++soft_error_;
+          }
+        }
       }
     });
   }
@@ -1540,11 +1538,6 @@ class native_disk_writer final : public filesystem_writer {
     check_worker_error();
     workers_.reset();
 
-    for (auto const& [entry, target] : deferred_links_) {
-      log_entry(entry);
-      write_hardlink(entry, *target);
-    }
-
     ops_->clear_directory_cache();
 
     // Restore directory metadata in reverse creation order.
@@ -1589,8 +1582,6 @@ class native_disk_writer final : public filesystem_writer {
     }
 
     directory_source_ = {};
-    deferred_links_.clear();
-    links_.clear();
     worker_error_ = {};
     source_ = nullptr;
     progress_ = {};
@@ -1602,22 +1593,18 @@ class native_disk_writer final : public filesystem_writer {
   }
 
  private:
-  struct hardlink_info {
-    explicit hardlink_info(fs::path const& p)
-        : path{p} {}
-
-    fs::path path;
-    bool failed{false};
-  };
+  static fs::path make_disk_path(std::string const& input) {
+    fs::path path(string_to_u8string(input));
+    path.make_preferred();
+    validate_path(path);
+    return path;
+  }
 
   static disk_entry make_disk_entry(filesystem_entry input) {
-    disk_entry entry{.path = fs::path(string_to_u8string(input.path)),
-                     .stat = std::move(input.stat),
-                     .symlink_target = std::move(input.symlink_target),
-                     .symlink_type = input.symlink_type};
-    entry.path.make_preferred();
-    validate_path(entry.path);
-    return entry;
+    return {.path = make_disk_path(input.path),
+            .stat = std::move(input.stat),
+            .symlink_target = std::move(input.symlink_target),
+            .symlink_type = input.symlink_type};
   }
 
   void finish_next_directory() {
@@ -1675,16 +1662,6 @@ class native_disk_writer final : public filesystem_writer {
   void log_entry(disk_entry const& entry) const {
     LOG_DEBUG << "extracting " << path_to_utf8_string_sanitized(entry.path)
               << " (" << entry.stat.size() << " bytes)";
-  }
-
-  void write_hardlink(disk_entry const& entry, hardlink_info const& target) {
-    if (!target.failed) {
-      ops_->create_hardlink(entry.path, target.path);
-    } else {
-      LOG_WARN << "skipping hardlink to failed entry: "
-               << path_to_utf8_string_sanitized(entry.path);
-      ++soft_error_;
-    }
   }
 
   bool write_entry(disk_entry const& entry, prepared_file_data& data) {
@@ -1794,11 +1771,6 @@ class native_disk_writer final : public filesystem_writer {
   std::atomic<size_t> soft_error_{0};
   directory_source directory_source_;
   size_t directories_written_{0};
-  // Only the submitting thread accesses the map itself. References remain
-  // valid across insertions. Each primary job owns its entry's failure flag.
-  // Aliases read the flag in FIFO order or after all workers have joined.
-  std::unordered_map<file_stat::ino_type, hardlink_info> links_;
-  std::vector<std::pair<disk_entry, hardlink_info const*>> deferred_links_;
   std::unique_ptr<basic_worker_group<>> workers_;
 };
 

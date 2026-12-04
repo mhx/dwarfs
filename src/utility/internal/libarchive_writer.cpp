@@ -147,13 +147,13 @@ class libarchive_writer final : public filesystem_writer {
   begin(file_data_source& source, filesystem_extractor_options const& opts,
         progress_callback progress) override;
 
-  void submit(filesystem_entry entry) override;
+  void submit(filesystem_entry entry, hardlink_source aliases) override;
 
   void submit_directories(size_t count, directory_source source) override {
     DWARFS_CHECK(source_ && workers_, "no extraction active");
     for (size_t i = 0; i < count; ++i) {
       if (auto entry = source(i)) {
-        submit(std::move(*entry));
+        submit_entry(*entry);
       }
     }
     check_worker_error();
@@ -190,6 +190,7 @@ class libarchive_writer final : public filesystem_writer {
     }
   }
 
+  void submit_entry(filesystem_entry const& entry);
   void enqueue(entry_ptr ae, file_stat::ino_type inode);
 
   void
@@ -424,7 +425,19 @@ libarchive_writer::begin(file_data_source& source,
   return {.supports_hardlinks = hardlinks};
 }
 
-void libarchive_writer::submit(filesystem_entry entry) {
+void libarchive_writer::submit(filesystem_entry entry,
+                               hardlink_source aliases) {
+  submit_entry(entry);
+
+  if (aliases) {
+    while (auto path = aliases()) {
+      entry.path = std::move(*path);
+      submit_entry(entry);
+    }
+  }
+}
+
+void libarchive_writer::submit_entry(filesystem_entry const& entry) {
   DWARFS_CHECK(source_ && workers_, "no extraction active");
   check_worker_error();
 

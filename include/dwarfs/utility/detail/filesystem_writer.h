@@ -93,11 +93,19 @@ class filesystem_writer {
  public:
   // May be invoked concurrently by disk writer threads.
   using progress_callback = std::function<void(uint64_t)>;
+
   // Indexed, repeatable directory traversal in parent-before-child order.
   // A std::nullopt entry is skipped. The source and its captures must remain
   // valid until after finish() or abort().
   using directory_source =
       std::function<std::optional<filesystem_entry>(size_t)>;
+
+  // Lazy stream of selected hardlink paths, all relative to the root.
+  // The aliases share the primary entry's inode and metadata. The stream may
+  // be consumed by a worker, concurrently with other hardlink groups.
+  // Its captures must remain valid until after finish() or abort().
+  // std::nullopt indicates the end of the stream.
+  using hardlink_source = std::function<std::optional<std::string>()>;
 
   virtual ~filesystem_writer() = default;
 
@@ -108,7 +116,7 @@ class filesystem_writer {
   // Submit the directory phase before submitting non-directory entries.
   // This preserves creation order but need not wait for directory jobs.
   virtual void submit_directories(size_t count, directory_source source) = 0;
-  virtual void submit(filesystem_entry entry) = 0;
+  virtual void submit(filesystem_entry entry, hardlink_source aliases = {}) = 0;
   virtual bool finish() = 0;
   virtual void abort() noexcept = 0;
   virtual void close() = 0;
