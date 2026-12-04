@@ -362,6 +362,7 @@ endif()
 
 if(WIN32)
   target_link_libraries(dwarfs_common PRIVATE bcrypt.lib)
+  target_link_libraries(dwarfs_extractor PRIVATE advapi32.lib)
 endif()
 
 if(LIBLZ4_FOUND)

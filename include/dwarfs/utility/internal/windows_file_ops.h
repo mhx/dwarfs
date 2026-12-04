@@ -50,6 +50,27 @@ DWORD try_open_relative(HANDLE parent, std::filesystem::path const& path,
 DWORD try_create_hardlink(HANDLE source, HANDLE parent,
                           std::filesystem::path const& path);
 
+// Attempt to enable the symlink privilege on the calling thread, without
+// changing the process token. Creation must still be attempted if the
+// privilege is unavailable (e.g. Developer Mode).
+class scoped_symlink_privilege {
+ public:
+  scoped_symlink_privilege();
+  ~scoped_symlink_privilege();
+
+  scoped_symlink_privilege(scoped_symlink_privilege const&) = delete;
+  scoped_symlink_privilege& operator=(scoped_symlink_privilege const&) = delete;
+
+ private:
+  HANDLE original_{nullptr};
+  bool active_{false};
+};
+
+// Install a symlink reparse point on a newly created file or directory.
+// The target uses native Windows separators. The caller owns the handle and
+// must remove the placeholder on failure.
+DWORD try_set_symlink(HANDLE handle, std::filesystem::path const& target);
+
 } // namespace dwarfs::utility::internal::windows_file_ops
 
 #endif

@@ -21,6 +21,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -52,6 +53,7 @@
 #include <dwarfs/file_util.h>
 #include <dwarfs/portability/windows.h>
 #include <dwarfs/scope_exit.h>
+#include <dwarfs/util.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 
@@ -924,6 +926,111 @@ TEST_P(native_disk_writer_test, symlink_in_cached_directory) {
     EXPECT_TRUE(fs::is_symlink(path));
     EXPECT_EQ(fs::path("file"), fs::read_symlink(path));
     EXPECT_EQ("inside", dwarfs::read_file(path));
+  }
+}
+
+TEST_P(native_disk_writer_test, symlink_target_paths) {
+  auto const root = fs::absolute(destination_.path());
+  auto const probe = root / "probe";
+  std::error_code ec;
+  fs::create_symlink("missing", probe, ec);
+
+  if (ec) {
+    GTEST_SKIP() << "file symlinks unavailable: " << ec.message();
+  }
+
+  fs::remove(probe);
+
+  dwarfs::write_file(root / "target-file", "inside");
+  ASSERT_TRUE(fs::create_directory(root / "target-dir"));
+
+  struct target_case {
+    fs::path target;
+    bool directory{false};
+    bool follows_target{false};
+  };
+
+  std::vector<target_case> targets{
+      {"target-file", false, true},
+      {".\\target-file", false, true},
+      {"target-dir", true, true},
+      {fs::path(u8"missing-\u00e4-\U0001f600")},
+      {"missing"},
+      {"missing-dir", true},
+      {root / "target-file", false, true},
+      {root / "target-dir", true, true},
+      {root / "missing"},
+      {R"(\\localhost\nonexistent-share\missing)"},
+  };
+
+  if (root.root_name().native().size() == 2 &&
+      root.root_name().native().ends_with(L':')) {
+    // Root-relative and drive-relative targets have different semantics.
+    targets.push_back(
+        {root.root_directory() / root.relative_path() / "target-file"});
+    targets.push_back({fs::path(root.root_name().native() + L"missing")});
+    targets.push_back(
+        {fs::path(L"\\\\?\\" + (root / "target-file").native()), false, true});
+  }
+
+  auto const control = root / "control";
+  auto const actual = root / "link";
+
+  for (auto const& test : targets) {
+    auto const target = fs::path(test.target).make_preferred();
+    SCOPED_TRACE(u8string_to_string(target.u8string()));
+
+    if (test.directory) {
+      fs::create_directory_symlink(target, control);
+    } else {
+      fs::create_symlink(target, control);
+    }
+
+    auto name = u8string_to_string(target.u8string());
+    std::ranges::replace(name, '\\', '/');
+    auto entry = make_entry("link", 1, posix_file_type::symlink | 0777,
+                            static_cast<file_stat::off_type>(name.size()));
+    entry.symlink_target = std::move(name);
+    entry.symlink_target_style = reader::path_style::windows;
+    entry.symlink_type = test.directory ? symlink_target_type::directory
+                                        : symlink_target_type::file;
+
+    begin();
+    submit_directories();
+    writer_->submit(std::move(entry));
+    ASSERT_TRUE(finish());
+    ASSERT_TRUE(fs::is_symlink(actual));
+    EXPECT_EQ(fs::read_symlink(control), fs::read_symlink(actual));
+    auto const attrs = ::GetFileAttributesW(actual.c_str());
+    ASSERT_NE(INVALID_FILE_ATTRIBUTES, attrs);
+    EXPECT_EQ(test.directory, (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    if (test.follows_target) {
+      EXPECT_TRUE(fs::equivalent(control, actual));
+    }
+    fs::remove(control);
+    fs::remove(actual);
+  }
+}
+
+TEST_P(native_disk_writer_test, failed_symlink_cleanup) {
+  for (auto const type :
+       {symlink_target_type::file, symlink_target_type::directory}) {
+    SCOPED_TRACE(type == symlink_target_type::file ? "file" : "directory");
+
+    // Too long for a reparse buffer, but not rejected by path conversion.
+    auto const target = std::string(8192, 'x');
+    auto entry = make_entry("link", 1, posix_file_type::symlink | 0777,
+                            static_cast<file_stat::off_type>(target.size()));
+    entry.symlink_target = target;
+    entry.symlink_type = type;
+    begin();
+    submit_directories();
+    writer_->submit(std::move(entry));
+    EXPECT_THAT([&] { finish(); },
+                ::testing::ThrowsMessage<fs::filesystem_error>(
+                    ::testing::HasSubstr("FSCTL_SET_REPARSE_POINT")));
+    abort();
+    EXPECT_TRUE(fs::is_empty(destination_.path()));
   }
 }
 

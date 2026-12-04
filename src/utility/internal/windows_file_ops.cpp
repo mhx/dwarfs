@@ -36,14 +36,18 @@
 #include <winsock2.h>
 
 #include <windows.h>
+#include <winioctl.h>
 #include <winternl.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <string_view>
 #include <vector>
 
+#include <dwarfs/scope_exit.h>
 #include <dwarfs/utility/internal/windows_file_ops.h>
 
 // The user-mode SDK does not expose all of the native file information APIs.
@@ -51,7 +55,100 @@ extern "C" NTSYSAPI NTSTATUS NTAPI NtSetInformationFile(
     HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock, PVOID FileInformation,
     ULONG Length, FILE_INFORMATION_CLASS FileInformationClass);
 
+extern "C" {
+NTSYSAPI NTSTATUS NTAPI RtlDosPathNameToNtPathName_U_WithStatus(
+    PCWSTR DosFileName, PUNICODE_STRING NtFileName, PWSTR* FilePart,
+    PVOID RelativeName);
+VOID NTAPI RtlFreeUnicodeString(PUNICODE_STRING UnicodeString);
+}
+
 namespace dwarfs::utility::internal::windows_file_ops {
+
+scoped_symlink_privilege::scoped_symlink_privilege() {
+  // Duplicate the effective token instead of modifying a token that other
+  // threads may be using. Never fall back to the process identity if the
+  // calling thread is impersonating.
+  HANDLE original{nullptr};
+  HANDLE effective{nullptr};
+  auto level = SecurityImpersonation;
+
+  if (::OpenThreadToken(::GetCurrentThread(),
+                        TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_IMPERSONATE, TRUE,
+                        &original)) {
+    effective = original;
+  } else if (::GetLastError() != ERROR_NO_TOKEN ||
+             !::OpenProcessToken(::GetCurrentProcess(), TOKEN_DUPLICATE,
+                                 &effective)) {
+    return;
+  }
+
+  scope_exit close_effective([&] {
+    if (effective) {
+      ::CloseHandle(effective);
+    }
+  });
+
+  if (original) {
+    DWORD size{0};
+
+    if (!::GetTokenInformation(original, TokenImpersonationLevel, &level,
+                               sizeof(level), &size) ||
+        level < SecurityImpersonation) {
+      return;
+    }
+  }
+
+  HANDLE token{nullptr};
+
+  if (!::DuplicateTokenEx(
+          effective, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY | TOKEN_IMPERSONATE,
+          nullptr, level, TokenImpersonation, &token)) {
+    return;
+  }
+
+  scope_exit close_token([&] { ::CloseHandle(token); });
+
+  TOKEN_PRIVILEGES privileges{};
+  privileges.PrivilegeCount = 1;
+  auto& privilege = privileges.Privileges[0];
+
+  if (!::LookupPrivilegeValueW(nullptr, L"SeCreateSymbolicLinkPrivilege",
+                               &privilege.Luid)) {
+    return;
+  }
+
+  privilege.Attributes = SE_PRIVILEGE_ENABLED;
+
+  ::SetLastError(ERROR_SUCCESS);
+
+  if (!::AdjustTokenPrivileges(token, FALSE, &privileges, 0, nullptr,
+                               nullptr) ||
+      ::GetLastError() != ERROR_SUCCESS || !::SetThreadToken(nullptr, token)) {
+    return;
+  }
+
+  // Keep the original impersonation token alive until we restore it. The
+  // thread now holds its own reference to the duplicate token.
+  original_ = original;
+  active_ = true;
+
+  if (original) {
+    effective = nullptr;
+  }
+}
+
+scoped_symlink_privilege::~scoped_symlink_privilege() {
+  if (active_) {
+    // Continuing under an unexpected security context is unsafe.
+    if (!::SetThreadToken(nullptr, original_)) {
+      std::terminate();
+    }
+
+    if (original_) {
+      ::CloseHandle(original_);
+    }
+  }
+}
 
 DWORD try_open_relative(HANDLE parent, std::filesystem::path const& path,
                         DWORD access, DWORD share, open_mode mode,
@@ -137,6 +234,106 @@ DWORD try_create_hardlink(HANDLE source, HANDLE parent,
                                              kFileLinkInformation);
 
   return status >= 0 ? DWORD{ERROR_SUCCESS} : ::RtlNtStatusToDosError(status);
+}
+
+DWORD try_set_symlink(HANDLE handle, std::filesystem::path const& target) {
+  // The SDK's user-mode headers do not expose REPARSE_DATA_BUFFER.
+  struct symlink_header {
+    DWORD tag;
+    USHORT data_length;
+    USHORT reserved;
+    USHORT substitute_offset;
+    USHORT substitute_length;
+    USHORT print_offset;
+    USHORT print_length;
+    DWORD flags;
+  };
+  static_assert(sizeof(symlink_header) == 20);
+
+  constexpr size_t kHeaderSize = offsetof(symlink_header, substitute_offset);
+  constexpr DWORD kRelative = 1;
+  constexpr size_t kMaxBufferSize = MAXIMUM_REPARSE_DATA_BUFFER_SIZE;
+  constexpr size_t kMaxNameSize = kMaxBufferSize / sizeof(wchar_t);
+
+  auto const& name = target.native();
+
+  if (name.empty()) {
+    return ERROR_INVALID_NAME;
+  }
+
+  if (name.size() > kMaxNameSize) {
+    return ERROR_FILENAME_EXCED_RANGE;
+  }
+
+  // Like CreateSymbolicLinkW, keep relative and rooted (\foo) targets
+  // relative. Drive-relative targets (C:foo) become absolute. The NT path
+  // conversion also handles UNC and extended-length paths.
+  bool const relative = !target.has_root_name();
+  UNICODE_STRING nt_name{};
+
+  scope_exit free_nt_name([&] {
+    if (nt_name.Buffer) {
+      ::RtlFreeUnicodeString(&nt_name);
+    }
+  });
+
+  std::wstring_view substitute{name};
+  std::wstring_view print{name};
+
+  if (!relative) {
+    auto const status = ::RtlDosPathNameToNtPathName_U_WithStatus(
+        name.c_str(), &nt_name, nullptr, nullptr);
+
+    if (status < 0) {
+      return ::RtlNtStatusToDosError(status);
+    }
+
+    substitute = {nt_name.Buffer, nt_name.Length / sizeof(wchar_t)};
+
+    if (!target.has_root_directory() &&
+        target.root_name().native().ends_with(L':') &&
+        substitute.starts_with(L"\\??\\")) {
+      print = substitute.substr(4);
+    }
+  }
+
+  auto const substitute_bytes = substitute.size() * sizeof(wchar_t);
+  auto const print_bytes = print.size() * sizeof(wchar_t);
+
+  // Relative names can share the same counted string. Absolute names need
+  // a separate DOS print name and NT substitute name.
+  auto const size =
+      sizeof(symlink_header) + substitute_bytes + (relative ? 0 : print_bytes);
+
+  if (size > kMaxBufferSize) {
+    return ERROR_FILENAME_EXCED_RANGE;
+  }
+
+  symlink_header header{IO_REPARSE_TAG_SYMLINK,
+                        static_cast<USHORT>(size - kHeaderSize),
+                        0,
+                        0,
+                        static_cast<USHORT>(substitute_bytes),
+                        static_cast<USHORT>(relative ? 0 : substitute_bytes),
+                        static_cast<USHORT>(print_bytes),
+                        relative ? kRelative : DWORD{0}};
+  std::vector<std::byte> buffer(size);
+  std::memcpy(buffer.data(), &header, sizeof(header));
+  std::memcpy(buffer.data() + sizeof(header), substitute.data(),
+              substitute_bytes);
+
+  if (!relative) {
+    std::memcpy(buffer.data() + sizeof(header) + substitute_bytes, print.data(),
+                print_bytes);
+  }
+
+  DWORD ignored{0};
+
+  return ::DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(),
+                           static_cast<DWORD>(buffer.size()), nullptr, 0,
+                           &ignored, nullptr)
+             ? DWORD{ERROR_SUCCESS}
+             : ::GetLastError();
 }
 
 } // namespace dwarfs::utility::internal::windows_file_ops

@@ -1076,7 +1076,6 @@ class disk_write_ops {
   }
 
   void create_symlink(disk_entry const& entry) {
-    auto const full = root_ / entry.path;
     auto const& target = entry.symlink_target.value();
 
     if (target.contains('\0') ||
@@ -1093,29 +1092,40 @@ class disk_write_ops {
 
     linkpath.make_preferred();
 
-    auto const native = extended_path(full);
+    auto const parents = open_parents(entry.path);
+    auto const parent = parent_handle(parents);
+    auto const mode = entry.symlink_type == symlink_target_type::directory
+                          ? windows_file_ops::open_mode::create_directory
+                          : windows_file_ops::open_mode::create_file;
+    HANDLE handle{INVALID_HANDLE_VALUE};
 
-    DWORD flags = entry.symlink_type == symlink_target_type::directory
-                      ? SYMBOLIC_LINK_FLAG_DIRECTORY
-                      : 0;
+    windows_file_ops::scoped_symlink_privilege privilege;
 
-    constexpr DWORD kAllowUnprivilegedCreate = 0x2;
-
-    auto const parents = open_parents(entry.path, true);
-
-    create_entry(nullptr, full, "CreateSymbolicLinkW", [&] {
-      auto rv = ::CreateSymbolicLinkW(native.c_str(), linkpath.c_str(),
-                                      flags | kAllowUnprivilegedCreate);
-
-      if (!rv && ::GetLastError() == ERROR_INVALID_PARAMETER) {
-        rv = ::CreateSymbolicLinkW(native.c_str(), linkpath.c_str(), flags);
-      }
-
-      return rv ? DWORD{ERROR_SUCCESS} : ::GetLastError();
+    create_entry(parent, entry.path, "NtCreateFile(symlink)", [&] {
+      return windows_file_ops::try_open_relative(
+          parent, entry.path, FILE_WRITE_ATTRIBUTES | DELETE, 0, mode, handle);
     });
 
-    auto file = open_existing(nullptr, full, FILE_WRITE_ATTRIBUTES,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE);
+    native_handle file(handle);
+
+    try {
+      if (auto const err =
+              windows_file_ops::try_set_symlink(file.get(), linkpath);
+          err != ERROR_SUCCESS) {
+        fail("FSCTL_SET_REPARSE_POINT", entry.path, err);
+      }
+    } catch (...) {
+      // Remove only the placeholder we opened exclusively, never another
+      // entry that happens to have the same name. Preserve the original error.
+      FILE_DISPOSITION_INFO disposition{};
+      disposition.DeleteFile = TRUE;
+      if (!::SetFileInformationByHandle(file.get(), FileDispositionInfo,
+                                        &disposition, sizeof(disposition))) {
+        LOG_WARN << "cannot remove failed symlink placeholder: "
+                 << path_to_utf8_string_sanitized(entry.path);
+      }
+      throw;
+    }
 
     set_file_metadata(file, entry);
   }
