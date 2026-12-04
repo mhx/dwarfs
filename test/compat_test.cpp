@@ -32,6 +32,7 @@
 #include <map>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1259,9 +1260,15 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
 
   {
     std::vector<std::string> dirs;
-    for (auto const& de : fs.directory_entries()) {
+    auto const entries = fs.directory_entries();
+    for (auto const& de : entries) {
       dirs.push_back(de.unix_path());
     }
+    ASSERT_EQ(dirs.size(), entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+      EXPECT_EQ(dirs[i], entries.at(i).unix_path());
+    }
+    EXPECT_THROW(entries.at(entries.size()), std::out_of_range);
     std::vector<std::string> expected_dirs{
         "",
         "dev",

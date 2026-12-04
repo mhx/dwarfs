@@ -315,6 +315,11 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     bytes_total_.reset();
   }
   extraction_data_source source(fs, opts.max_queued_bytes);
+  // Keep this alive for delayed directory replay.
+  auto directories = fs.directory_entries();
+  // Don't use an unordered_set<std::filesystem::path> here, this will break
+  // on macOS 13 due to clang not knowing how to hash std::filesystem::path.
+  std::unordered_set<std::string> matched_dirs;
   bool finished = false;
   scope_exit cleanup([&] {
     if (!finished) {
@@ -334,10 +339,6 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
       [&fs] { return fs.entries_in_data_order(); });
   auto ordered_entries = prepare_entries.get_future();
   compat::jthread prepare_thread(std::move(prepare_entries));
-
-  // Don't use an unordered_set<std::filesystem::path> here, this will break
-  // on macOS 13 due to clang not knowing how to hash std::filesystem::path.
-  std::unordered_set<std::string> matched_dirs;
 
   if (matcher) {
     std::unordered_set<file_stat::ino_type> seen_hardlinks;
@@ -386,7 +387,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     if (matcher) {
       if (match_count == 0) {
         LOG_WARN << "no matching files found";
-        writer_->finish_directories();
+        writer_->submit_directories(0, {});
         auto const success = writer_->finish();
         finished = true;
         return success;
@@ -425,8 +426,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     auto path = entry.unix_path();
 
     if (matcher) {
-      if (inode.is_directory() ? !matched_dirs.contains(path)
-                               : !matcher->match(path)) {
+      if (!matcher->match(path)) {
         return;
       }
     }
@@ -454,11 +454,19 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     writer_->submit(std::move(output));
   };
 
-  for (auto const& entry : fs.directory_entries()) {
-    submit(entry);
-  }
-
-  writer_->finish_directories();
+  writer_->submit_directories(
+      directories.size(), [&](size_t index) -> std::optional<filesystem_entry> {
+        auto const entry = directories.at(index);
+        if (entry.is_root()) {
+          return std::nullopt;
+        }
+        auto path = entry.unix_path();
+        if (matcher && !matched_dirs.contains(path)) {
+          return std::nullopt;
+        }
+        return filesystem_entry{.path = std::move(path),
+                                .stat = fs.getattr(entry.inode())};
+      });
 
   for (auto const& entry : ordered_entries.get()) {
     if (!entry.inode().is_directory()) {

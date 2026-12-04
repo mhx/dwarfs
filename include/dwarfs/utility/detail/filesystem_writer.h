@@ -28,6 +28,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -92,6 +93,11 @@ class filesystem_writer {
  public:
   // May be invoked concurrently by disk writer threads.
   using progress_callback = std::function<void(uint64_t)>;
+  // Indexed, repeatable directory traversal in parent-before-child order.
+  // A std::nullopt entry is skipped. The source and its captures must remain
+  // valid until after finish() or abort().
+  using directory_source =
+      std::function<std::optional<filesystem_entry>(size_t)>;
 
   virtual ~filesystem_writer() = default;
 
@@ -99,11 +105,10 @@ class filesystem_writer {
   begin(file_data_source& source, filesystem_extractor_options const& opts,
         progress_callback progress) = 0;
 
-  // Submit directories in parent-before-child order, then call
-  // finish_directories() before submitting non-directory entries. This
-  // preserves creation order but need not wait for directory jobs to finish.
+  // Submit the directory phase before submitting non-directory entries.
+  // This preserves creation order but need not wait for directory jobs.
+  virtual void submit_directories(size_t count, directory_source source) = 0;
   virtual void submit(filesystem_entry entry) = 0;
-  virtual void finish_directories() = 0;
   virtual bool finish() = 0;
   virtual void abort() noexcept = 0;
   virtual void close() = 0;

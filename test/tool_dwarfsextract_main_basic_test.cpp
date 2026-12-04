@@ -180,7 +180,14 @@ class recording_writer final : public extraction::filesystem_writer {
     }
   }
 
-  void finish_directories() override { directories_finished_ = true; }
+  void submit_directories(size_t count, directory_source source) override {
+    for (size_t i = 0; i < count; ++i) {
+      if (auto entry = source(i)) {
+        submit(std::move(*entry));
+      }
+    }
+    directories_finished_ = true;
+  }
 
   bool finish() override {
     source_ = nullptr;

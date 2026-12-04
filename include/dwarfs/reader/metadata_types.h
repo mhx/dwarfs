@@ -234,6 +234,7 @@ class dir_entry_view_iterable {
   std::default_sentinel_t end() const noexcept { return {}; }
 
   size_t size() const noexcept;
+  dir_entry_view at(size_t index) const;
 
  private:
   explicit dir_entry_view_iterable(std::unique_ptr<dir_entry_range> range)

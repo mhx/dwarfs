@@ -1438,16 +1438,8 @@ class native_disk_writer final : public filesystem_writer {
     DWARFS_CHECK(source_ && workers_, "no extraction active");
     check_worker_error();
 
-    disk_entry entry{.path = fs::path(string_to_u8string(input.path)),
-                     .stat = std::move(input.stat),
-                     .symlink_target = std::move(input.symlink_target),
-                     .symlink_type = input.symlink_type};
-    entry.path.make_preferred();
-    validate_path(entry.path);
-
-    DWARFS_CHECK(num_workers_ == 1 || !entry.stat.is_directory() ||
-                     workers_->size() == 1,
-                 "directory submitted after starting parallel writers");
+    auto entry = make_disk_entry(std::move(input));
+    DWARFS_CHECK(!entry.stat.is_directory(), "unexpected directory entry");
 
     auto const inode = entry.stat.ino();
     hardlink_info* primary{nullptr};
@@ -1490,39 +1482,44 @@ class native_disk_writer final : public filesystem_writer {
 
     check_worker_error();
 
-    auto const accepted = workers_->add_job([this, entry = std::move(entry),
-                                             data = std::move(data), primary,
-                                             link_target]() mutable {
-      if (hard_error_) {
-        return;
-      }
+    enqueue([this, entry = std::move(entry), data = std::move(data), primary,
+             link_target]() mutable {
+      log_entry(entry);
 
-      try {
-        log_entry(entry);
-
-        if (link_target) {
-          write_hardlink(entry, *link_target);
-        } else if (!write_entry(entry, data) && primary) {
-          primary->failed = true;
-        }
-      } catch (...) {
-        // Publish only the first fatal error, before setting the flag.
-        std::lock_guard lock(worker_error_mx_);
-
-        if (!hard_error_) {
-          worker_error_ = std::current_exception();
-          hard_error_ = true;
-        }
+      if (link_target) {
+        write_hardlink(entry, *link_target);
+      } else if (!write_entry(entry, data) && primary) {
+        primary->failed = true;
       }
     });
-
-    if (!accepted) {
-      DWARFS_THROW(runtime_error, "disk writer queue stopped");
-    }
   }
 
-  void finish_directories() override {
+  void submit_directories(size_t count, directory_source source) override {
     DWARFS_CHECK(source_ && workers_, "no extraction active");
+    DWARFS_CHECK(workers_->size() == 1 && !directory_source_,
+                 "directory phase already submitted");
+
+    directory_source_ = std::move(source);
+
+    for (size_t i = 0; i < count; ++i) {
+      check_worker_error();
+
+      if (auto input = directory_source_(i)) {
+        auto entry = make_disk_entry(std::move(*input));
+
+        if (!entry.stat.is_directory()) {
+          DWARFS_THROW(runtime_error, "expected directory entry");
+        }
+
+        enqueue([this, entry = std::move(entry), i] {
+          log_entry(entry);
+          ops_->create_directory(entry.path);
+          // Only the single directory worker updates this watermark. Skipped
+          // indices can be replayed as well, since selection is repeatable.
+          directories_written_ = i + 1;
+        });
+      }
+    }
 
     // Directory creation must remain in parent-before-child order. Only
     // start the full pool once the directory phase has completed.
@@ -1550,12 +1547,9 @@ class native_disk_writer final : public filesystem_writer {
 
     ops_->clear_directory_cache();
 
-    // directory_entries() visits parents before children, so restoring
-    // metadata in reverse order also handles restrictive directory modes.
-    while (!directories_.empty()) {
-      auto entry = std::move(directories_.back());
-      directories_.pop_back();
-      ops_->finish_directory(entry);
+    // Restore directory metadata in reverse creation order.
+    while (directories_written_ > 0) {
+      finish_next_directory();
     }
 
     auto const errors = soft_error_.load();
@@ -1582,12 +1576,9 @@ class native_disk_writer final : public filesystem_writer {
     }
 
     // Restore directory metadata on a best-effort basis.
-    while (!directories_.empty()) {
-      auto entry = std::move(directories_.back());
-      directories_.pop_back();
-
+    while (directories_written_ > 0) {
       try {
-        ops_->finish_directory(entry);
+        finish_next_directory();
       } catch (...) {
         try {
           LOG_WARN << exception_str(std::current_exception());
@@ -1597,6 +1588,7 @@ class native_disk_writer final : public filesystem_writer {
       }
     }
 
+    directory_source_ = {};
     deferred_links_.clear();
     links_.clear();
     worker_error_ = {};
@@ -1617,6 +1609,50 @@ class native_disk_writer final : public filesystem_writer {
     fs::path path;
     bool failed{false};
   };
+
+  static disk_entry make_disk_entry(filesystem_entry input) {
+    disk_entry entry{.path = fs::path(string_to_u8string(input.path)),
+                     .stat = std::move(input.stat),
+                     .symlink_target = std::move(input.symlink_target),
+                     .symlink_type = input.symlink_type};
+    entry.path.make_preferred();
+    validate_path(entry.path);
+    return entry;
+  }
+
+  void finish_next_directory() {
+    // Decrement before doing any work, including materializing the entry,
+    // so abort() can continue with the remaining directories on failure.
+    if (auto input = directory_source_(--directories_written_)) {
+      ops_->finish_directory(make_disk_entry(std::move(*input)));
+    }
+  }
+
+  template <typename Job>
+  void enqueue(Job job) {
+    auto const accepted =
+        workers_->add_job([this, job = std::move(job)]() mutable {
+          if (hard_error_) {
+            return;
+          }
+
+          try {
+            job();
+          } catch (...) {
+            // Publish only the first fatal error, before setting the flag.
+            std::lock_guard lock(worker_error_mx_);
+
+            if (!hard_error_) {
+              worker_error_ = std::current_exception();
+              hard_error_ = true;
+            }
+          }
+        });
+
+    if (!accepted) {
+      DWARFS_THROW(runtime_error, "disk writer queue stopped");
+    }
+  }
 
   void start_workers(size_t count) {
     workers_ = std::make_unique<basic_worker_group<>>(
@@ -1651,13 +1687,8 @@ class native_disk_writer final : public filesystem_writer {
     }
   }
 
-  bool write_entry(disk_entry& entry, prepared_file_data& data) {
+  bool write_entry(disk_entry const& entry, prepared_file_data& data) {
     switch (entry.stat.type()) {
-    case posix_file_type::directory:
-      ops_->create_directory(entry.path);
-      directories_.push_back(std::move(entry));
-      break;
-
     case posix_file_type::regular:
       return write_file(entry, data);
 
@@ -1761,7 +1792,8 @@ class native_disk_writer final : public filesystem_writer {
   std::mutex worker_error_mx_;
   std::exception_ptr worker_error_;
   std::atomic<size_t> soft_error_{0};
-  std::vector<disk_entry> directories_;
+  directory_source directory_source_;
+  size_t directories_written_{0};
   // Only the submitting thread accesses the map itself. References remain
   // valid across insertions. Each primary job owns its entry's failure flag.
   // Aliases read the flag in FIFO order or after all workers have joined.

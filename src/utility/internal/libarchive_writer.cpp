@@ -149,8 +149,13 @@ class libarchive_writer final : public filesystem_writer {
 
   void submit(filesystem_entry entry) override;
 
-  void finish_directories() override {
+  void submit_directories(size_t count, directory_source source) override {
     DWARFS_CHECK(source_ && workers_, "no extraction active");
+    for (size_t i = 0; i < count; ++i) {
+      if (auto entry = source(i)) {
+        submit(std::move(*entry));
+      }
+    }
     check_worker_error();
   }
 

@@ -32,6 +32,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -202,6 +203,12 @@ class native_disk_writer_test : public ::testing::TestWithParam<size_t> {
     EXPECT_EQ(file_data_mode::data_extents_only, caps.data_mode);
   }
 
+  void submit_directories(std::vector<filesystem_entry> entries = {}) {
+    auto const count = entries.size();
+    writer_->submit_directories(count, [entries = std::move(entries)](
+                                           size_t i) { return entries.at(i); });
+  }
+
   filesystem_entry
   add_file(std::string path, file_stat::ino_type inode, std::string data) {
     auto const size = static_cast<file_stat::off_type>(data.size());
@@ -257,8 +264,7 @@ TEST_P(native_disk_writer_test, existing_symlinks) {
 
   auto extract = [&] {
     begin();
-    writer_->submit(directory);
-    writer_->finish_directories();
+    submit_directories({directory});
 
     for (auto const& entry : entries) {
       writer_->submit(entry);
@@ -304,7 +310,7 @@ TEST_P(native_disk_writer_test, fifo) {
 
   for (int i = 0; i < 2; ++i) {
     begin();
-    writer_->finish_directories();
+    submit_directories();
     writer_->submit(entry);
     ASSERT_TRUE(finish());
     ASSERT_EQ(fs::file_type::fifo,
@@ -335,7 +341,7 @@ TEST_P(native_disk_writer_test, read_error) {
 
   auto extract = [&](bool continue_on_error) {
     begin({.continue_on_error = continue_on_error});
-    writer_->finish_directories();
+    submit_directories();
     writer_->submit(bad);
     writer_->submit(alias1);
     writer_->submit(alias2);
@@ -394,8 +400,7 @@ TEST_P(native_disk_writer_test, metadata_warning) {
   dir.stat.set_mtimespec(12345, 1000000000);
 
   begin();
-  writer_->submit(dir);
-  writer_->finish_directories();
+  submit_directories({dir});
   writer_->submit(file);
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "file"));
@@ -403,6 +408,74 @@ TEST_P(native_disk_writer_test, metadata_warning) {
   EXPECT_EQ(6, progress_.load());
   EXPECT_THAT(lgr_.as_string(),
               ::testing::HasSubstr("cannot restore metadata"));
+}
+
+TEST_P(native_disk_writer_test, directory_replay) {
+  auto const directory =
+      make_entry("dir", 1, posix_file_type::directory | 0755, 0, 1, 12345);
+  auto const child =
+      make_entry("dir/sub", 2, posix_file_type::directory | 0755, 0, 1, 23456);
+  auto const missing_parent =
+      make_entry("missing/child", 3, posix_file_type::directory | 0755);
+  auto const untouched =
+      make_entry("untouched", 4, posix_file_type::directory | 0755);
+
+  for (bool const fail : {false, true}) {
+    SCOPED_TRACE(fail);
+
+    std::vector<size_t> replayed;
+    bool replay = false;
+    begin();
+    scope_exit cleanup([&] { writer_->abort(); });
+
+    auto source = [&](size_t i) -> std::optional<filesystem_entry> {
+      if (replay) {
+        replayed.push_back(i);
+      }
+
+      switch (i) {
+      case 0:
+        return directory;
+      case 1:
+        return std::nullopt;
+      case 2:
+        return child;
+      case 3:
+        return missing_parent;
+      case 4:
+        return untouched;
+      default:
+        throw std::out_of_range("unexpected directory index");
+      }
+    };
+
+    if (fail) {
+      EXPECT_THROW(
+          {
+            writer_->submit_directories(5, source);
+            replay = true;
+            finish();
+          },
+          fs::filesystem_error);
+      replay = true;
+      abort();
+    } else {
+      writer_->submit_directories(3, source);
+      replay = true;
+      ASSERT_TRUE(finish());
+    }
+
+    EXPECT_THAT(replayed, ::testing::ElementsAre(2, 1, 0));
+
+    for (auto const& expected : {directory, child}) {
+      file_stat const actual(destination_.path() / expected.path);
+      ASSERT_FALSE(actual.error()) << expected.path;
+      EXPECT_EQ(expected.stat.mtime(), actual.mtime()) << expected.path;
+    }
+
+    EXPECT_FALSE(fs::exists(destination_.path() / untouched.path));
+    EXPECT_FALSE(fs::exists(destination_.path() / missing_parent.path));
+  }
 }
 
 TEST_P(native_disk_writer_test, invalid_root) {
@@ -422,7 +495,7 @@ TEST_P(native_disk_writer_test, invalid_root) {
 
   auto const entry = add_file("extracted", 1, "inside");
   begin();
-  writer_->finish_directories();
+  submit_directories();
   writer_->submit(entry);
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "extracted"));
@@ -446,7 +519,7 @@ TEST_P(native_disk_writer_test, invalid_path) {
   for (auto const& path : paths) {
     SCOPED_TRACE(path);
     begin();
-    writer_->finish_directories();
+    submit_directories();
     auto const entry = make_entry(path, 1, posix_file_type::regular | 0644, 1);
     EXPECT_THAT([&] { writer_->submit(entry); },
                 ::testing::ThrowsMessage<fs::filesystem_error>(
@@ -464,7 +537,7 @@ TEST_P(native_disk_writer_test, invalid_file_data_range) {
     SCOPED_TRACE(offset);
     source_.files[1] = {entry.stat.size(), {{offset, "xx"}}};
     begin();
-    writer_->finish_directories();
+    submit_directories();
     writer_->submit(entry);
     EXPECT_THAT([&] { finish(); },
                 ::testing::ThrowsMessage<dwarfs::runtime_error>(
@@ -475,7 +548,7 @@ TEST_P(native_disk_writer_test, invalid_file_data_range) {
 
   source_.files[1] = {entry.stat.size(), {{0, "good"}}};
   begin();
-  writer_->finish_directories();
+  submit_directories();
   writer_->submit(entry);
   ASSERT_TRUE(finish());
   EXPECT_EQ("good", dwarfs::read_file(destination_.path() / "file"));
@@ -499,7 +572,7 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
   for (auto const& entry : entries) {
     SCOPED_TRACE(entry.path);
     begin();
-    writer_->finish_directories();
+    submit_directories();
     writer_->submit(entry);
     EXPECT_THROW(finish(), fs::filesystem_error);
     abort();
@@ -511,7 +584,7 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
   fs::create_directory(dir / "sub");
   auto const entry = add_file("dir/sub/file", 3, "inside");
   begin();
-  writer_->finish_directories();
+  submit_directories();
   writer_->submit(entry);
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(dir / "sub" / "file"));
@@ -530,8 +603,7 @@ TEST_P(native_disk_writer_test, nested_file_collisions) {
                         add_file("dir/hardlink", 3, "inside")};
 
   begin();
-  writer_->submit(make_entry("dir", 1, posix_file_type::directory | 0755));
-  writer_->finish_directories();
+  submit_directories({make_entry("dir", 1, posix_file_type::directory | 0755)});
 
   for (auto const& entry : entries) {
     writer_->submit(entry);
@@ -580,9 +652,7 @@ TEST_P(native_disk_writer_test, restrictive_directories) {
     fs::permissions(dir, mode);
 
     begin();
-    writer_->submit(directory);
-    writer_->submit(child);
-    writer_->finish_directories();
+    submit_directories({directory, child});
     writer_->submit(entry);
 
     if (fail) {
@@ -625,12 +695,10 @@ TEST_P(native_disk_writer_test, directory_cache_eviction) {
 
   begin();
 
-  for (int i = 0; i < kNumDirectories; ++i) {
-    writer_->submit(make_entry(fmt::format("dir{}", i), i + 1,
-                               posix_file_type::directory | 0755));
-  }
-
-  writer_->finish_directories();
+  writer_->submit_directories(kNumDirectories, [](size_t i) {
+    return make_entry(fmt::format("dir{}", i), i + 1,
+                      posix_file_type::directory | 0755);
+  });
 
   for (auto const& entry : entries) {
     writer_->submit(entry);
@@ -664,9 +732,9 @@ TEST_P(native_disk_writer_test, concurrent_writes) {
   }
 
   begin();
-  writer_->submit(make_entry("dir", 1, posix_file_type::directory | 0755));
-  writer_->submit(make_entry("dir/sub", 2, posix_file_type::directory | 0755));
-  writer_->finish_directories();
+  submit_directories(
+      {make_entry("dir", 1, posix_file_type::directory | 0755),
+       make_entry("dir/sub", 2, posix_file_type::directory | 0755)});
   writer_->submit(first);
 
   for (size_t i = 0; i < kNumAliases; ++i) {
@@ -707,7 +775,7 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
     }
 
     begin({.continue_on_error = continue_on_error});
-    writer_->finish_directories();
+    submit_directories();
 
     auto extract = [&] {
       writer_->submit(first);
@@ -736,7 +804,7 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
   }
 
   begin();
-  writer_->finish_directories();
+  submit_directories();
   writer_->submit(first);
   writer_->submit(second);
   ASSERT_TRUE(finish());
@@ -782,7 +850,7 @@ TEST_P(native_disk_writer_test, cancel_in_progress_write) {
       }
     }
   });
-  writer_->finish_directories();
+  submit_directories();
   writer_->submit(first);
   writer_->submit(second);
 
@@ -811,7 +879,7 @@ TEST_P(native_disk_writer_test, existing_hardlinks) {
   }
 
   begin();
-  writer_->finish_directories();
+  submit_directories();
 
   for (auto const& entry : entries) {
     writer_->submit(entry);
@@ -850,7 +918,7 @@ TEST_P(native_disk_writer_test, hardlink_map_growth) {
   source_.files.at(1).fail_after = 0;
 
   begin({.continue_on_error = true});
-  writer_->finish_directories();
+  submit_directories();
 
   for (size_t i = 0; i < entries.size(); ++i) {
     writer_->submit(entries[i]);
