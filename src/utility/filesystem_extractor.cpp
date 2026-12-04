@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include <dwarfs/config.h>
@@ -62,35 +63,57 @@ using namespace dwarfs::utility::detail;
 
 #ifdef _WIN32
 // Windows has different symbolic link types for files and directories.
-// When extracting to disk, we try to resolve the link target within the
-// image to determine the correct type.
-symlink_target_type symlink_type_in_image(reader::filesystem_v2_lite const& fs,
-                                          std::string_view link_path,
-                                          std::string_view link_target) {
-  auto to_path = [](std::string_view s) {
-    return std::filesystem::path(string_to_u8string(std::string(s)));
-  };
-
-  auto parent = to_path(link_path).parent_path();
-  auto target = to_path(link_target);
+// Resolve simple relative targets in the image, using source path semantics.
+symlink_target_type
+symlink_type_in_image(reader::filesystem_v2_lite const& fs,
+                      reader::dir_entry_view link, std::string_view target,
+                      reader::path_style style) {
+  std::string next_target;
 
   for (int hops = 0; hops < 100; ++hops) {
-    if (target.is_absolute() || target.has_root_name()) {
+    if (target.empty() || target.starts_with('/') ||
+        (style == reader::path_style::windows && target.size() >= 2 &&
+         target[1] == ':')) {
       break;
     }
 
-    auto path = (parent / target).lexically_normal();
-    auto resolved = u8string_to_string(path.generic_u8string());
-    if (resolved == ".." || resolved.starts_with("../")) {
+    auto resolved = link.parent();
+    auto remaining = target;
+
+    while (resolved && !remaining.empty()) {
+      auto const inode = resolved->inode();
+      if (!inode.is_directory()) {
+        return symlink_target_type::unknown;
+      }
+
+      auto const sep = remaining.find('/');
+      auto const name = remaining.substr(0, sep);
+
+      if (name == "..") {
+        resolved = resolved->parent();
+      } else if (!name.empty() && name != ".") {
+        // find(inode, name) takes the externally visible inode number.
+        auto const ino = fs.getattr(inode, {.no_size = true}).ino();
+        if (!std::in_range<int>(ino)) {
+          return symlink_target_type::unknown;
+        }
+        resolved = fs.find(static_cast<int>(ino), name);
+      }
+
+      if (sep == std::string_view::npos) {
+        break;
+      }
+      remaining.remove_prefix(sep + 1);
+      if (remaining.empty() && resolved && !resolved->inode().is_directory()) {
+        return symlink_target_type::unknown;
+      }
+    }
+
+    if (!resolved) {
       break;
     }
 
-    auto entry = fs.find(resolved);
-    if (!entry) {
-      break;
-    }
-
-    auto inode = entry->inode();
+    auto const inode = resolved->inode();
     if (inode.is_directory()) {
       return symlink_target_type::directory;
     }
@@ -99,13 +122,13 @@ symlink_target_type symlink_type_in_image(reader::filesystem_v2_lite const& fs,
     }
 
     std::error_code ec;
-    auto next_target = fs.readlink(inode, reader::readlink_mode::posix, ec);
+    next_target = fs.readlink(inode, reader::readlink_mode::posix, ec);
     if (ec) {
       break;
     }
 
-    parent = path.parent_path();
-    target = to_path(next_target);
+    link = std::move(*resolved);
+    target = next_target;
   }
 
   return symlink_target_type::unknown;
@@ -430,6 +453,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
   }
 
   auto const count = entries->size();
+  auto const source_style = fs.source_path_style();
 
   for (size_t i = matcher ? dir_count : 0; i < count; ++i) {
     auto const entry = entries->at(i);
@@ -446,6 +470,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
       std::error_code ec;
       output.symlink_target =
           fs.readlink(inode, reader::readlink_mode::posix, ec);
+      output.symlink_target_style = source_style;
 
       if (ec) {
         LOG_ERROR << "readlink() failed: " << ec.message();
@@ -454,8 +479,8 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 
 #ifdef _WIN32
       if (caps.needs_symlink_target_type) {
-        output.symlink_type =
-            symlink_type_in_image(fs, output.path, *output.symlink_target);
+        output.symlink_type = symlink_type_in_image(
+            fs, entry, *output.symlink_target, source_style);
       }
 #endif
     }

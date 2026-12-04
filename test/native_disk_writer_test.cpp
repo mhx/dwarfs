@@ -553,6 +553,41 @@ TEST_P(native_disk_writer_test, valid_path_components) {
   }
 }
 
+TEST_P(native_disk_writer_test, invalid_symlink_target) {
+  std::vector<std::string> targets{std::string{"embedded\0nul", 12}};
+#ifdef _WIN32
+  targets.insert(targets.end(), {"dir\\file", "C:relative", "C:/absolute",
+                                 "//host/share", "dir/CON", "file?"});
+#endif
+  for (auto const& target : targets) {
+    SCOPED_TRACE(target);
+    begin();
+    submit_directories();
+    auto entry = make_entry("link", 1, posix_file_type::symlink | 0777,
+                            static_cast<file_stat::off_type>(target.size()));
+    entry.symlink_target = target;
+    writer_->submit(std::move(entry));
+    EXPECT_THAT([&] { finish(); },
+                ::testing::ThrowsMessage<fs::filesystem_error>(
+                    ::testing::HasSubstr("invalid symlink target")));
+    abort();
+    EXPECT_TRUE(fs::is_empty(destination_.path()));
+  }
+}
+
+#ifndef _WIN32
+TEST_P(native_disk_writer_test, posix_symlink_target) {
+  begin();
+  submit_directories();
+  auto entry = make_entry("link", 1, posix_file_type::symlink | 0777, 9);
+  entry.symlink_target = "dir\\file.";
+  writer_->submit(std::move(entry));
+  ASSERT_TRUE(finish());
+  EXPECT_EQ(fs::path("dir\\file."),
+            fs::read_symlink(destination_.path() / "link"));
+}
+#endif
+
 TEST_P(native_disk_writer_test, invalid_directory_path) {
   auto const dir = make_entry("dir", 1, posix_file_type::directory | 0755);
   auto const invalid =

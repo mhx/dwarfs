@@ -85,6 +85,7 @@ struct disk_entry {
   fs::path path;
   file_stat stat;
   std::optional<std::string> symlink_target;
+  reader::path_style symlink_target_style;
   symlink_target_type symlink_type;
 };
 
@@ -121,6 +122,38 @@ bool is_reserved_windows_name(std::string_view name) {
 
   return false;
 }
+
+bool is_valid_windows_component(std::string_view name) {
+  return name.find_first_of("\\<>:\"|?*") == std::string_view::npos &&
+         name.back() != '.' && name.back() != ' ' &&
+         std::ranges::none_of(name, [](unsigned char c) { return c < 32; }) &&
+         !is_reserved_windows_name(name);
+}
+
+// Check if a POSIX path has the same meaning on Windows.
+bool is_valid_posix_target_on_windows(std::string_view target) {
+  if (target.starts_with("//")) {
+    return false; // would become a UNC path
+  }
+
+  while (!target.empty()) {
+    auto const sep = target.find('/');
+    auto const name = target.substr(0, sep);
+
+    if (!(name.empty() || name == "." || name == ".." ||
+          is_valid_windows_component(name))) {
+      return false;
+    }
+
+    if (sep == std::string_view::npos) {
+      break;
+    }
+
+    target.remove_prefix(sep + 1);
+  }
+
+  return true;
+}
 #endif
 
 // Entry paths are always UTF-8 with '/' separators.
@@ -140,10 +173,7 @@ void validate_path(std::string const& path) {
     }
 
 #ifdef _WIN32
-    if (name.find_first_of("\\<>:\"|?*") != std::string_view::npos ||
-        name.back() == '.' || name.back() == ' ' ||
-        std::ranges::any_of(name, [](unsigned char c) { return c < 32; }) ||
-        is_reserved_windows_name(name)) {
+    if (!is_valid_windows_component(name)) {
       invalid_path(path);
     }
 #endif
@@ -381,7 +411,7 @@ class disk_write_ops {
     auto const name = entry.path.filename();
     auto const& target = entry.symlink_target.value();
 
-    if (target.find('\0') != std::string::npos) {
+    if (target.contains('\0')) {
       fail("invalid symlink target", entry.path, EINVAL);
     }
 
@@ -1037,11 +1067,18 @@ class disk_write_ops {
     auto const full = root_ / entry.path;
     auto const& target = entry.symlink_target.value();
 
-    if (target.find('\0') != std::string::npos) {
+    if (target.contains('\0') ||
+        (entry.symlink_target_style == reader::path_style::posix &&
+         !is_valid_posix_target_on_windows(target))) {
       fail("invalid symlink target", entry.path, ERROR_INVALID_PARAMETER);
     }
 
     auto linkpath = fs::path(string_to_u8string(target));
+
+    if (!is_well_formed_utf16_path(linkpath)) {
+      fail("invalid symlink target", entry.path, ERROR_INVALID_PARAMETER);
+    }
+
     linkpath.make_preferred();
 
     auto const native = extended_path(full);
@@ -1648,6 +1685,7 @@ class native_disk_writer final : public filesystem_writer {
     return {.path = make_disk_path(input.path),
             .stat = std::move(input.stat),
             .symlink_target = std::move(input.symlink_target),
+            .symlink_target_style = input.symlink_target_style,
             .symlink_type = input.symlink_type};
   }
 

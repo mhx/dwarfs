@@ -38,6 +38,7 @@
 
 #include <dwarfs/detail/file_extent_info.h>
 #include <dwarfs/file_stat.h>
+#include <dwarfs/reader/metadata_types.h>
 
 namespace dwarfs::utility {
 
@@ -54,7 +55,9 @@ struct filesystem_entry {
   std::string path;
   // stat.ino() is used to identify source data
   file_stat stat;
+  // target in readlink_mode::posix format
   std::optional<std::string> symlink_target{};
+  reader::path_style symlink_target_style{reader::path_style::posix};
   symlink_target_type symlink_type{symlink_target_type::unknown};
 };
 

@@ -115,9 +115,12 @@ class recording_writer final : public extraction::filesystem_writer {
     progress_ = std::move(progress);
     paths.clear();
     contents.clear();
+    symlinks.clear();
     directories_finished_ = false;
     hardlinks_ = !opts.disable_hardlinks;
-    return {.supports_hardlinks = hardlinks_, .data_mode = mode};
+    return {.supports_hardlinks = hardlinks_,
+            .needs_symlink_target_type = needs_symlink_target_type,
+            .data_mode = mode};
   }
 
   void
@@ -144,7 +147,8 @@ class recording_writer final : public extraction::filesystem_writer {
     EXPECT_TRUE(directories_finished_);
 
     if (entry.stat.is_symlink()) {
-      EXPECT_EQ(entry.symlink_target, "sparse");
+      ASSERT_TRUE(entry.symlink_target);
+      symlinks.emplace(path, entry);
       if (progress_) {
         progress_(entry.stat.size());
       }
@@ -213,11 +217,13 @@ class recording_writer final : public extraction::filesystem_writer {
 
   extraction::file_data_mode mode{
       extraction::file_data_mode::data_extents_only};
+  bool needs_symlink_target_type{false};
   bool fail_after_prepare{false};
   bool recoverable_error{false};
   size_t aborts{0};
   std::vector<std::string> paths;
   std::map<std::string, std::string> contents;
+  std::map<std::string, extraction::filesystem_entry> symlinks;
 
  private:
   extraction::file_data_source* source_{nullptr};
@@ -262,6 +268,8 @@ TEST(dwarfsextract_test, injected_writer) {
   EXPECT_THAT(recorder->paths,
               ::testing::UnorderedElementsAre("dir", "dir/alias", "dir/sparse",
                                               "dir/link"));
+  ASSERT_EQ(1, recorder->symlinks.size());
+  EXPECT_EQ("sparse", recorder->symlinks.at("dir/link").symlink_target);
   ASSERT_EQ(1, recorder->contents.size());
   EXPECT_EQ(expected, recorder->contents.begin()->second);
   auto pi = extractor.get_progress();
@@ -304,6 +312,124 @@ TEST(dwarfsextract_test, injected_writer) {
   EXPECT_EQ(1, recorder->aborts);
   extractor.close();
 }
+
+#ifdef _WIN32
+TEST(dwarfsextract_test, symlink_source_path_style) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_dir("/dir");
+  t.os->add_dir("/dir/sub");
+  t.os->add_file("/dir/sub/file", "file");
+  t.os->add_symlink("/direct", "dir/sub");
+  t.os->add_symlink("/backslash", "dir\\sub");
+  t.os->add_symlink("/dir/relative", "../dir/sub");
+  t.os->add_symlink("/dir/chain", "../direct");
+  t.os->add_symlink("/dir/file_link", "sub/file");
+  t.os->add_symlink("/dir/root", "..");
+  t.os->add_symlink("/ambiguous", "direct/../dir");
+  t.os->add_symlink("/missing", "missing/../dir");
+  t.os->add_symlink("/absolute", "/dir/sub");
+  t.os->add_symlink("/drive", "C:dir");
+  t.os->add_symlink("/cycle", "cycle");
+  t.os->add_symlink("/escape", "../dir");
+  t.os->add_symlink("/trailing", "dir/sub/");
+  t.os->add_symlink("/file_slash", "dir/sub/file/");
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+
+  using enum extraction::symlink_target_type;
+
+  for (auto const source : {fs_source_os::os_linux, fs_source_os::os_windows}) {
+    SCOPED_TRACE(source);
+
+    bool const windows = source == fs_source_os::os_windows;
+    auto options = default_fs_opts;
+    options.metadata.source_os_hint = source;
+    // The type lookup must also work with externally offset inode numbers.
+    options.inode_offset = 42;
+    auto image = t.fs_from_file("image.dwarfs", options);
+
+    utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+    auto mock = std::make_unique<recording_writer>();
+    auto* recorder = mock.get();
+    recorder->needs_symlink_target_type = true;
+    extractor.open_writer(std::move(mock));
+
+    ASSERT_TRUE(extractor.extract(image));
+
+    auto const check = [&](std::string const& name, std::string const& target,
+                           extraction::symlink_target_type type) {
+      SCOPED_TRACE(name);
+      auto const& entry = recorder->symlinks.at(name);
+      EXPECT_EQ(target, entry.symlink_target);
+      EXPECT_EQ(windows ? reader::path_style::windows
+                        : reader::path_style::posix,
+                entry.symlink_target_style);
+      EXPECT_EQ(type, entry.symlink_type);
+    };
+
+    check("direct", "dir/sub", directory);
+    check("backslash", windows ? "dir/sub" : "dir\\sub",
+          windows ? directory : unknown);
+    check("dir/relative", "../dir/sub", directory);
+    check("dir/chain", "../direct", directory);
+    check("dir/file_link", "sub/file", file);
+    check("dir/root", "..", directory);
+    check("ambiguous", "direct/../dir", unknown);
+    check("missing", "missing/../dir", unknown);
+    check("absolute", "/dir/sub", unknown);
+    check("drive", "C:dir", unknown);
+    check("cycle", "cycle", unknown);
+    check("escape", "../dir", unknown);
+    check("trailing", "dir/sub/", directory);
+    check("file_slash", "dir/sub/file/", unknown);
+
+    extractor.close();
+  }
+}
+#endif
+
+#if !defined(_WIN32) && !defined(DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT)
+TEST(dwarfsextract_test, archive_symlink_source_path_style) {
+  utility::filesystem_extractor_archive_format const format{.name = "gnutar"};
+
+  if (!utility::filesystem_extractor::supports_format(format)) {
+    GTEST_SKIP() << "gnutar not supported";
+  }
+
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_symlink("/link", "dir\\file");
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "image.dwarfs", "-l3"})) << t.err();
+
+  for (auto const source : {fs_source_os::os_linux, fs_source_os::os_windows}) {
+    SCOPED_TRACE(source);
+
+    auto options = default_fs_opts;
+    options.metadata.source_os_hint = source;
+    auto image = t.fs_from_file("image.dwarfs", options);
+    std::ostringstream out;
+    utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
+    extractor.open_stream(out, format);
+    ASSERT_TRUE(extractor.extract(image));
+    extractor.close();
+
+    auto const archive = out.str();
+    std::unique_ptr<struct archive, decltype(&::archive_read_free)> ar(
+        ::archive_read_new(), ::archive_read_free);
+    ASSERT_EQ(ARCHIVE_OK, ::archive_read_support_format_all(ar.get()));
+    ASSERT_EQ(ARCHIVE_OK, ::archive_read_open_memory(ar.get(), archive.data(),
+                                                     archive.size()));
+    struct archive_entry* entry;
+    ASSERT_EQ(ARCHIVE_OK, ::archive_read_next_header(ar.get(), &entry));
+    ASSERT_EQ(AE_IFLNK, ::archive_entry_filetype(entry));
+    EXPECT_STREQ(source == fs_source_os::os_windows ? "dir/file" : "dir\\file",
+                 ::archive_entry_symlink(entry));
+    EXPECT_EQ(ARCHIVE_EOF, ::archive_read_next_header(ar.get(), &entry));
+  }
+}
+#endif
 
 TEST(dwarfsextract_test, progress_totals) {
   for (bool const symlinks : {false, true}) {
