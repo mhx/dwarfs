@@ -631,6 +631,7 @@ TEST(mkdwarfs_test, sparse_files_hardlinks_metadata) {
     EXPECT_EQ(1_TiB + 535_GiB + 29_KiB, vfs.total_fs_size);
     EXPECT_EQ((1_TiB + 535_GiB + 29_KiB) * 2, vfs.total_hardlink_size);
     EXPECT_EQ(29_KiB, vfs.total_allocated_fs_size);
+    EXPECT_EQ(58_KiB, vfs.total_allocated_hardlink_size);
   }
 
   auto rebuild_tester = [&image_file](std::string const& image_data) {
@@ -670,6 +671,7 @@ TEST(mkdwarfs_test, sparse_files_hardlinks_metadata) {
       EXPECT_EQ(5, vfs.files); // root dir + 4 files (no hardlinks)
       EXPECT_EQ(1, vfs.frsize);
       EXPECT_EQ(29_KiB, vfs.blocks);
+      EXPECT_EQ(58_KiB, vfs.total_allocated_hardlink_size);
     }
 
     {
@@ -699,6 +701,42 @@ TEST(mkdwarfs_test, sparse_files_hardlinks_metadata) {
       EXPECT_EQ(1, vfs.frsize);
       EXPECT_EQ(29_KiB + 1559_GiB, vfs.blocks);
     }
+  }
+}
+
+TEST(mkdwarfs_test, all_hole_hardlinks_metadata) {
+  for (bool const no_hardlink_table : {false, true}) {
+    SCOPED_TRACE(no_hardlink_table);
+
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    auto const stat =
+        t.os->add_file("/sparse", {{extent_kind::hole, 1_MiB}}, {.nlink = 2});
+    t.os->add("/hardlink", stat);
+
+    std::vector<std::string> args{"-i", "/", "-o", "-", "-l3"};
+    if (no_hardlink_table) {
+      args.push_back("--no-hardlink-table");
+    }
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    auto fs = t.fs_from_stdout();
+    EXPECT_TRUE(fs.has_sparse_files());
+    EXPECT_NO_FATAL_FAILURE(expect_same_inode(fs, "/sparse", "/hardlink"));
+
+    vfs_stat vfs;
+    fs.statvfs(&vfs);
+    EXPECT_EQ(1_MiB, vfs.total_fs_size);
+    EXPECT_EQ(0, vfs.total_allocated_fs_size);
+    EXPECT_EQ(1_MiB, vfs.total_hardlink_size);
+    EXPECT_EQ(0, vfs.total_allocated_hardlink_size);
+
+    // statvfs() alone cannot distinguish a stored zero from reconstruction.
+    auto const info = fs.info_as_json(
+        {.features = {reader::fsinfo_feature::metadata_full_dump}});
+    auto const& raw = info["full_metadata"];
+    ASSERT_TRUE(raw.contains("total_allocated_hardlink_size"));
+    EXPECT_EQ(0, raw["total_allocated_hardlink_size"]);
   }
 }
 
