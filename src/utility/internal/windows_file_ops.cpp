@@ -150,6 +150,46 @@ scoped_symlink_privilege::~scoped_symlink_privilege() {
   }
 }
 
+DWORD try_open_root(std::filesystem::path const& path, HANDLE& handle,
+                    bool& pinned) {
+  // Convert the selected DOS path without querying the normalized names of
+  // its ancestors (which may be inaccessible, e.g. on an SMB share).
+  UNICODE_STRING nt_name{};
+  handle = INVALID_HANDLE_VALUE;
+  pinned = false;
+
+  auto const conversion = ::RtlDosPathNameToNtPathName_U_WithStatus(
+      path.c_str(), &nt_name, nullptr, nullptr);
+  if (conversion < 0) {
+    return ::RtlNtStatusToDosError(conversion);
+  }
+  scope_exit free_nt_name([&] { ::RtlFreeUnicodeString(&nt_name); });
+
+  OBJECT_ATTRIBUTES attr;
+  InitializeObjectAttributes(&attr, &nt_name, OBJ_CASE_INSENSITIVE, nullptr,
+                             nullptr);
+  auto const open = [&](DWORD access) {
+    IO_STATUS_BLOCK iosb{};
+    return ::NtCreateFile(&handle, access | SYNCHRONIZE, &attr, &iosb, nullptr,
+                          FILE_ATTRIBUTE_NORMAL,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN,
+                          FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT |
+                              FILE_SYNCHRONOUS_IO_NONALERT,
+                          nullptr, 0);
+  };
+
+  if (open(FILE_READ_ATTRIBUTES | FILE_TRAVERSE) >= 0) {
+    pinned = true;
+    return ERROR_SUCCESS;
+  }
+
+  // Retry with attribute access using the same converted name, even if the
+  // caller supplied a relative path and the current directory has changed.
+  handle = INVALID_HANDLE_VALUE;
+  auto const status = open(FILE_READ_ATTRIBUTES);
+  return status >= 0 ? DWORD{ERROR_SUCCESS} : ::RtlNtStatusToDosError(status);
+}
+
 DWORD try_open_relative(HANDLE parent, std::filesystem::path const& path,
                         DWORD access, DWORD share, open_mode mode,
                         HANDLE& handle) {

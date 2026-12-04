@@ -38,6 +38,12 @@ namespace dwarfs::utility::internal::windows_file_ops {
 
 enum class open_mode { existing, create_file, create_directory };
 
+// Open the user-selected extraction root, following reparse points normally.
+// Unlike image entry paths, this may be an absolute or relative DOS path.
+// Try to pin it with traversal access, falling back to attribute access.
+DWORD try_open_root(std::filesystem::path const& path, HANDLE& handle,
+                    bool& pinned);
+
 // Open only the final path component relative to a validated parent handle,
 // without following a leaf reparse point. The caller keeps the parent handle
 // alive. Returns a Win32 error code.

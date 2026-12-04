@@ -846,83 +846,11 @@ class native_handle {
   HANDLE handle_{INVALID_HANDLE_VALUE};
 };
 
-std::wstring extended_path(fs::path const& path) {
-  auto name = path.native();
-  std::ranges::replace(name, L'/', L'\\');
-
-  if (name.starts_with(L"\\\\?\\")) {
-    return name;
-  }
-
-  if (name.starts_with(L"\\\\")) {
-    return L"\\\\?\\UNC\\" + name.substr(2);
-  }
-
-  return L"\\\\?\\" + name;
-}
-
-fs::path canonical_root(fs::path const& output) {
-  auto name = fs::canonical(output.empty() ? fs::path{"."} : output).native();
-  std::ranges::replace(name, L'/', L'\\');
-
-  // Use ordinary UNC syntax for std::filesystem path decomposition.
-  if (name.starts_with(L"\\\\?\\UNC\\")) {
-    name = L"\\\\" + name.substr(8);
-  } else if (name.starts_with(L"\\\\?\\")) {
-    name.erase(0, 4);
-  }
-
-  fs::path path(std::move(name));
-
-  if (!path.is_absolute()) {
-    fail("unsupported extraction root", output, ERROR_INVALID_NAME);
-  }
-
-  return path;
-}
-
 class disk_write_ops {
  public:
   disk_write_ops(logger& lgr, fs::path const& output)
       : LOG_PROXY_INIT(lgr)
-      , root_{canonical_root(output)} {
-    std::vector<fs::path> ancestors;
-    auto anchor = root_.root_path();
-
-    if (root_.root_name().native().starts_with(L"\\\\")) {
-      auto const relative = root_.relative_path();
-
-      if (relative.empty()) {
-        fail("invalid UNC extraction root", root_, ERROR_INVALID_NAME);
-      }
-
-      anchor /= *relative.begin();
-    }
-
-    for (auto path = root_;; path = path.parent_path()) {
-      ancestors.push_back(path);
-
-      if (path == anchor || path == path.parent_path()) {
-        break;
-      }
-    }
-
-    for (auto const& path : std::views::reverse(ancestors)) {
-      if (cache_enabled_) {
-        if (auto dir = try_pin_directory(nullptr, path)) {
-          root_handles_.push_back(std::move(*dir));
-          continue;
-        }
-
-        LOG_DEBUG << "directory cache disabled: cannot pin "
-                  << path_to_utf8_string_sanitized(path);
-
-        cache_enabled_ = false;
-      }
-
-      root_handles_.push_back(open_directory(nullptr, path));
-    }
-  }
+      , root_{open_root(output)} {}
 
   void clear_directory_cache() noexcept {
     std::lock_guard lock(directory_cache_mx_);
@@ -1175,20 +1103,31 @@ class disk_write_ops {
   }
 
  private:
-  static DWORD try_open_existing(HANDLE parent, fs::path const& path,
-                                 DWORD access, DWORD share, HANDLE& handle) {
-    if (parent) {
-      return windows_file_ops::try_open_relative(
-          parent, path, access, share, windows_file_ops::open_mode::existing,
-          handle);
+  native_handle open_root(fs::path const& output) {
+    auto const path = output.empty() ? fs::path{"."} : output;
+    HANDLE handle{INVALID_HANDLE_VALUE};
+
+    // The user chose the extraction root. Follow its path normally, but
+    // keep the resulting directory open and resolve image paths relative to it.
+    if (auto const err =
+            windows_file_ops::try_open_root(path, handle, cache_enabled_);
+        err != ERROR_SUCCESS) {
+      fail("open extraction root", path, err);
     }
 
-    handle = ::CreateFileW(
-        extended_path(path).c_str(), access, share, nullptr, OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    native_handle root(handle);
+    if (!cache_enabled_) {
+      LOG_DEBUG << "directory cache disabled: cannot pin "
+                << path_to_utf8_string_sanitized(path);
+    }
+    return root;
+  }
 
-    return handle != INVALID_HANDLE_VALUE ? DWORD{ERROR_SUCCESS}
-                                          : ::GetLastError();
+  static DWORD try_open_existing(HANDLE parent, fs::path const& path,
+                                 DWORD access, DWORD share, HANDLE& handle) {
+    return windows_file_ops::try_open_relative(
+        parent, path, access, share, windows_file_ops::open_mode::existing,
+        handle);
   }
 
   static native_handle open_existing(HANDLE parent, fs::path const& path,
@@ -1197,7 +1136,7 @@ class disk_write_ops {
 
     if (auto const err = try_open_existing(parent, path, access, share, handle);
         err != ERROR_SUCCESS) {
-      fail(parent ? "NtCreateFile" : "CreateFileW", path, err);
+      fail("NtCreateFile", path, err);
     }
 
     return native_handle(handle);
@@ -1254,12 +1193,11 @@ class disk_write_ops {
 
   std::vector<native_handle> open_parents_uncached(fs::path const& path) const {
     std::vector<native_handle> parents;
-    auto dir = root_;
+    fs::path dir;
 
     for (auto const& component : path.parent_path()) {
       dir /= component;
-      auto const parent =
-          parents.empty() ? root_handles_.back().get() : parents.back().get();
+      auto const parent = parents.empty() ? root_.get() : parents.back().get();
       parents.push_back(open_directory(parent, dir));
     }
 
@@ -1288,7 +1226,7 @@ class disk_write_ops {
       return parents.uncached.back().get();
     }
 
-    return root_handles_.back().get();
+    return root_.get();
   }
 
   static constexpr size_t kMaxCachedPaths{1024};
@@ -1322,8 +1260,7 @@ class disk_write_ops {
     cached_directory_refs_ = 0;
   }
 
-  parent_handles
-  open_parents(fs::path const& path, bool validate_ancestors = false) {
+  parent_handles open_parents(fs::path const& path) {
     auto const parent_path = path.parent_path();
     if (parent_path.empty()) {
       return {};
@@ -1353,14 +1290,8 @@ class disk_write_ops {
     }
 
     if (chain) {
-      if (validate_ancestors) {
-        for (auto const& dir : *chain) {
-          validate_directory(dir->handle, dir->path);
-        }
-      } else {
-        auto const& dir = chain->back();
-        validate_directory(dir->handle, dir->path);
-      }
+      auto const& dir = chain->back();
+      validate_directory(dir->handle, dir->path);
     }
 
     if (missing.empty()) {
@@ -1375,16 +1306,15 @@ class disk_write_ops {
     }
 
     for (auto const& dir : std::views::reverse(missing)) {
-      auto full = root_ / dir;
       auto const parent =
-          dirs.empty() ? root_handles_.back().get() : dirs.back()->handle.get();
-      auto handle = try_pin_directory(parent, full);
+          dirs.empty() ? root_.get() : dirs.back()->handle.get();
+      auto handle = try_pin_directory(parent, dir);
 
       if (!handle) {
         // Preserve the existing access requirements on directories which
         // cannot be pinned.
         LOG_DEBUG << "directory cache disabled: cannot pin "
-                  << path_to_utf8_string_sanitized(full);
+                  << path_to_utf8_string_sanitized(dir);
         {
           std::lock_guard lock(directory_cache_mx_);
           cache_enabled_ = false;
@@ -1394,7 +1324,7 @@ class disk_write_ops {
       }
 
       dirs.push_back(std::make_shared<pinned_directory const>(
-          pinned_directory{std::move(full), std::move(*handle)}));
+          pinned_directory{dir, std::move(*handle)}));
     }
 
     chain = std::make_shared<directory_chain const>(std::move(dirs));
@@ -1403,10 +1333,6 @@ class disk_write_ops {
   }
 
   static DWORD try_entry_attributes(HANDLE parent, fs::path const& path) {
-    if (!parent) {
-      return ::GetFileAttributesW(extended_path(path).c_str());
-    }
-
     HANDLE handle{INVALID_HANDLE_VALUE};
 
     if (try_open_existing(parent, path, FILE_READ_ATTRIBUTES,
@@ -1577,10 +1503,10 @@ class disk_write_ops {
   }
 
   LOG_PROXY_DECL(debug_logger_policy);
-  fs::path root_;
-  std::vector<native_handle> root_handles_;
-  std::mutex directory_cache_mx_;
+  // open_root() may disable caching during construction.
   bool cache_enabled_{true};
+  native_handle root_;
+  std::mutex directory_cache_mx_;
   std::atomic<bool> warned_sparse_unsupported_{false};
   size_t cached_directory_refs_{0};
   dwarfs::internal::lru_cache<fs::path::string_type, directory_chain_ptr>

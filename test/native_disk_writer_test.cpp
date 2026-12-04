@@ -512,6 +512,63 @@ TEST_P(native_disk_writer_test, invalid_root) {
   EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "extracted"));
 }
 
+#ifdef _WIN32
+TEST_P(native_disk_writer_test, unpinned_root_ancestor) {
+  auto const ancestor = destination_.path() / "ancestor";
+  auto const root = ancestor / "root";
+  ASSERT_TRUE(fs::create_directories(root));
+
+  writer_ =
+      utility::internal::make_native_disk_writer(lgr_, os_, root, GetParam());
+
+  // The writer must not hold an ancestor handle that denies delete sharing.
+  // Opening with DELETE access is sufficient to check this without relying
+  // on whether the filesystem permits renaming a directory with open children.
+  auto const handle = ::CreateFileW(
+      ancestor.c_str(), DELETE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  ASSERT_NE(INVALID_HANDLE_VALUE, handle);
+  scope_exit close_ancestor([&] { ::CloseHandle(handle); });
+
+  auto const directory =
+      make_entry("dir", 1, posix_file_type::directory | 0755);
+  auto const entry = add_file("dir/file", 2, "inside");
+  begin();
+  submit_directories({directory});
+  writer_->submit(entry);
+  ASSERT_TRUE(finish());
+  EXPECT_EQ("inside", dwarfs::read_file(root / "dir" / "file"));
+}
+
+TEST_P(native_disk_writer_test, selected_root_symlink) {
+  auto const target = destination_.path() / "target";
+  auto const link = destination_.path() / "link";
+  ASSERT_TRUE(fs::create_directories(target / "sub"));
+  std::error_code ec;
+  fs::create_directory_symlink(target, link, ec);
+  if (ec) {
+    GTEST_SKIP() << "directory symlinks unavailable: " << ec.message();
+  }
+
+  // The explicitly selected output path may itself be a symlink, or have
+  // one in an ancestor. Image entry paths must still reject such parents.
+  auto const entry = add_file("file", 1, "inside");
+  for (auto const& root : {link, link / "sub" / "."}) {
+    SCOPED_TRACE(root);
+    writer_ =
+        utility::internal::make_native_disk_writer(lgr_, os_, root, GetParam());
+    begin();
+    submit_directories();
+    writer_->submit(entry);
+    ASSERT_TRUE(finish());
+    EXPECT_TRUE(fs::is_symlink(link));
+  }
+  EXPECT_EQ("inside", dwarfs::read_file(target / "file"));
+  EXPECT_EQ("inside", dwarfs::read_file(target / "sub" / "file"));
+}
+#endif
+
 TEST_P(native_disk_writer_test, invalid_path) {
   std::vector<std::string> paths{
       "",          ".",           "..",
