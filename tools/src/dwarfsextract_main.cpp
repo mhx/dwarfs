@@ -163,8 +163,7 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
   opts.flag("stdout-progress", stdout_progress,
             "write percentage progress to stdout");
   opts.add("num-workers,n", num_workers, "number of worker threads", 4);
-  opts.add("num-disk-writers", num_disk_writers, "number of disk data writers",
-           0);
+  opts.add("num-disk-writers", num_disk_writers, "number of disk writers", 1);
   opts.add("cache-size,s", cache_size_str, "block cache size", "512m");
   opts.add("source-os-hint", source_os_hint,
            fmt::format("hint for source OS ({})",
@@ -260,7 +259,7 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
     } else {
       LOG_PROXY(debug_logger_policy, lgr);
 
-      if (num_disk_writers > 0) {
+      if (opts.contains("num-disk-writers")) {
         LOG_INFO
             << "--num-disk-writers option is only used when extracting to disk";
       }

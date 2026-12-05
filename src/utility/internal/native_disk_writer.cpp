@@ -1651,13 +1651,13 @@ class disk_write_ops {
 class native_disk_writer final : public filesystem_writer {
  public:
   native_disk_writer(logger& lgr, os_access const& os, fs::path const& output,
-                     size_t num_data_writers)
+                     size_t num_writers)
       : LOG_PROXY_INIT(lgr)
       , os_{os}
       , ops_{std::in_place, lgr, output}
-      , num_workers_{num_data_writers + 1} {
-    if (num_workers_ == 0) {
-      DWARFS_THROW(runtime_error, "invalid number of disk writers");
+      , num_workers_{std::max(num_writers, size_t{1})} {
+    if (num_writers == 0) {
+      LOG_WARN << "disk writer count of 0 is deprecated; using 1 instead";
     }
   }
 
@@ -2101,9 +2101,8 @@ class native_disk_writer final : public filesystem_writer {
 
 std::unique_ptr<detail::filesystem_writer>
 make_native_disk_writer(logger& lgr, os_access const& os,
-                        fs::path const& output, size_t num_data_writers) {
-  return std::make_unique<native_disk_writer>(lgr, os, output,
-                                              num_data_writers);
+                        fs::path const& output, size_t num_writers) {
+  return std::make_unique<native_disk_writer>(lgr, os, output, num_writers);
 }
 
 } // namespace dwarfs::utility::internal

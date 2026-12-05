@@ -96,9 +96,8 @@ class filesystem_extractor {
     impl_->open_stream(os, format);
   }
 
-  void
-  open_disk(std::filesystem::path const& output, size_t num_data_writers = 0) {
-    impl_->open_disk(output, num_data_writers);
+  void open_disk(std::filesystem::path const& output, size_t num_writers = 1) {
+    impl_->open_disk(output, num_writers);
   }
 
   // Internal writer injection, primarily for testing extraction policy.
@@ -132,7 +131,7 @@ class filesystem_extractor {
     open_stream(std::ostream& os,
                 filesystem_extractor_archive_format const& format) = 0;
     virtual void
-    open_disk(std::filesystem::path const& output, size_t num_data_writers) = 0;
+    open_disk(std::filesystem::path const& output, size_t num_writers) = 0;
     virtual void
     open_writer(std::unique_ptr<detail::filesystem_writer> writer) = 0;
     virtual void close() = 0;

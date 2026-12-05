@@ -130,11 +130,11 @@ pitfalls when extracting files to archive formats.
   Number of worker threads used for extracting the filesystem.
 
 - `--num-disk-writers=`*value*:
-  When extracting to disk (instead of an archive), use this number of extra
-  writer threads. This can improve throughput at the cost of higher CPU usage,
-  in particular when extracting a large number of small files. The default
-  value of `0` means that only a single writer is used for all file system
-  entries. With extra writers, file creation order is not guaranteed.
+  When extracting to disk (instead of an archive), use this number of writer
+  threads. Using multiple writers can improve throughput at the cost of higher
+  CPU usage, in particular when extracting a large number of small files. With
+  the default value of `1`, file creation order is deterministic. With more
+  than one writer, file creation order is not guaranteed.
 
 - `-s`, `--cache-size=`*value*:
   Size of the block cache, in bytes. You can append suffixes (`k`, `m`, `g`)

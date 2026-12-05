@@ -288,11 +288,10 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
 #endif
   }
 
-  void open_disk(std::filesystem::path const& output,
-                 size_t num_data_writers) override {
+  void
+  open_disk(std::filesystem::path const& output, size_t num_writers) override {
     close();
-    writer_ =
-        make_native_disk_writer(LOG_GET_LOGGER, os_, output, num_data_writers);
+    writer_ = make_native_disk_writer(LOG_GET_LOGGER, os_, output, num_writers);
   }
 
   void open_writer(std::unique_ptr<filesystem_writer> writer) override {

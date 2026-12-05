@@ -644,7 +644,7 @@ TEST_P(dwarfsextract_native_disk_writer_test,
   utility::filesystem_extractor extractor(*t.lgr, *t.os, t.fa);
   extractor.open_disk(destination.path(), GetParam());
   utility::filesystem_extractor_options opts{.max_queued_bytes =
-                                                 GetParam() > 0 ? 511U : 127U,
+                                                 GetParam() > 1 ? 511U : 127U,
                                              .enable_progress = true};
 
   // A nonempty directory cannot be replaced with a regular file. The worker
@@ -667,7 +667,7 @@ TEST_P(dwarfsextract_native_disk_writer_test,
 }
 
 INSTANTIATE_TEST_SUITE_P(writers, dwarfsextract_native_disk_writer_test,
-                         ::testing::Values(0, 3));
+                         ::testing::Values(1, 4));
 
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 TEST(dwarfsextract_test, deferred_hardlink_with_small_read_budget) {

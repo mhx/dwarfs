@@ -28,7 +28,6 @@
 #include <filesystem>
 #include <functional>
 #include <future>
-#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -503,14 +502,10 @@ TEST_P(native_disk_writer_test, invalid_root) {
   dwarfs::write_file(file, "outside");
 
   EXPECT_THROW(utility::internal::make_native_disk_writer(
-                   lgr_, os_, destination_.path() / "missing", 0),
+                   lgr_, os_, destination_.path() / "missing", 1),
                fs::filesystem_error);
-  EXPECT_THROW(utility::internal::make_native_disk_writer(lgr_, os_, file, 0),
+  EXPECT_THROW(utility::internal::make_native_disk_writer(lgr_, os_, file, 1),
                fs::filesystem_error);
-  EXPECT_THROW(
-      utility::internal::make_native_disk_writer(
-          lgr_, os_, destination_.path(), std::numeric_limits<size_t>::max()),
-      dwarfs::runtime_error);
   EXPECT_EQ("outside", dwarfs::read_file(file));
 
   auto const entry = add_file("extracted", 1, "inside");
@@ -1340,7 +1335,7 @@ TEST_P(native_disk_writer_test, concurrent_writes) {
   auto const released = std::make_shared<std::atomic<bool>>(false);
   source_.files.at(3).on_destroy = [released] { *released = true; };
 
-  if (GetParam() > 0) {
+  if (GetParam() > 1) {
     auto barrier = std::make_shared<read_barrier>();
     source_.files.at(3).before_read = [barrier] { barrier->wait(); };
     source_.files.at(4).before_read = [barrier] { barrier->wait(); };
@@ -1384,7 +1379,7 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
       source_.files.at(entry.stat.ino()).fail_after = 0;
     }
 
-    if (GetParam() > 0) {
+    if (GetParam() > 1) {
       auto barrier = std::make_shared<read_barrier>();
       source_.files.at(1).before_read = [barrier] { barrier->wait(); };
       source_.files.at(2).before_read = [barrier] { barrier->wait(); };
@@ -1430,7 +1425,7 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
 }
 
 TEST_P(native_disk_writer_test, cancel_in_progress_write) {
-  if (GetParam() == 0) {
+  if (GetParam() == 1) {
     GTEST_SKIP() << "requires multiple writers";
   }
 
@@ -1801,4 +1796,4 @@ TEST_P(native_disk_writer_test, many_hardlink_groups) {
 }
 
 INSTANTIATE_TEST_SUITE_P(writers, native_disk_writer_test,
-                         ::testing::Values(0, 1, 3));
+                         ::testing::Values(1, 2, 4));

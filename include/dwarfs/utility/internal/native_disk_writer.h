@@ -46,7 +46,7 @@ namespace internal {
 std::unique_ptr<detail::filesystem_writer>
 make_native_disk_writer(logger& lgr, os_access const& os,
                         std::filesystem::path const& output,
-                        size_t num_data_writers);
+                        size_t num_writers);
 
 } // namespace internal
 } // namespace utility
