@@ -249,6 +249,8 @@ add_library(
 
   src/utility/filesystem_extractor.cpp
   src/utility/filesystem_extractor_archive_format.cpp
+  src/utility/internal/native_disk_writer.cpp
+  $<$<BOOL:${WIN32}>:src/utility/internal/windows_file_ops.cpp>
 )
 
 add_library(
@@ -359,6 +361,7 @@ endif()
 
 if(WIN32)
   target_link_libraries(dwarfs_common PRIVATE bcrypt.lib)
+  target_link_libraries(dwarfs_extractor PRIVATE advapi32.lib)
 endif()
 
 if(LIBLZ4_FOUND)
@@ -390,6 +393,10 @@ if(ENABLE_STACKTRACE)
 endif()
 
 target_link_libraries(dwarfs_extractor PRIVATE PkgConfig::LIBARCHIVE)
+
+if(STATIC_BUILD_DO_NOT_USE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_compile_definitions(dwarfs_extractor PRIVATE DWARFS_LEGACY_LINUX_KERNEL)
+endif()
 
 target_include_directories(dwarfs_common SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)
 
