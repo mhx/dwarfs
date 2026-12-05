@@ -26,6 +26,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
@@ -34,7 +35,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 #include <dwarfs/portability/windows.h>
 
@@ -52,6 +52,8 @@
 #include <dwarfs/conv.h>
 #include <dwarfs/file_util.h>
 #include <dwarfs/util.h>
+
+#include <dwarfs/internal/file_handle.h>
 
 namespace dwarfs {
 
@@ -82,83 +84,9 @@ std::error_code get_last_error() {
 }
 
 #ifdef _WIN32
-
-class file_handle {
- public:
-  explicit file_handle(HANDLE h = INVALID_HANDLE_VALUE) noexcept
-      : h_(h) {}
-
-  file_handle(file_handle const&) = delete;
-  file_handle& operator=(file_handle const&) = delete;
-
-  file_handle(file_handle&& other) noexcept
-      : h_(std::exchange(other.h_, INVALID_HANDLE_VALUE)) {}
-
-  file_handle& operator=(file_handle&& other) noexcept {
-    if (this != &other) {
-      reset();
-      h_ = std::exchange(other.h_, INVALID_HANDLE_VALUE);
-    }
-    return *this;
-  }
-
-  ~file_handle() { reset(); }
-
-  [[nodiscard]] bool valid() const noexcept {
-    return h_ != INVALID_HANDLE_VALUE;
-  }
-
-  [[nodiscard]] HANDLE get() const noexcept { return h_; }
-
-  void reset(HANDLE h = INVALID_HANDLE_VALUE) noexcept {
-    if (valid()) {
-      ::CloseHandle(h_);
-    }
-    h_ = h;
-  }
-
- private:
-  HANDLE h_;
-};
-
+using internal::file_handle;
 #else
-
-class file_descriptor {
- public:
-  explicit file_descriptor(int value = -1) noexcept
-      : value_(value) {}
-
-  file_descriptor(file_descriptor const&) = delete;
-  file_descriptor& operator=(file_descriptor const&) = delete;
-
-  file_descriptor(file_descriptor&& other) noexcept
-      : value_(std::exchange(other.value_, -1)) {}
-
-  file_descriptor& operator=(file_descriptor&& other) noexcept {
-    if (this != &other) {
-      reset();
-      value_ = std::exchange(other.value_, -1);
-    }
-    return *this;
-  }
-
-  ~file_descriptor() { reset(); }
-
-  [[nodiscard]] bool valid() const noexcept { return value_ >= 0; }
-
-  [[nodiscard]] int get() const noexcept { return value_; }
-
-  void reset(int value = -1) noexcept {
-    if (valid()) {
-      ::close(value_);
-    }
-    value_ = value;
-  }
-
- private:
-  int value_;
-};
-
+using internal::file_descriptor;
 #endif
 
 } // namespace
