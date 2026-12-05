@@ -74,6 +74,7 @@
 
 #ifdef _WIN32
 #include <dwarfs/internal/lru_cache.h>
+#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/utility/internal/windows_file_ops.h>
 #endif
 #include <dwarfs/internal/file_handle.h>
@@ -354,11 +355,9 @@ class disk_write_ops {
     return file;
   }
 
-  void finish_file_size(native_handle const& file, fs::path const& path,
-                        file_stat::off_type size, file_off_t written_size) {
-    // Writes establish the file size unless there is a trailing hole.
-    if (written_size < size &&
-        ::ftruncate(file.get(), static_cast<off_t>(size)) != 0) {
+  void resize_file(native_handle const& file, fs::path const& path,
+                   file_stat::off_type size) {
+    if (::ftruncate(file.get(), static_cast<off_t>(size)) != 0) {
       fail("ftruncate", path);
     }
   }
@@ -953,12 +952,16 @@ void close_file(native_handle& file, fs::path const& path) {
 class disk_write_ops {
  public:
   disk_write_ops(logger& lgr, fs::path const& output)
-      : LOG_PROXY_INIT(lgr)
-      , root_{open_root(output)} {}
+      : LOG_PROXY_INIT(lgr) {
+    root_ = open_root(output);
+  }
 
   void clear_directory_cache() noexcept {
-    std::lock_guard lock(directory_cache_mx_);
-    directory_cache_.clear();
+    directory_cache_.with_lock([](auto& cache) {
+      if (cache) {
+        cache->clear();
+      }
+    });
   }
 
   void create_directory(fs::path const& path) {
@@ -1050,17 +1053,14 @@ class disk_write_ops {
     return file;
   }
 
-  void finish_file_size(native_handle const& file, fs::path const& path,
-                        file_stat::off_type size, file_off_t written_size) {
-    // Writes establish the file size unless there is a trailing hole.
-    if (written_size < size) {
-      FILE_END_OF_FILE_INFO eof{};
-      eof.EndOfFile.QuadPart = size;
+  void resize_file(native_handle const& file, fs::path const& path,
+                   file_stat::off_type size) {
+    FILE_END_OF_FILE_INFO eof{};
+    eof.EndOfFile.QuadPart = size;
 
-      if (!::SetFileInformationByHandle(file.get(), FileEndOfFileInfo, &eof,
-                                        sizeof(eof))) {
-        fail("SetFileInformationByHandle(FileEndOfFileInfo)", path);
-      }
+    if (!::SetFileInformationByHandle(file.get(), FileEndOfFileInfo, &eof,
+                                      sizeof(eof))) {
+      fail("SetFileInformationByHandle(FileEndOfFileInfo)", path);
     }
   }
 
@@ -1277,17 +1277,19 @@ class disk_write_ops {
   native_handle open_root(fs::path const& output) {
     auto const path = output.empty() ? fs::path{"."} : output;
     HANDLE handle{INVALID_HANDLE_VALUE};
+    bool pinned{false};
 
     // The user chose the extraction root. Follow its path normally, but
     // keep the resulting directory open and resolve image paths relative to it.
-    if (auto const err =
-            windows_file_ops::try_open_root(path, handle, cache_enabled_);
+    if (auto const err = windows_file_ops::try_open_root(path, handle, pinned);
         err != ERROR_SUCCESS) {
       fail("open extraction root", path, err);
     }
 
     native_handle root(handle);
-    if (!cache_enabled_) {
+    if (pinned) {
+      directory_cache_.lock()->emplace(kMaxCachedPaths);
+    } else {
       LOG_DEBUG << "directory cache disabled: cannot pin "
                 << path_to_utf8_string_sanitized(path);
     }
@@ -1394,24 +1396,27 @@ class disk_write_ops {
     directory_ptr cached;
     auto dir = parent_path;
 
-    {
-      std::unique_lock lock(directory_cache_mx_);
-
-      if (!cache_enabled_) {
-        lock.unlock();
-        return open_parent_uncached(parent_path);
+    auto const cache_enabled = directory_cache_.with_lock([&](auto& cache) {
+      if (!cache) {
+        return false;
       }
 
       for (; !dir.empty(); dir = dir.parent_path()) {
-        auto const it = directory_cache_.find(dir.native());
+        auto const it = cache->find(dir.native());
 
-        if (it != directory_cache_.end()) {
+        if (it != cache->end()) {
           cached = it->second;
           break;
         }
 
         missing.push_back(dir);
       }
+
+      return true;
+    });
+
+    if (!cache_enabled) {
+      return open_parent_uncached(parent_path);
     }
 
     if (cached) {
@@ -1435,11 +1440,7 @@ class disk_write_ops {
       if (!handle) {
         LOG_DEBUG << "directory cache disabled: cannot pin "
                   << path_to_utf8_string_sanitized(component);
-        {
-          std::lock_guard lock(directory_cache_mx_);
-          cache_enabled_ = false;
-          directory_cache_.clear();
-        }
+        directory_cache_.lock()->reset();
         return open_parent_uncached(parent_path);
       }
 
@@ -1447,16 +1448,13 @@ class disk_write_ops {
     }
 
     auto result = std::make_shared<native_handle const>(std::move(*opened));
-    {
-      std::lock_guard lock(directory_cache_mx_);
-
+    directory_cache_.with_lock([&](auto& cache) {
       // Another worker may have populated the cache while we were opening
       // directories. Keep its entry and let the LRU enforce the handle limit.
-      if (cache_enabled_ && directory_cache_.find(parent_path.native()) ==
-                                directory_cache_.end()) {
-        directory_cache_.set(parent_path.native(), result);
+      if (cache && cache->find(parent_path.native()) == cache->end()) {
+        cache->set(parent_path.native(), result);
       }
-    }
+    });
     return result;
   }
 
@@ -1640,13 +1638,12 @@ class disk_write_ops {
   }
 
   LOG_PROXY_DECL(debug_logger_policy);
-  // open_root() may disable caching during construction.
-  bool cache_enabled_{true};
   native_handle root_;
-  std::mutex directory_cache_mx_;
   std::atomic<bool> warned_sparse_unsupported_{false};
-  dwarfs::internal::lru_cache<fs::path::string_type, directory_ptr>
-      directory_cache_{kMaxCachedPaths};
+  // A disengaged cache stays disabled for the lifetime of the writer.
+  dwarfs::internal::synchronized<std::optional<
+      dwarfs::internal::lru_cache<fs::path::string_type, directory_ptr>>>
+      directory_cache_;
 };
 
 #endif
@@ -2075,7 +2072,10 @@ class native_disk_writer final : public filesystem_writer {
       }
     }
 
-    ops_->finish_file_size(file, entry.path, size, written_size);
+    // Writes establish the file size unless there is a trailing hole.
+    if (written_size < size) {
+      ops_->resize_file(file, entry.path, size);
+    }
     ops_->set_file_metadata(file, entry);
     return file;
   }
