@@ -348,7 +348,7 @@ class metadata_v2_data {
 
   std::optional<bool> is_hollow() const {
     if (auto const hollow = meta_.hollow()) {
-      return *hollow;
+      return hollow.toStdOptional();
     }
 
     // Absence of the hole block index indicates a non-hollow legacy image.
