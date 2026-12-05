@@ -271,7 +271,7 @@ TEST_P(native_disk_writer_test, existing_symlinks) {
     submit_directories({directory});
 
     for (auto const& entry : entries) {
-      writer_->submit(entry);
+      writer_->submit(entry, {});
     }
 
     return finish();
@@ -325,7 +325,7 @@ TEST_P(native_disk_writer_test, fifo) {
 
       begin();
       submit_directories();
-      writer_->submit(entry);
+      writer_->submit(entry, {});
       ASSERT_TRUE(finish());
       EXPECT_EQ(mask, ::umask(mask));
 
@@ -356,8 +356,8 @@ TEST_P(native_disk_writer_test, read_error) {
       }
       return std::nullopt;
     });
-    writer_->submit(good);
-    writer_->submit(empty);
+    writer_->submit(good, {});
+    writer_->submit(empty, {});
     return finish();
   };
 
@@ -412,7 +412,7 @@ TEST_P(native_disk_writer_test, metadata_warning) {
 
   begin();
   submit_directories({dir});
-  writer_->submit(file);
+  writer_->submit(file, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "file"));
   EXPECT_TRUE(fs::is_directory(destination_.path() / "dir"));
@@ -516,7 +516,7 @@ TEST_P(native_disk_writer_test, invalid_root) {
   auto const entry = add_file("extracted", 1, "inside");
   begin();
   submit_directories();
-  writer_->submit(entry);
+  writer_->submit(entry, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(destination_.path() / "extracted"));
 }
@@ -545,7 +545,7 @@ TEST_P(native_disk_writer_test, unpinned_root_ancestor) {
   auto const entry = add_file("dir/file", 2, "inside");
   begin();
   submit_directories({directory});
-  writer_->submit(entry);
+  writer_->submit(entry, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(root / "dir" / "file"));
 }
@@ -569,7 +569,7 @@ TEST_P(native_disk_writer_test, selected_root_symlink) {
         utility::internal::make_native_disk_writer(lgr_, os_, root, GetParam());
     begin();
     submit_directories();
-    writer_->submit(entry);
+    writer_->submit(entry, {});
     ASSERT_TRUE(finish());
     EXPECT_TRUE(fs::is_symlink(link));
   }
@@ -590,7 +590,7 @@ TEST_P(native_disk_writer_test, invalid_path) {
     begin();
     submit_directories();
     auto const entry = make_entry(path, 1, posix_file_type::regular | 0644, 1);
-    EXPECT_THAT([&] { writer_->submit(entry); },
+    EXPECT_THAT([&] { writer_->submit(entry, {}); },
                 ::testing::ThrowsMessage<fs::filesystem_error>(
                     ::testing::HasSubstr("invalid extraction path")));
     abort();
@@ -609,7 +609,7 @@ TEST_P(native_disk_writer_test, valid_path_components) {
   begin();
   submit_directories({make_entry("dir", 1, posix_file_type::directory | 0755)});
   for (size_t i = 0; i < names.size(); ++i) {
-    writer_->submit(add_file("dir/" + names[i], i + 2, "inside"));
+    writer_->submit(add_file("dir/" + names[i], i + 2, "inside"), {});
   }
   ASSERT_TRUE(finish());
 
@@ -651,7 +651,7 @@ TEST_P(native_disk_writer_test, windows_filename_translation) {
 
   for (size_t i = 0; i < names.size(); ++i) {
     writer_->submit(
-        add_file("dir?/AUX/" + names[i].first, i + 4, names[i].first));
+        add_file("dir?/AUX/" + names[i].first, i + 4, names[i].first), {});
   }
 
   auto primary = add_file("C:/primary?", names.size() + 4, "hardlink");
@@ -666,7 +666,7 @@ TEST_P(native_disk_writer_test, windows_filename_translation) {
       return std::nullopt;
     }
   });
-  writer_->submit(add_file("unaffected", names.size() + 5, "unaffected"));
+  writer_->submit(add_file("unaffected", names.size() + 5, "unaffected"), {});
   ASSERT_TRUE(finish());
 
   auto const root = destination_.path();
@@ -695,14 +695,14 @@ TEST_P(native_disk_writer_test, windows_symlink_target_translation) {
       {make_entry("dir?", 1, posix_file_type::directory | 0755),
        make_entry("dir?/AUX", 2, posix_file_type::directory | 0755),
        make_entry("other", 3, posix_file_type::directory | 0755)});
-  writer_->submit(add_file("dir?/AUX/Foo\\Bar", 4, "target"));
+  writer_->submit(add_file("dir?/AUX/Foo\\Bar", 4, "target"), {});
   std::string const target = "../dir?/AUX/Foo\\Bar";
   auto entry = make_entry("other/link?", 5, posix_file_type::symlink | 0777,
                           static_cast<file_stat::off_type>(target.size()));
   entry.symlink_target = target;
   entry.symlink_target_style = reader::path_style::posix;
   entry.symlink_type = symlink_target_type::file;
-  writer_->submit(std::move(entry));
+  writer_->submit(std::move(entry), {});
   ASSERT_TRUE(finish());
 
   auto const link = root / "other" / "link_";
@@ -720,7 +720,7 @@ TEST_P(native_disk_writer_test, invalid_symlink_target) {
     auto entry = make_entry("link", 1, posix_file_type::symlink | 0777,
                             static_cast<file_stat::off_type>(target.size()));
     entry.symlink_target = target;
-    writer_->submit(std::move(entry));
+    writer_->submit(std::move(entry), {});
     EXPECT_THAT([&] { finish(); },
                 ::testing::ThrowsMessage<fs::filesystem_error>(
                     ::testing::HasSubstr("invalid symlink target")));
@@ -744,7 +744,7 @@ TEST_P(native_disk_writer_test, unrepresentable_symlink_target) {
                     }
                     return "alias";
                   });
-  writer_->submit(add_file("independent", 2, "inside"));
+  writer_->submit(add_file("independent", 2, "inside"), {});
   EXPECT_FALSE(finish());
 
   auto const root = destination_.path();
@@ -758,12 +758,12 @@ TEST_P(native_disk_writer_test, unrepresentable_symlink_target) {
 TEST_P(native_disk_writer_test, unsupported_windows_entries) {
   begin();
   submit_directories();
-  writer_->submit(make_entry("fifo", 1, posix_file_type::fifo | 0644));
+  writer_->submit(make_entry("fifo", 1, posix_file_type::fifo | 0644), {});
 
   auto entry = make_entry("link", 2, posix_file_type::symlink | 0777, 12);
   entry.symlink_target = "//host/share";
-  writer_->submit(std::move(entry));
-  writer_->submit(add_file("independent", 3, "inside"));
+  writer_->submit(std::move(entry), {});
+  writer_->submit(add_file("independent", 3, "inside"), {});
   EXPECT_FALSE(finish());
 
   auto const root = destination_.path();
@@ -780,7 +780,7 @@ TEST_P(native_disk_writer_test, posix_symlink_target) {
   submit_directories();
   auto entry = make_entry("link", 1, posix_file_type::symlink | 0777, 9);
   entry.symlink_target = "dir\\file.";
-  writer_->submit(std::move(entry));
+  writer_->submit(std::move(entry), {});
   ASSERT_TRUE(finish());
   EXPECT_EQ(fs::path("dir\\file."),
             fs::read_symlink(destination_.path() / "link"));
@@ -828,7 +828,7 @@ TEST_P(native_disk_writer_test, nonsequential_file_blocks) {
 
   begin();
   submit_directories();
-  writer_->submit(entry);
+  writer_->submit(entry, {});
   ASSERT_TRUE(finish());
 
   auto const expected =
@@ -845,7 +845,7 @@ TEST_P(native_disk_writer_test, invalid_file_data_range) {
     source_.files[1] = {entry.stat.size(), {{offset, "xx"}}};
     begin();
     submit_directories();
-    writer_->submit(entry);
+    writer_->submit(entry, {});
     EXPECT_THAT([&] { finish(); },
                 ::testing::ThrowsMessage<dwarfs::runtime_error>(
                     ::testing::HasSubstr("invalid file data range")));
@@ -856,7 +856,7 @@ TEST_P(native_disk_writer_test, invalid_file_data_range) {
   source_.files[1] = {entry.stat.size(), {{0, "good"}}};
   begin();
   submit_directories();
-  writer_->submit(entry);
+  writer_->submit(entry, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ("good", dwarfs::read_file(destination_.path() / "file"));
 }
@@ -887,7 +887,7 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
     SCOPED_TRACE(entry.path);
     begin();
     submit_directories();
-    writer_->submit(entry);
+    writer_->submit(entry, {});
     EXPECT_THROW(finish(), fs::filesystem_error);
     abort();
     EXPECT_EQ("outside", dwarfs::read_file(outside.path() / "file"));
@@ -901,7 +901,7 @@ TEST_P(native_disk_writer_test, unsafe_parent) {
   auto const entry = add_file("dir/sub/file", 3, "inside");
   begin();
   submit_directories();
-  writer_->submit(entry);
+  writer_->submit(entry, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ("inside", dwarfs::read_file(dir / "sub" / "file"));
 }
@@ -923,8 +923,8 @@ TEST_P(native_disk_writer_test, file_directory_collisions) {
 
   begin();
   submit_directories(directories);
-  writer_->submit(file);
-  writer_->submit(child);
+  writer_->submit(file, {});
+  writer_->submit(child, {});
   ASSERT_TRUE(finish());
 
   EXPECT_EQ("inside", dwarfs::read_file(dir / "make-file"));
@@ -935,7 +935,7 @@ TEST_P(native_disk_writer_test, file_directory_collisions) {
   auto const conflict = add_file("dir/existing", 6, "inside");
   begin();
   submit_directories();
-  writer_->submit(conflict);
+  writer_->submit(conflict, {});
   EXPECT_THROW(finish(), fs::filesystem_error);
   abort();
   EXPECT_EQ("outside", dwarfs::read_file(dir / "existing" / "keep"));
@@ -964,7 +964,7 @@ TEST_P(native_disk_writer_test, nested_file_collisions) {
   });
 
   for (auto const& entry : entries) {
-    writer_->submit(entry);
+    writer_->submit(entry, {});
   }
 
   ASSERT_TRUE(finish());
@@ -1013,7 +1013,7 @@ TEST_P(native_disk_writer_test, restrictive_directories) {
 
     begin();
     submit_directories({directory, child});
-    writer_->submit(entry);
+    writer_->submit(entry, {});
 
     if (fail) {
       EXPECT_THROW(finish(), fs::filesystem_error);
@@ -1087,7 +1087,7 @@ TEST_P(native_disk_writer_test, replace_open_file) {
   auto const entry = add_file("file", 1, "after");
   begin();
   submit_directories();
-  writer_->submit(entry);
+  writer_->submit(entry, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ("after", dwarfs::read_file(path));
 
@@ -1124,8 +1124,8 @@ TEST_P(native_disk_writer_test, symlink_in_cached_directory) {
         {make_entry("dir", 1, posix_file_type::directory | 0755),
          make_entry("dir/sub", 2, posix_file_type::directory | 0755),
          make_entry("dir/sub/child", 3, posix_file_type::directory | 0755)});
-    writer_->submit(entry);
-    writer_->submit(link);
+    writer_->submit(entry, {});
+    writer_->submit(link, {});
     ASSERT_TRUE(finish());
 
     auto const path = root / "dir" / "sub" / "link";
@@ -1203,7 +1203,7 @@ TEST_P(native_disk_writer_test, symlink_target_paths) {
 
     begin();
     submit_directories();
-    writer_->submit(std::move(entry));
+    writer_->submit(std::move(entry), {});
     ASSERT_TRUE(finish());
     ASSERT_TRUE(fs::is_symlink(actual));
     EXPECT_EQ(fs::read_symlink(control), fs::read_symlink(actual));
@@ -1231,7 +1231,7 @@ TEST_P(native_disk_writer_test, failed_symlink_cleanup) {
     entry.symlink_type = type;
     begin();
     submit_directories();
-    writer_->submit(std::move(entry));
+    writer_->submit(std::move(entry), {});
     // An unrepresentable target is a recoverable extraction error.
     EXPECT_FALSE(finish());
     EXPECT_TRUE(fs::is_empty(destination_.path()));
@@ -1314,7 +1314,7 @@ TEST_P(native_disk_writer_test, directory_cache_eviction) {
   });
 
   for (auto const& entry : entries) {
-    writer_->submit(entry);
+    writer_->submit(entry, {});
   }
 
   ASSERT_TRUE(finish());
@@ -1359,7 +1359,7 @@ TEST_P(native_disk_writer_test, concurrent_writes) {
         return std::nullopt;
       });
 
-  writer_->submit(second);
+  writer_->submit(second, {});
   ASSERT_TRUE(finish());
   EXPECT_THAT(source_.prepared, ::testing::ElementsAre(3, 4));
   EXPECT_EQ(8192, progress_.load());
@@ -1394,8 +1394,8 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
     submit_directories();
 
     auto extract = [&] {
-      writer_->submit(first);
-      writer_->submit(second);
+      writer_->submit(first, {});
+      writer_->submit(second, {});
       return finish();
     };
 
@@ -1421,8 +1421,8 @@ TEST_P(native_disk_writer_test, concurrent_errors) {
 
   begin();
   submit_directories();
-  writer_->submit(first);
-  writer_->submit(second);
+  writer_->submit(first, {});
+  writer_->submit(second, {});
   ASSERT_TRUE(finish());
   EXPECT_EQ(11, progress_.load());
   EXPECT_EQ("first", dwarfs::read_file(destination_.path() / "first"));
@@ -1467,8 +1467,8 @@ TEST_P(native_disk_writer_test, cancel_in_progress_write) {
     }
   });
   submit_directories();
-  writer_->submit(first);
-  writer_->submit(second);
+  writer_->submit(first, {});
+  writer_->submit(second, {});
 
   EXPECT_THAT([&] { finish(); },
               ::testing::ThrowsMessage<dwarfs::runtime_error>(
@@ -1498,7 +1498,7 @@ TEST_P(native_disk_writer_test, existing_hardlinks) {
   submit_directories();
 
   for (auto const& entry : entries) {
-    writer_->submit(entry);
+    writer_->submit(entry, {});
   }
 
   ASSERT_TRUE(finish());

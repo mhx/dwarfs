@@ -89,13 +89,7 @@ using namespace dwarfs::utility::detail;
 using dwarfs::internal::basic_worker_group;
 using dwarfs::internal::worker_group_options;
 
-struct disk_entry {
-  fs::path path;
-  file_stat stat;
-  std::optional<std::string> symlink_target;
-  reader::path_style symlink_target_style;
-  symlink_target_type symlink_type;
-};
+using disk_entry = basic_filesystem_entry<fs::path>;
 
 [[noreturn]] void invalid_path(std::string const& path) {
   throw fs::filesystem_error("invalid extraction path: " + path,

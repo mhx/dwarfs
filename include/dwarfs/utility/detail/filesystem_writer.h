@@ -49,10 +49,10 @@ namespace detail {
 enum class symlink_target_type { unknown, file, directory };
 enum class file_data_mode { logical_contents, data_extents_only };
 
-struct filesystem_entry {
+template <typename Path>
+struct basic_filesystem_entry {
   // relative to the extraction root
-  // UTF-8, with POSIX path separators
-  std::string path;
+  Path path;
   // stat.ino() is used to identify source data
   file_stat stat;
   // target in readlink_mode::posix format
@@ -60,6 +60,9 @@ struct filesystem_entry {
   reader::path_style symlink_target_style{reader::path_style::posix};
   symlink_target_type symlink_type{symlink_target_type::unknown};
 };
+
+// Writer input paths are UTF-8, with POSIX path separators.
+using filesystem_entry = basic_filesystem_entry<std::string>;
 
 struct file_data_block {
   file_off_t offset;
@@ -84,6 +87,8 @@ class file_data_source {
  public:
   virtual ~file_data_source() = default;
 
+  // Called serially on the submitting thread, in data order where possible.
+  // The returned cursor may be consumed on a writer thread.
   virtual prepared_file_data
   prepare_file(file_stat::ino_type inode, file_data_mode mode) = 0;
 };
@@ -121,7 +126,7 @@ class filesystem_writer {
   // Submit the directory phase before submitting non-directory entries.
   // This preserves creation order but need not wait for directory jobs.
   virtual void submit_directories(size_t count, directory_source source) = 0;
-  virtual void submit(filesystem_entry entry, hardlink_source aliases = {}) = 0;
+  virtual void submit(filesystem_entry entry, hardlink_source aliases) = 0;
   virtual bool finish() = 0;
   virtual void abort() noexcept = 0;
   virtual void close() = 0;

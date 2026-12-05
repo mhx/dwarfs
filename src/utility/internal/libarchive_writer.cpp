@@ -247,12 +247,15 @@ class libarchive_writer final : public filesystem_writer {
   std::unique_ptr<output_stream> out_;
   std::array<int, 2> pipefd_{-1, -1};
   std::unique_ptr<std::thread> iot_;
+  // Written by the single archive worker during extraction. The submitting
+  // thread accesses it only outside the worker's lifetime.
   bool fatal_archive_{false};
   bool sparse_{false};
   file_data_source* source_{nullptr};
   progress_callback progress_;
   bool continue_on_error_{false};
   std::atomic<bool> hard_error_{false};
+  // Only the archive worker increments this. finish() waits before reading.
   size_t soft_error_{0};
   std::unique_ptr<::archive_entry_linkresolver,
                   decltype(&::archive_entry_linkresolver_free)>
@@ -417,7 +420,7 @@ libarchive_writer::begin(file_data_source& source,
 
   workers_ = std::make_unique<basic_worker_group<>>(
       LOG_GET_LOGGER, os_, "archiver",
-      worker_group_options{.max_queue_len = 1024});
+      worker_group_options{.num_workers = 1, .max_queue_len = 1024});
 
   return {.supports_hardlinks = hardlinks};
 }
