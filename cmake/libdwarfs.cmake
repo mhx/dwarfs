@@ -249,7 +249,7 @@ add_library(
 
   src/utility/filesystem_extractor.cpp
   src/utility/filesystem_extractor_archive_format.cpp
-  src/utility/internal/libarchive_writer.cpp
+  $<$<NOT:$<BOOL:${DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT}>>:src/utility/internal/libarchive_writer.cpp>
   src/utility/internal/native_disk_writer.cpp
   $<$<BOOL:${WIN32}>:src/utility/internal/windows_file_ops.cpp>
 )
@@ -393,7 +393,9 @@ if(ENABLE_STACKTRACE)
   target_link_libraries(dwarfs_common PUBLIC cpptrace::cpptrace)
 endif()
 
-target_link_libraries(dwarfs_extractor PRIVATE PkgConfig::LIBARCHIVE)
+if(NOT DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT)
+  target_link_libraries(dwarfs_extractor PRIVATE PkgConfig::LIBARCHIVE)
+endif()
 
 if(STATIC_BUILD_DO_NOT_USE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(dwarfs_extractor PRIVATE DWARFS_LEGACY_LINUX_KERNEL)

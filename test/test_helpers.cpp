@@ -37,6 +37,7 @@
 
 #include <fmt/format.h>
 
+#include <dwarfs/config.h>
 #include <dwarfs/error_fmt.h>
 #include <dwarfs/file_util.h>
 #include <dwarfs/match.h>
@@ -842,6 +843,7 @@ supported_libarchive_formats(bool with_disk) {
   using namespace std::string_view_literals;
   static constexpr std::array formats{
       archive_format_info{"<disk>"sv, true, true, true},
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
       archive_format_info{"7zip"sv, true, true},
       archive_format_info{"bin"sv, true, false},
       archive_format_info{"bsdtar"sv, true, true},
@@ -866,6 +868,7 @@ supported_libarchive_formats(bool with_disk) {
       archive_format_info{"v7"sv, false, false},
       archive_format_info{"xar"sv, true, true},
       archive_format_info{"zip"sv, false, false},
+#endif
   };
 
   std::span<archive_format_info const> rv{formats};

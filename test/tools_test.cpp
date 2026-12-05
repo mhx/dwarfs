@@ -1525,6 +1525,7 @@ INSTANTIATE_TEST_SUITE_P(dwarfs, manpage_test,
 
 namespace {
 
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 enum class archive_tool { gnutar, bsdtar, sevenzip };
 
 struct archive_test_format {
@@ -1657,6 +1658,8 @@ extract_external_archive(archive_tool tool, fs::path const& executable,
                          archive);
 }
 
+#endif
+
 ::testing::AssertionResult
 check_archive_tree(fs::path const& root, std::string_view contents) {
   try {
@@ -1738,13 +1741,11 @@ void make_archive_tree_removable(fs::path const& root) {
 
 } // namespace
 
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 class archive_interop_test
     : public ::testing::TestWithParam<archive_test_param> {};
 
 TEST_P(archive_interop_test, extract) {
-#ifdef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
-  GTEST_SKIP() << "filesystem_extractor format support disabled";
-#else
   auto const [image, format, tool] = GetParam();
   tool_helper dwarfsextract{tool_type::dwarfsextract};
 
@@ -1809,7 +1810,6 @@ TEST_P(archive_interop_test, extract) {
   ASSERT_EQ(0, extract_ec) << extract_out << extract_err;
   EXPECT_TRUE(
       check_archive_tree(output, image == "winlink"sv ? "test\r\n" : "test\n"));
-#endif
 }
 
 INSTANTIATE_TEST_SUITE_P(dwarfs, archive_interop_test,
@@ -1818,6 +1818,8 @@ INSTANTIATE_TEST_SUITE_P(dwarfs, archive_interop_test,
 #if !defined(GNUTAR_BINARY) && !defined(BSDTAR_BINARY) &&                      \
     !defined(SEVENZIP_BINARY)
 GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(archive_interop_test);
+#endif
+
 #endif
 
 TEST_P(dwarfsextract_test, link_images) {
