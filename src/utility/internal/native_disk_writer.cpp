@@ -75,6 +75,7 @@
 #include <dwarfs/internal/lru_cache.h>
 #include <dwarfs/utility/internal/windows_file_ops.h>
 #endif
+#include <dwarfs/internal/file_handle.h>
 #include <dwarfs/internal/worker_group.h>
 #include <dwarfs/utility/internal/native_disk_writer.h>
 
@@ -200,45 +201,13 @@ fail(char const* operation, fs::path const& path, int err = errno) {
                              std::error_code(err, std::generic_category()));
 }
 
-class native_handle {
- public:
-  native_handle() = default;
+using native_handle = dwarfs::internal::file_descriptor;
 
-  explicit native_handle(int fd)
-      : fd_{fd} {}
-
-  native_handle(native_handle&& other) noexcept
-      : fd_{std::exchange(other.fd_, -1)} {}
-
-  native_handle& operator=(native_handle&& other) noexcept {
-    if (this != &other) {
-      reset();
-      fd_ = std::exchange(other.fd_, -1);
-    }
-    return *this;
+void close_file(native_handle& file, fs::path const& path) {
+  if (!file.close()) {
+    fail("close", path);
   }
-
-  ~native_handle() { reset(); }
-
-  int get() const { return fd_; }
-
-  void close(fs::path const& path) {
-    auto const fd = std::exchange(fd_, -1);
-
-    if (fd >= 0 && ::close(fd) != 0) {
-      fail("close", path);
-    }
-  }
-
- private:
-  void reset() noexcept {
-    if (fd_ >= 0) {
-      ::close(fd_);
-    }
-  }
-
-  int fd_{-1};
-};
+}
 
 // Own a nested directory descriptor, or borrow the extraction root.
 class parent_handle {
@@ -880,33 +849,13 @@ class disk_write_ops {
                              std::error_code(err, std::system_category()));
 }
 
-class native_handle {
- public:
-  explicit native_handle(HANDLE handle)
-      : handle_{handle} {}
+using native_handle = dwarfs::internal::file_handle;
 
-  native_handle(native_handle&& other) noexcept
-      : handle_{std::exchange(other.handle_, INVALID_HANDLE_VALUE)} {}
-
-  ~native_handle() {
-    if (handle_ != INVALID_HANDLE_VALUE) {
-      ::CloseHandle(handle_);
-    }
+void close_file(native_handle& file, fs::path const& path) {
+  if (!file.close()) {
+    fail("CloseHandle", path);
   }
-
-  HANDLE get() const { return handle_; }
-
-  void close(fs::path const& path) {
-    auto const handle = std::exchange(handle_, INVALID_HANDLE_VALUE);
-
-    if (handle != INVALID_HANDLE_VALUE && !::CloseHandle(handle)) {
-      fail("CloseHandle", path);
-    }
-  }
-
- private:
-  HANDLE handle_{INVALID_HANDLE_VALUE};
-};
+}
 
 class disk_write_ops {
  public:
@@ -1461,7 +1410,7 @@ class disk_write_ops {
 
     if (::SetFileInformationByHandle(file.get(), kFileDispositionInfoEx,
                                      &extended, sizeof(extended))) {
-      file.close(path);
+      close_file(file, path);
       return;
     }
 
@@ -1471,7 +1420,7 @@ class disk_write_ops {
                      FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE;
     if (::SetFileInformationByHandle(file.get(), kFileDispositionInfoEx,
                                      &extended, sizeof(extended))) {
-      file.close(path);
+      close_file(file, path);
       return;
     }
 #endif
@@ -1484,7 +1433,7 @@ class disk_write_ops {
       fail("remove entry", path);
     }
 
-    file.close(path);
+    close_file(file, path);
   }
 
   static void
@@ -1852,7 +1801,7 @@ class native_disk_writer final : public filesystem_writer {
       for (;;) {
         if (hard_error_.load(std::memory_order_relaxed)) {
           // Cancel this file.
-          file.close(entry.path);
+          close_file(file, entry.path);
           ops_->remove_file(entry.path);
           return false;
         }
@@ -1868,7 +1817,7 @@ class native_disk_writer final : public filesystem_writer {
 
           LOG_WARN << exception_str(std::current_exception());
           ++soft_error_;
-          file.close(entry.path);
+          close_file(file, entry.path);
           ops_->remove_file(entry.path);
           return false;
         }
@@ -1898,7 +1847,7 @@ class native_disk_writer final : public filesystem_writer {
 
     ops_->finish_file_size(file, entry.path, size, written_size);
     ops_->set_file_metadata(file, entry);
-    file.close(entry.path);
+    close_file(file, entry.path);
 
     return true;
   }

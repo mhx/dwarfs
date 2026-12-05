@@ -70,6 +70,8 @@ class file_data_cursor {
  public:
   virtual ~file_data_cursor() = default;
 
+  // The returned block's bytes are valid only until the next call to next()
+  // or destruction of this cursor, whichever comes first.
   virtual std::optional<file_data_block> next() = 0;
 };
 

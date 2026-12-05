@@ -544,7 +544,7 @@ filesystem_extractor::filesystem_extractor(
                                        default_logger_policy>(lgr, os, fa)) {}
 
 void filesystem_extractor::open_writer(
-    std::unique_ptr<internal::filesystem_writer> writer) {
+    std::unique_ptr<detail::filesystem_writer> writer) {
   impl_->open_writer(std::move(writer));
 }
 

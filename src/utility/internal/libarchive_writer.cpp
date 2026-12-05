@@ -344,9 +344,6 @@ void libarchive_writer::close() {
       } catch (...) {
         save_error();
       }
-
-      // check_result() may have recorded a new ARCHIVE_FATAL above.
-      fatal_archive_ = false;
     }
 
     ar.reset();
