@@ -65,6 +65,10 @@ struct filesystem_extractor_options {
   bool skip_devices{false};
   bool skip_specials{false};
   bool disable_hardlinks{false};
+#ifndef _WIN32
+  bool same_owner{true};
+  bool same_permissions{true};
+#endif
 };
 
 class filesystem_extractor {

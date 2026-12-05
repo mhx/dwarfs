@@ -1386,11 +1386,17 @@ unsigned int hardware_concurrency() noexcept {
 }
 
 int get_current_umask() {
-  // I'm pretty certain these warnings by Flawfinder are false positives.
-  // After all, we're just doing a no-op by re-setting the original value
-  // in order to read it.
+#ifdef _WIN32
   auto mask = ::umask(0077); /* Flawfinder: ignore */
-  ::umask(mask);             /* Flawfinder: ignore */
+#else
+  // Serialize reads so concurrent callers cannot restore the wrong mask.
+  // POSIX has no portable read-only umask operation. Never temporarily
+  // increase the permissions of files created by another thread.
+  static std::mutex mx;
+  std::lock_guard lock(mx);
+  auto mask = ::umask(0777); /* Flawfinder: ignore */
+#endif
+  ::umask(mask); /* Flawfinder: ignore */
   return mask;
 }
 

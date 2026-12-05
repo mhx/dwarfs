@@ -34,6 +34,11 @@
 #include <string_view>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include <gmock/gmock.h>
 
 #include <dwarfs/config.h>
@@ -51,6 +56,7 @@
 #include <dwarfs/glob_matcher.h>
 #include <dwarfs/library_dependencies.h>
 #include <dwarfs/reader/filesystem_v2.h>
+#include <dwarfs/scope_exit.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
 #include <dwarfs/utility/filesystem_extractor_archive_format.h>
@@ -668,6 +674,85 @@ TEST_P(dwarfsextract_native_disk_writer_test,
 
 INSTANTIATE_TEST_SUITE_P(writers, dwarfsextract_native_disk_writer_test,
                          ::testing::Values(1, 4));
+
+#ifndef _WIN32
+TEST(dwarfsextract_test, ownership_and_permissions) {
+  auto const old_mask = ::umask(0027);
+  scope_exit restore_mask([&] { ::umask(old_mask); });
+
+  auto const uid = ::geteuid();
+  auto const gid = ::getegid();
+  auto const image_uid =
+      uid == 0 ? file_stat::uid_type{1} : file_stat::uid_type{0};
+  auto mkdt = mkdwarfs_tester::create_empty();
+  mkdt.add_root_dir();
+  mkdt.os->add("/file",
+               {.ino = 2,
+                .mode = posix_file_type::regular | 0777,
+                .uid = image_uid,
+                .gid = gid,
+                .size = 4},
+               std::string{"data"});
+  ASSERT_EQ(0, mkdt.run({"-i", "/", "-o", "image.dwarfs", "-l3"}))
+      << mkdt.err();
+  auto const image = mkdt.get_file("image.dwarfs");
+
+  struct test_case {
+    std::vector<std::string> flags;
+    bool same_owner;
+    bool same_permissions;
+  };
+  for (auto const& tc : {
+           test_case{{}, uid == 0, uid == 0},
+           test_case{{"--no-same-owner", "--same-permissions"}, false, true},
+           test_case{{"--same-owner", "--no-same-permissions"}, true, false},
+           test_case{{"--same-owner", "--same-permissions", "--no-same-owner",
+                      "--no-same-permissions"},
+                     false,
+                     false},
+       }) {
+    auto t = dwarfsextract_tester::create_with_image(image);
+    temporary_directory destination("dwarfs");
+    std::vector<std::string> args{
+        "-i", "image.dwarfs", "-o",
+        path_to_utf8_string_sanitized(destination.path())};
+    args.insert(args.end(), tc.flags.begin(), tc.flags.end());
+    ASSERT_EQ(0, t.run(args)) << t.err();
+
+    struct ::stat st;
+    ASSERT_EQ(0, ::stat((destination.path() / "file").c_str(), &st));
+    EXPECT_EQ(tc.same_permissions ? 0777 : 0750, st.st_mode & 07777);
+
+    auto const owner_warning = ::testing::HasSubstr("cannot restore ownership");
+    if (!tc.same_owner) {
+      EXPECT_EQ(uid, st.st_uid);
+      EXPECT_THAT(t.err(), ::testing::Not(owner_warning));
+    } else if (st.st_uid != image_uid) {
+      // Restoring a different owner may fail for an unprivileged process.
+      EXPECT_EQ(uid, st.st_uid);
+      EXPECT_THAT(t.err(), owner_warning);
+    }
+    EXPECT_EQ(0027, ::umask(0027));
+  }
+
+#ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
+  if (utility::filesystem_extractor::supports_format({.name = "mtree"})) {
+    auto baseline = dwarfsextract_tester::create_with_image(image);
+    auto t = dwarfsextract_tester::create_with_image(image);
+    ASSERT_EQ(0, baseline.run({"-i", "image.dwarfs", "-f", "mtree"}))
+        << baseline.err();
+    ASSERT_EQ(
+        0, t.run({"-i", "image.dwarfs", "-f", "mtree", "--no-same-owner",
+                  "--no-same-permissions", t.safe_log_level_opt(logger::INFO)}))
+        << t.err();
+    EXPECT_EQ(baseline.out(), t.out());
+    EXPECT_THAT(t.err(), ::testing::HasSubstr(
+                             "ownership and permission options are only used "
+                             "when extracting to disk"));
+  }
+#endif
+}
+#endif
 
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
 TEST(dwarfsextract_test, deferred_hardlink_with_small_read_budget) {

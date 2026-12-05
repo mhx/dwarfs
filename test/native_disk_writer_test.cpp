@@ -299,6 +299,44 @@ TEST_P(native_disk_writer_test, existing_symlinks) {
 }
 
 #ifndef _WIN32
+TEST_P(native_disk_writer_test, masked_metadata) {
+  auto const old_mask = ::umask(0027);
+  scope_exit restore_mask([&] { ::umask(old_mask); });
+
+  auto dir = make_entry("dir", 1, posix_file_type::directory | 01777);
+  auto file = add_file("dir/file", 2, "data");
+  file.stat.set_mode(posix_file_type::regular | 06777);
+  auto link = make_entry("dir/link", 3, posix_file_type::symlink | 0777, 4);
+  link.symlink_target = "file";
+
+  auto const uid = ::geteuid();
+  auto const gid = ::getegid();
+  for (auto* entry : {&dir, &file, &link}) {
+    entry->stat.set_uid(uid == 0 ? 1 : 0);
+    entry->stat.set_gid(gid == 0 ? 1 : 0);
+  }
+
+  begin({.same_owner = false, .same_permissions = false});
+  submit_directories({dir});
+  writer_->submit(file, {});
+  writer_->submit(link, {});
+  ASSERT_TRUE(finish());
+
+  auto const root = destination_.path();
+  EXPECT_EQ(0027, ::umask(0027));
+  for (auto const* entry : {&dir, &file, &link}) {
+    struct ::stat st;
+    ASSERT_EQ(0, ::lstat((root / entry->path).c_str(), &st));
+    EXPECT_EQ(uid, st.st_uid);
+    if (!entry->stat.is_symlink()) {
+      EXPECT_EQ(0750, st.st_mode & 07777);
+      EXPECT_EQ(entry->stat.mtime(), st.st_mtime);
+    }
+  }
+  EXPECT_THAT(lgr_.as_string(),
+              ::testing::Not(::testing::HasSubstr("cannot restore ownership")));
+}
+
 TEST_P(native_disk_writer_test, fifo) {
 #ifdef __APPLE__
   // Don't negate __builtin_available, or Clang will complain.
@@ -322,15 +360,19 @@ TEST_P(native_disk_writer_test, fifo) {
       SCOPED_TRACE(mode);
       auto const entry = make_entry("pipe", 1, posix_file_type::fifo | mode);
 
-      begin();
-      submit_directories();
-      writer_->submit(entry, {});
-      ASSERT_TRUE(finish());
-      EXPECT_EQ(mask, ::umask(mask));
+      for (bool const same_permissions : {true, false}) {
+        SCOPED_TRACE(same_permissions);
+        begin({.same_permissions = same_permissions});
+        submit_directories();
+        writer_->submit(entry, {});
+        ASSERT_TRUE(finish());
+        EXPECT_EQ(mask, ::umask(mask));
 
-      auto const status = fs::symlink_status(destination_.path() / "pipe");
-      EXPECT_EQ(fs::file_type::fifo, status.type());
-      EXPECT_EQ(static_cast<fs::perms>(mode), status.permissions());
+        auto const status = fs::symlink_status(destination_.path() / "pipe");
+        EXPECT_EQ(fs::file_type::fifo, status.type());
+        auto const expected = same_permissions ? mode : mode & ~mask;
+        EXPECT_EQ(static_cast<fs::perms>(expected), status.permissions());
+      }
     }
   }
 

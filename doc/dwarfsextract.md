@@ -115,6 +115,22 @@ pitfalls when extracting files to archive formats.
   support certain links or special files, regardless of this option.
   If entries had to be skipped, the exit code will be nonzero.
 
+- `--same-owner`:
+  When extracting to disk on POSIX systems, try to restore the recorded user
+  and group ownership. Default for the superuser.
+
+- `--no-same-owner`:
+  When extracting to disk on POSIX systems, do not attempt to restore the
+  recorded user and group ownership. Default for regular users.
+
+- `--same-permissions`:
+  When extracting to disk on POSIX systems, restore the recorded permissions.
+  Default for the superuser.
+
+- `--no-same-permissions`:
+  When extracting to disk on POSIX systems, apply the user's umask to
+  permissions from the filesystem image. Default for regular users.
+
 - `--disable-integrity-check`:
   This option disables all block integrity checks on the file system data.
   There is a non-zero chance that this allows further data to be read from

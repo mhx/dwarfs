@@ -41,10 +41,14 @@ _dwarfsextract_completion()
         --log-level
         --log-with-context
         --no-hardlinks
+        --no-same-owner
+        --no-same-permissions
         --num-disk-writers
         --pattern
         --perfmon
         --perfmon-trace
+        --same-owner
+        --same-permissions
         --skip-devices
         --skip-specials
         --source-os-hint

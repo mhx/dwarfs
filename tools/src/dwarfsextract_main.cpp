@@ -34,6 +34,10 @@
 #include <string_view>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include <fmt/format.h>
 #if FMT_VERSION >= 110000
 #include <fmt/ranges.h>
@@ -134,6 +138,10 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
   bool continue_on_error{false}, disable_integrity_check{false},
       stdout_progress{false}, skip_devices{false}, skip_specials{false},
       no_hardlinks{false};
+#ifndef _WIN32
+  bool same_owner = ::geteuid() == 0;
+  bool same_permissions = same_owner;
+#endif
 
   cli::options opts;
   common_cli_options common;
@@ -147,6 +155,16 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
             "do not extract special files (sockets, fifos, etc.)");
   opts.flag("no-hardlinks", no_hardlinks,
             "do not create hardlinks, extract each file separately");
+#ifndef _WIN32
+  opts.flag("same-owner", same_owner,
+            "restore ownership when extracting to disk");
+  opts.flag("no-same-owner", same_owner, "extract to disk as the current user",
+            false);
+  opts.flag("same-permissions", same_permissions,
+            "restore permissions when extracting to disk");
+  opts.flag("no-same-permissions", same_permissions,
+            "apply umask when extracting to disk", false);
+#endif
   opts.add("image-offset,O", image_offset, "filesystem image offset in bytes",
            "auto");
 #ifndef DWARFS_FILESYSTEM_EXTRACTOR_NO_OPEN_FORMAT
@@ -264,6 +282,15 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
             << "--num-disk-writers option is only used when extracting to disk";
       }
 
+#ifndef _WIN32
+      if (opts.contains("same-owner") || opts.contains("no-same-owner") ||
+          opts.contains("same-permissions") ||
+          opts.contains("no-same-permissions")) {
+        LOG_INFO << "ownership and permission options are only used when "
+                    "extracting to disk";
+      }
+#endif
+
       std::ostream* stream{nullptr};
 
       if (output.empty() or output == kDash) {
@@ -297,6 +324,10 @@ int dwarfsextract_main(int argc, sys_char** argv, iolayer const& iol) {
     fsx_opts.skip_devices = skip_devices;
     fsx_opts.skip_specials = skip_specials;
     fsx_opts.disable_hardlinks = no_hardlinks;
+#ifndef _WIN32
+    fsx_opts.same_owner = same_owner;
+    fsx_opts.same_permissions = same_permissions;
+#endif
 
     std::optional<progress_thread> prog;
 

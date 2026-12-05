@@ -47,10 +47,14 @@ _arguments -S \
 	"--log-level=[log level]:level:(error warn info verbose debug trace)" \
 	"--log-with-context[enable context logging regardless of level]" \
 	"--no-hardlinks[do not create hardlinks, extract each file separately]" \
+	"--no-same-owner[extract to disk as the current user]" \
+	"--no-same-permissions[apply umask when extracting to disk]" \
 	"--num-disk-writers=[number of disk writers]:num:" \
 	"*--pattern=[only extract files matching these patterns]:glob pattern:" \
 	"--perfmon=[enable performance monitor]:component:_values -s , component filesystem_v2 metadata inode_reader_v2 block_cache" \
 	"--perfmon-trace=[write performance monitor trace file]:filename:_files" \
+	"--same-owner[restore ownership when extracting to disk]" \
+	"--same-permissions[restore permissions when extracting to disk]" \
 	"--skip-devices[do not extract device files]" \
 	"--skip-specials[do not extract special files (sockets, fifos, etc.)]" \
 	"--source-os-hint=[hint for source OS]:os:(linux windows macos freebsd)" \

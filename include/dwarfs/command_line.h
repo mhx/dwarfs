@@ -166,10 +166,11 @@ class options {
 
   template <typename T>
     requires(std::same_as<T, bool> || std::same_as<T, std::optional<bool>>)
-  option& flag(std::string_view names, T& value, std::string_view description) {
+  option& flag(std::string_view names, T& value, std::string_view description,
+               bool flag_value = true) {
     return insert(names, description, option::kind::flag,
-                  [&value](std::string_view) {
-                    value = true;
+                  [&value, flag_value](std::string_view) {
+                    value = flag_value;
                     return true;
                   });
   }

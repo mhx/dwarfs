@@ -254,6 +254,15 @@ class disk_write_ops {
 #endif
   }
 
+  void set_metadata_options(bool same_owner, bool same_permissions) {
+    same_owner_ = same_owner;
+    // Snapshot the umask once, before starting the writer threads.
+    permission_mask_ = 07777;
+    if (!same_permissions) {
+      permission_mask_ = 0777 & ~static_cast<mode_t>(get_current_umask());
+    }
+  }
+
   void clear_directory_cache() noexcept {}
 
   void create_directory(fs::path const& path) {
@@ -536,9 +545,9 @@ class disk_write_ops {
 
   void set_file_metadata(native_handle const& file, disk_entry const& entry) {
     auto const& stat = entry.stat;
-    auto mode = stat.mode() & 07777;
+    auto mode = stat.mode() & permission_mask_;
 
-    if (::fchown(file.get(), stat.uid(), stat.gid()) != 0) {
+    if (same_owner_ && ::fchown(file.get(), stat.uid(), stat.gid()) != 0) {
       warn_owner(entry.path, errno);
       mode &= ~(S_ISUID | S_ISGID);
     }
@@ -877,10 +886,10 @@ class disk_write_ops {
   void set_path_metadata(int parent, disk_entry const& entry) {
     auto const name = entry.path.filename();
     auto const& stat = entry.stat;
-    auto mode = stat.mode() & 07777;
+    auto mode = stat.mode() & permission_mask_;
 
-    if (::fchownat(parent, name.c_str(), stat.uid(), stat.gid(),
-                   AT_SYMLINK_NOFOLLOW) != 0) {
+    if (same_owner_ && ::fchownat(parent, name.c_str(), stat.uid(), stat.gid(),
+                                  AT_SYMLINK_NOFOLLOW) != 0) {
       warn_owner(entry.path, errno);
       mode &= ~(S_ISUID | S_ISGID);
     }
@@ -930,6 +939,8 @@ class disk_write_ops {
   bool supports_path_handles_{false};
   std::atomic<bool> use_path_timestamps_{true};
 #endif
+  bool same_owner_{true};
+  mode_t permission_mask_{07777};
   std::atomic<bool> warned_special_mode_{false};
 };
 
@@ -1675,6 +1686,10 @@ class native_disk_writer final : public filesystem_writer {
     continue_on_error_ = opts.continue_on_error;
     soft_error_ = 0;
     hard_error_ = false;
+
+#ifndef _WIN32
+    ops_->set_metadata_options(opts.same_owner, opts.same_permissions);
+#endif
 
     start_workers(1);
 
