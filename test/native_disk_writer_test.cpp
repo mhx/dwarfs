@@ -821,6 +821,22 @@ TEST_P(native_disk_writer_test, invalid_hardlink_path) {
   EXPECT_FALSE(fs::exists(destination_.path() / "dir" / "alias"));
 }
 
+TEST_P(native_disk_writer_test, nonsequential_file_blocks) {
+  auto const entry = make_entry("file", 1, posix_file_type::regular | 0644, 24);
+  source_.files[1] = {entry.stat.size(),
+                      {{12, "tail"}, {0, "head"}, {4, "next"}, {22, ""}}};
+
+  begin();
+  submit_directories();
+  writer_->submit(entry);
+  ASSERT_TRUE(finish());
+
+  auto const expected =
+      "headnext" + std::string(4, '\0') + "tail" + std::string(8, '\0');
+  EXPECT_EQ(expected, dwarfs::read_file(destination_.path() / "file"));
+  EXPECT_EQ(12, progress_.load());
+}
+
 TEST_P(native_disk_writer_test, invalid_file_data_range) {
   auto const entry = make_entry("file", 1, posix_file_type::regular | 0644, 4);
 

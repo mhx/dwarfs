@@ -370,40 +370,26 @@ class disk_write_ops {
   }
 
   void write_at(native_handle const& file, fs::path const& path,
-                file_data_block block, file_off_t current_offset) {
-    if (block.bytes.empty()) {
-      return;
-    }
-
-    // Each file has an exclusive descriptor. Sequential writes avoid the
-    // additional syscalls used by some libc implementations of pwrite().
-    if (block.offset != current_offset) {
-      if (!std::in_range<off_t>(block.offset)) {
-        fail("invalid file offset", path, EOVERFLOW);
-      }
-
-      if (::lseek(file.get(), static_cast<off_t>(block.offset), SEEK_SET) < 0) {
-        fail("lseek", path);
-      }
-    }
-
+                file_data_block block) {
     while (!block.bytes.empty()) {
       auto const count =
           std::min(block.bytes.size(),
                    static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
-      auto const written = ::write(file.get(), block.bytes.data(), count);
+      auto const written = ::pwrite(file.get(), block.bytes.data(), count,
+                                    static_cast<off_t>(block.offset));
 
       if (written < 0) {
         if (errno == EINTR) {
           continue;
         }
-        fail("write", path);
+        fail("pwrite", path);
       }
 
       if (written == 0) {
         fail("short write", path, EIO);
       }
 
+      block.offset += written;
       block.bytes = block.bytes.subspan(written);
     }
   }
@@ -1016,32 +1002,31 @@ class disk_write_ops {
                         file_stat::off_type size, file_off_t written_size) {
     // Writes establish the file size unless there is a trailing hole.
     if (written_size < size) {
-      seek(file, path, size);
+      FILE_END_OF_FILE_INFO eof{};
+      eof.EndOfFile.QuadPart = size;
 
-      if (!::SetEndOfFile(file.get())) {
-        fail("SetEndOfFile", path);
+      if (!::SetFileInformationByHandle(file.get(), FileEndOfFileInfo, &eof,
+                                        sizeof(eof))) {
+        fail("SetFileInformationByHandle(FileEndOfFileInfo)", path);
       }
     }
   }
 
   void write_at(native_handle const& file, fs::path const& path,
-                file_data_block block, file_off_t current_offset) {
-    if (block.bytes.empty()) {
-      return;
-    }
-
-    if (block.offset != current_offset) {
-      seek(file, path, block.offset);
-    }
-
+                file_data_block block) {
     while (!block.bytes.empty()) {
       auto const count = static_cast<DWORD>(
           std::min(block.bytes.size(),
                    static_cast<size_t>(std::numeric_limits<DWORD>::max())));
       DWORD written{0};
+      OVERLAPPED overlapped{};
+      auto const offset = static_cast<uint64_t>(block.offset);
+      overlapped.Offset = static_cast<DWORD>(offset);
+      overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
 
+      // The handle is synchronous; OVERLAPPED only specifies the offset.
       if (!::WriteFile(file.get(), block.bytes.data(), count, &written,
-                       nullptr)) {
+                       &overlapped)) {
         fail("WriteFile", path);
       }
 
@@ -1049,6 +1034,7 @@ class disk_write_ops {
         fail("short write", path, ERROR_WRITE_FAULT);
       }
 
+      block.offset += written;
       block.bytes = block.bytes.subspan(written);
     }
   }
@@ -1534,16 +1520,6 @@ class disk_write_ops {
     close_file(file, path);
   }
 
-  static void
-  seek(native_handle const& file, fs::path const& path, file_off_t offset) {
-    LARGE_INTEGER position{};
-    position.QuadPart = offset;
-
-    if (!::SetFilePointerEx(file.get(), position, nullptr, FILE_BEGIN)) {
-      fail("SetFilePointerEx", path);
-    }
-  }
-
   void warn_metadata(char const* operation, fs::path const& path, DWORD err) {
     LOG_WARN << "cannot restore metadata (" << operation << ") of "
              << path_to_utf8_string_sanitized(path) << ": "
@@ -1944,7 +1920,6 @@ class native_disk_writer final : public filesystem_writer {
       return ext.kind == extent_kind::hole;
     });
     auto file = ops_->create_file(entry.path, sparse, size);
-    file_off_t current_offset{0};
     file_off_t written_size{0};
 
     if (data.contents) {
@@ -1981,12 +1956,12 @@ class native_disk_writer final : public filesystem_writer {
           DWARFS_THROW(runtime_error, "invalid file data range");
         }
 
-        ops_->write_at(file, entry.path, *block, current_offset);
+        ops_->write_at(file, entry.path, *block);
 
         if (!block->bytes.empty()) {
-          current_offset =
-              block->offset + static_cast<file_off_t>(block->bytes.size());
-          written_size = std::max(written_size, current_offset);
+          written_size = std::max(
+              written_size,
+              block->offset + static_cast<file_off_t>(block->bytes.size()));
         }
 
         if (progress_) {
