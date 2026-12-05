@@ -191,4 +191,8 @@ bool operator==(dir_entry_view_iterable::iterator const& a,
 
 size_t dir_entry_view_iterable::size() const noexcept { return range_->size(); }
 
+dir_entry_view dir_entry_view_iterable::at(size_t index) const {
+  return range_->at(index);
+}
+
 } // namespace dwarfs::reader

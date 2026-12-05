@@ -31,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -182,6 +183,8 @@ class directory_view {
   internal::global_metadata const* g_{nullptr};
 };
 
+using dir_entry_predicate = std::function<bool(dir_entry_view const&)>;
+
 class dir_entry_view_iterable {
  public:
   friend class internal::metadata_v2_data;
@@ -234,6 +237,7 @@ class dir_entry_view_iterable {
   std::default_sentinel_t end() const noexcept { return {}; }
 
   size_t size() const noexcept;
+  dir_entry_view at(size_t index) const;
 
  private:
   explicit dir_entry_view_iterable(std::unique_ptr<dir_entry_range> range)

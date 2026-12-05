@@ -31,7 +31,9 @@
 #include <filesystem>
 #include <map>
 #include <random>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1259,9 +1261,15 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
 
   {
     std::vector<std::string> dirs;
-    for (auto const& de : fs.directory_entries()) {
+    auto const entries = fs.directory_entries();
+    for (auto const& de : entries) {
       dirs.push_back(de.unix_path());
     }
+    ASSERT_EQ(dirs.size(), entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+      EXPECT_EQ(dirs[i], entries.at(i).unix_path());
+    }
+    EXPECT_THROW(entries.at(entries.size()), std::out_of_range);
     std::vector<std::string> expected_dirs{
         "",
         "dev",
@@ -1279,6 +1287,84 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
         "foo/1/2/3/4/5/6/7/8/9",
     };
     EXPECT_EQ(expected_dirs, dirs);
+  }
+
+  {
+    // Filtering data order must keep only selected names and their ancestors,
+    // without changing either directory order or data order.
+    std::set<std::string> const wanted{"bench.sh", "foo/1/2/3/x",
+                                       "foo/1/2/3/4/5/6/7/8/9/j"};
+    std::set<std::string> kept = wanted;
+
+    for (auto const& path : wanted) {
+      auto entry = fs.find(path);
+      ASSERT_TRUE(entry) << path;
+      while (auto parent = entry->parent()) {
+        kept.insert(parent->unix_path());
+        entry = *parent;
+      }
+    }
+
+    std::vector<std::string> expected;
+    std::vector<std::string> all;
+    std::set<std::string> all_kept;
+    size_t non_dirs = 0;
+
+    for (auto const& entry : fs.entries_in_data_order()) {
+      auto path = entry.unix_path();
+      if (kept.contains(path)) {
+        expected.push_back(path);
+      }
+      if (!entry.inode().is_directory()) {
+        ++non_dirs;
+        all_kept.insert(path);
+        for (auto parent = entry.parent(); parent; parent = parent->parent()) {
+          all_kept.insert(parent->unix_path());
+        }
+      }
+      all.push_back(std::move(path));
+    }
+
+    std::erase_if(all,
+                  [&](auto const& path) { return !all_kept.contains(path); });
+
+    ASSERT_EQ(kept.size(), expected.size());
+
+    size_t calls = 0;
+    auto selected = fs.entries_in_data_order([&](auto const& entry) {
+      EXPECT_FALSE(entry.inode().is_directory());
+      ++calls;
+      return wanted.contains(entry.unix_path());
+    });
+    EXPECT_EQ(non_dirs, calls);
+
+    std::vector<std::string> paths;
+    for (auto const& entry : selected) {
+      paths.push_back(entry.unix_path());
+    }
+    EXPECT_EQ(expected, paths);
+
+    auto one_entry = fs.entries_in_data_order(
+        [](auto const& entry) { return entry.unix_path() == "bench.sh"; });
+    ASSERT_EQ(2, one_entry.size());
+    EXPECT_TRUE(one_entry.at(0).is_root());
+    EXPECT_EQ("bench.sh", one_entry.at(1).unix_path());
+
+    auto all_entries =
+        fs.entries_in_data_order([](auto const&) { return true; });
+    paths.clear();
+    for (auto const& entry : all_entries) {
+      paths.push_back(entry.unix_path());
+    }
+    EXPECT_EQ(all, paths);
+    auto no_entries =
+        fs.entries_in_data_order([](auto const&) { return false; });
+    EXPECT_EQ(0, no_entries.size());
+
+    EXPECT_THROW(fs.entries_in_data_order([](auto const&) -> bool {
+      throw std::runtime_error("filter failed");
+    }),
+                 std::runtime_error);
   }
 }
 

@@ -277,7 +277,8 @@ class filesystem_ final {
   void walk(std::function<void(dir_entry_view)> const& func) const;
   void walk_data_order(std::function<void(dir_entry_view)> const& func) const;
   dir_entry_view_iterable directory_entries() const;
-  dir_entry_view_iterable entries_in_data_order() const;
+  dir_entry_view_iterable
+  entries_in_data_order(dir_entry_predicate const& predicate) const;
   dir_entry_view root() const;
   std::optional<dir_entry_view> find(std::string_view path) const;
   std::optional<inode_view> find(int inode) const;
@@ -1067,9 +1068,9 @@ dir_entry_view_iterable filesystem_<LoggerPolicy>::directory_entries() const {
 }
 
 template <typename LoggerPolicy>
-dir_entry_view_iterable
-filesystem_<LoggerPolicy>::entries_in_data_order() const {
-  return meta_.entries_in_data_order();
+dir_entry_view_iterable filesystem_<LoggerPolicy>::entries_in_data_order(
+    dir_entry_predicate const& predicate) const {
+  return meta_.entries_in_data_order(predicate);
 }
 
 template <typename LoggerPolicy>
@@ -1277,8 +1278,9 @@ class filesystem_common_ : public Base {
   dir_entry_view_iterable directory_entries() const override {
     return fs_.directory_entries();
   }
-  dir_entry_view_iterable entries_in_data_order() const override {
-    return fs_.entries_in_data_order();
+  dir_entry_view_iterable
+  entries_in_data_order(dir_entry_predicate const& predicate) const override {
+    return fs_.entries_in_data_order(predicate);
   }
   dir_entry_view root() const override { return fs_.root(); }
   std::optional<dir_entry_view> find(std::string_view path) const override {

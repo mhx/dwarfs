@@ -37,12 +37,15 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <variant>
+#include <vector>
 
 #include <thrift/lib/cpp2/frozen/FrozenUtil.h>
 
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_type.h>
+#include <dwarfs/reader/metadata_types.h>
 #include <dwarfs/types.h>
 
 #include <dwarfs/internal/packed_ptr.h>
@@ -214,6 +217,38 @@ class dir_entry_view_impl {
   uint32_t self_index_, parent_index_;
   dwarfs::internal::packed_ptr<global_metadata const, 2, entry_name_type> const
       g_;
+};
+
+class data_order_dir_entry_range final
+    : public dir_entry_view_iterable::dir_entry_range {
+ public:
+  using ordered_entries_type = std::vector<std::pair<uint32_t, uint32_t>>;
+
+  data_order_dir_entry_range(ordered_entries_type&& entries,
+                             global_metadata const& g, size_t dir_count,
+                             dir_entry_predicate const& predicate);
+
+  size_t size() const noexcept override { return entries_.size(); }
+  dir_entry_view at(size_t index) const override;
+
+ private:
+  ordered_entries_type entries_;
+  global_metadata const& g_;
+};
+
+class directories_dir_entry_range final
+    : public dir_entry_view_iterable::dir_entry_range {
+ public:
+  directories_dir_entry_range(size_t count, global_metadata const& g)
+      : count_{count}
+      , g_{g} {}
+
+  size_t size() const noexcept override { return count_; }
+  dir_entry_view at(size_t index) const override;
+
+ private:
+  size_t count_;
+  global_metadata const& g_;
 };
 
 class chunk_range_context {

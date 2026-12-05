@@ -31,6 +31,7 @@
 #include <cassert>
 #include <numeric>
 #include <queue>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -1500,6 +1501,97 @@ void dir_entry_view_impl::append_to(std::string& p) const {
     }
     p += name();
   }
+}
+
+data_order_dir_entry_range::data_order_dir_entry_range(
+    ordered_entries_type&& entries, global_metadata const& g, size_t dir_count,
+    dir_entry_predicate const& predicate)
+    : entries_{std::move(entries)}
+    , g_{g} {
+  if (!predicate) {
+    return;
+  }
+
+  if (dir_count > entries_.size()) {
+    DWARFS_THROW(runtime_error, "invalid directory prefix in data order");
+  }
+
+  std::vector<bool> selected(dir_count, false);
+
+  auto const directory_inode = [&](uint32_t index) {
+    auto const ino = dir_entry_view_impl::from_dir_entry_index(index, g_)
+                         .inode()
+                         .inode_num();
+
+    if (ino >= dir_count) {
+      DWARFS_THROW(runtime_error, "invalid directory inode");
+    }
+
+    return ino;
+  };
+
+  // Compact matching non-directory entries and mark their ancestors.
+  size_t end = dir_count;
+
+  for (size_t i = dir_count; i < entries_.size(); ++i) {
+    if (!predicate(at(i))) {
+      continue;
+    }
+
+    auto const [self, parent] = entries_[i];
+    entries_[end++] = {self, parent};
+
+    // Stop at the first marked directory: its ancestors are marked too.
+    auto index = parent;
+
+    for (;;) {
+      auto const ino = directory_inode(index);
+
+      if (selected[ino]) {
+        break;
+      }
+
+      selected[ino] = true;
+
+      if (ino == 0) {
+        break;
+      }
+
+      index = g_.parent_dir_entry(ino);
+    }
+  }
+
+  entries_.resize(end);
+
+  // Remove unselected directories without changing their relative order.
+  auto const dirs_end = std::remove_if(
+      entries_.begin(), entries_.begin() + dir_count, [&](auto const& entry) {
+        return !selected[directory_inode(entry.first)];
+      });
+
+  entries_.erase(dirs_end, entries_.begin() + dir_count);
+
+  if (entries_.size() < entries_.capacity() / 2) {
+    entries_.shrink_to_fit();
+  }
+}
+
+dir_entry_view data_order_dir_entry_range::at(size_t index) const {
+  auto const& [self_index, parent_index] = entries_.at(index);
+  return dir_entry_view{dir_entry_view_impl::from_dir_entry_index_shared(
+      self_index, parent_index, g_)};
+}
+
+dir_entry_view directories_dir_entry_range::at(size_t index) const {
+  if (index < count_) {
+    auto const self_index = g_.self_dir_entry(index);
+    auto const parent_index = g_.parent_dir_entry(index);
+    return dir_entry_view{dir_entry_view_impl::from_dir_entry_index_shared(
+        self_index, parent_index, g_)};
+  }
+
+  throw std::out_of_range(
+      fmt::format("index {} out of range (size={})", index, count_));
 }
 
 } // namespace dwarfs::reader::internal

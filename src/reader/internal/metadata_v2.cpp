@@ -302,55 +302,6 @@ std::ostream& operator<<(std::ostream& os, file_size_result const& fsr) {
   return os;
 }
 
-class data_order_dir_entry_range
-    : public dir_entry_view_iterable::dir_entry_range {
- public:
-  using ordered_entries_type = std::vector<std::pair<uint32_t, uint32_t>>;
-
-  data_order_dir_entry_range(ordered_entries_type&& entries,
-                             global_metadata const& g)
-      : entries_{std::move(entries)}
-      , g_{g} {}
-
-  size_t size() const noexcept override { return entries_.size(); }
-
-  dir_entry_view at(size_t index) const override {
-    auto const& [self_index, parent_index] = entries_.at(index);
-    return dir_entry_view{dir_entry_view_impl::from_dir_entry_index_shared(
-        self_index, parent_index, g_)};
-  }
-
- private:
-  ordered_entries_type entries_;
-  global_metadata const& g_;
-};
-
-class directories_dir_entry_range
-    : public dir_entry_view_iterable::dir_entry_range {
- public:
-  directories_dir_entry_range(size_t count, global_metadata const& g)
-      : count_{count}
-      , g_{g} {}
-
-  size_t size() const noexcept override { return count_; }
-
-  dir_entry_view at(size_t index) const override {
-    if (index < count_) {
-      auto const self_index = g_.self_dir_entry(index);
-      auto const parent_index = g_.parent_dir_entry(index);
-      return dir_entry_view{dir_entry_view_impl::from_dir_entry_index_shared(
-          self_index, parent_index, g_)};
-    }
-
-    throw std::out_of_range(
-        fmt::format("index {} out of range (size={})", index, count_));
-  }
-
- private:
-  size_t const count_{0};
-  global_metadata const& g_;
-};
-
 struct nlink_info {
   packed_int_vector<uint32_t> nlink_minus_one;
   std::optional<file_size_t> total_hardlink_size;
@@ -478,7 +429,8 @@ class metadata_v2_data {
 
   template <typename LoggerPolicy>
   dir_entry_view_iterable
-      entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const;
+  entries_in_data_order(LOG_PROXY_REF_(LoggerPolicy)
+                            dir_entry_predicate const& predicate) const;
 
   std::optional<std::string> get_block_category(size_t block_number) const {
     if (auto catnames = meta_.category_names()) {
@@ -2270,8 +2222,8 @@ void metadata_v2_data::walk(LOG_PROXY_REF_(LoggerPolicy) uint32_t self_index,
 }
 
 template <typename LoggerPolicy>
-dir_entry_view_iterable
-metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
+dir_entry_view_iterable metadata_v2_data::entries_in_data_order(
+    LOG_PROXY_REF_(LoggerPolicy) dir_entry_predicate const& predicate) const {
   data_order_dir_entry_range::ordered_entries_type entries;
 
   {
@@ -2408,7 +2360,7 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
   }
 
   return dir_entry_view_iterable{std::make_unique<data_order_dir_entry_range>(
-      std::move(entries), global_)};
+      std::move(entries), global_, symlink_inode_offset_, predicate)};
 }
 
 std::optional<dir_entry_view>
@@ -2812,8 +2764,9 @@ class metadata_ final : public metadata_v2::impl {
     return data_.directory_entries();
   }
 
-  dir_entry_view_iterable entries_in_data_order() const override {
-    return data_.entries_in_data_order(LOG_PROXY_ARG);
+  dir_entry_view_iterable
+  entries_in_data_order(dir_entry_predicate const& predicate) const override {
+    return data_.entries_in_data_order(LOG_PROXY_ARG_ predicate);
   }
 
   dir_entry_view root() const override { return data_.root(); }
