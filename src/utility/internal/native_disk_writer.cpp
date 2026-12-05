@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -514,7 +515,19 @@ class disk_write_ops {
     if (!times) {
       warn_metadata("timestamp out of range", entry.path, EINVAL);
     } else if (::futimens(file.get(), times->data()) != 0) {
-      warn_metadata("futimens", entry.path, errno);
+      auto const err = errno;
+#if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
+      // Old kernels reject the null pathname used by musl's futimesat fallback.
+      // Retry using the open descriptor.
+      if (err == EFAULT || err == ENOSYS) {
+        auto const path = "/proc/self/fd/" + std::to_string(file.get());
+        if (::utimensat(AT_FDCWD, path.c_str(), times->data(), 0) != 0) {
+          warn_metadata("utimensat", entry.path, errno);
+        }
+        return;
+      }
+#endif
+      warn_metadata("futimens", entry.path, err);
     }
   }
 
