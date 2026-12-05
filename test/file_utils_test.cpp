@@ -27,9 +27,30 @@
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_util.h>
 
+#include <dwarfs/internal/file_handle.h>
 #include <dwarfs/internal/file_status_conv.h>
 
 namespace fs = std::filesystem;
+
+#ifdef _WIN32
+TEST(file_utils, invalid_file_handle) {
+  using dwarfs::internal::file_handle;
+
+  file_handle file;
+  EXPECT_FALSE(file.valid());
+  EXPECT_TRUE(file.close());
+
+  file_handle null_file(nullptr);
+  EXPECT_FALSE(null_file.valid());
+  EXPECT_TRUE(null_file.close());
+
+  file.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  ASSERT_TRUE(file.valid());
+  file.reset(nullptr);
+  EXPECT_FALSE(file.valid());
+  EXPECT_TRUE(file.close());
+}
+#endif
 
 TEST(file_utils, file_status_conversion) {
   using namespace dwarfs::internal;
@@ -193,15 +214,15 @@ TEST(file_utils, file_stat_portable_device_numbers) {
     EXPECT_EQ(native, st.rdev_unchecked());
   }
 
-  device_number const small{7, 11};
+  device_number const small_device{7, 11};
   ec.clear();
-  auto const small_native = small.native(ec);
+  auto const small_native = small_device.native(ec);
 
   ASSERT_FALSE(ec);
 
   st.set_rdev(small_native);
 
-  EXPECT_EQ(small, st.rdev_device());
+  EXPECT_EQ(small_device, st.rdev_device());
   EXPECT_EQ(small_native, st.rdev());
 }
 

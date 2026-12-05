@@ -62,14 +62,14 @@ class file_handle {
   ~file_handle() { reset(); }
 
   [[nodiscard]] bool valid() const noexcept {
-    return h_ != INVALID_HANDLE_VALUE;
+    return h_ != nullptr && h_ != INVALID_HANDLE_VALUE;
   }
 
   [[nodiscard]] HANDLE get() const noexcept { return h_; }
 
   [[nodiscard]] bool close() noexcept {
     auto const h = std::exchange(h_, INVALID_HANDLE_VALUE);
-    return h == INVALID_HANDLE_VALUE || ::CloseHandle(h) != 0;
+    return h == nullptr || h == INVALID_HANDLE_VALUE || ::CloseHandle(h) != 0;
   }
 
   void reset(HANDLE h = INVALID_HANDLE_VALUE) noexcept {
