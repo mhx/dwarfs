@@ -70,13 +70,13 @@
 #include <dwarfs/vfs_stat.h>
 
 #include <dwarfs/internal/features.h>
+#include <dwarfs/internal/lru_cache.h>
 #include <dwarfs/internal/metadata_utils.h>
 #include <dwarfs/internal/sparse_chunk_codec.h>
 #include <dwarfs/internal/string_table.h>
 #include <dwarfs/internal/synchronized.h>
 #include <dwarfs/internal/unicode_case_folding.h>
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
-#include <dwarfs/reader/internal/lru_cache.h>
 #include <dwarfs/reader/internal/metadata_analyzer.h>
 #include <dwarfs/reader/internal/metadata_v2.h>
 #include <dwarfs/reader/internal/sparse_file_seeker.h>

@@ -34,7 +34,7 @@
 
 #include <parallel_hashmap/phmap.h>
 
-namespace dwarfs::reader::internal {
+namespace dwarfs::internal {
 
 template <typename KeyT, typename T>
 class lru_cache {
@@ -139,4 +139,4 @@ class lru_cache {
   prune_hook_type prune_hook_;
 };
 
-} // namespace dwarfs::reader::internal
+} // namespace dwarfs::internal

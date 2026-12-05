@@ -47,14 +47,15 @@
 #include <dwarfs/reader/iovec_read_buf.h>
 #include <dwarfs/util.h>
 
+#include <dwarfs/internal/lru_cache.h>
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
 #include <dwarfs/reader/internal/block_cache.h>
 #include <dwarfs/reader/internal/inode_reader_v2.h>
-#include <dwarfs/reader/internal/lru_cache.h>
 #include <dwarfs/reader/internal/offset_cache.h>
 
 namespace dwarfs::reader::internal {
 
+using dwarfs::internal::lru_cache;
 using dwarfs::internal::value_stream_quantile_estimator;
 
 namespace {

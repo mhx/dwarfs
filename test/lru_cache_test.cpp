@@ -26,11 +26,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <dwarfs/reader/internal/lru_cache.h>
+#include <dwarfs/internal/lru_cache.h>
 
 namespace {
 
-using dwarfs::reader::internal::lru_cache;
+using dwarfs::internal::lru_cache;
 using unique_str_ptr = std::unique_ptr<std::string>;
 
 } // namespace
