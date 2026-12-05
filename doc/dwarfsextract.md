@@ -110,7 +110,10 @@ pitfalls when extracting files to archive formats.
 - `--continue-on-error`:
   Try to continue with extraction even when errors are encountered. This
   only applies to errors when reading from the file system image. Errors
-  when writing the extracted files will still be fatal.
+  when writing file data will still be fatal. When extracting to disk,
+  extraction also continues with a warning if the destination does not
+  support certain links or special files, regardless of this option.
+  If entries had to be skipped, the exit code will be nonzero.
 
 - `--disable-integrity-check`:
   This option disables all block integrity checks on the file system data.

@@ -347,8 +347,12 @@ class disk_write_ops {
       return ::openat(parent_fd, name.c_str(), flags, 0600);
     };
 
-    auto file = native_handle(
-        create_entry(parent_fd, path, "openat", create, collision));
+    auto const fd = try_create_entry(parent_fd, path, create, collision);
+    if (fd < 0) {
+      fail("openat", path);
+    }
+
+    native_handle file(fd);
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
     ensure_cloexec(file, path);
 #endif
@@ -403,19 +407,30 @@ class disk_write_ops {
     }
   }
 
-  void create_hardlink(fs::path const& path, fs::path const& target) {
+  std::error_code
+  create_hardlink(fs::path const& path, disk_entry const& target) {
     auto parent = open_parent(path);
-    auto target_parent = open_parent(target);
+    auto target_parent = open_parent(target.path);
     auto const name = path.filename();
-    auto const target_name = target.filename();
+    auto const target_name = target.path.filename();
 
-    create_entry(parent.get(), path, "linkat", [&] {
+    auto const rv = try_create_entry(parent.get(), path, [&] {
       return ::linkat(target_parent.get(), target_name.c_str(), parent.get(),
                       name.c_str(), 0);
     });
+
+    if (rv < 0) {
+      auto const err = errno;
+      if (err == EMLINK || err == EXDEV) {
+        return {err, std::generic_category()};
+      }
+      return entry_creation_error("linkat", path, err);
+    }
+
+    return {};
   }
 
-  void create_symlink(disk_entry const& entry) {
+  std::error_code create_symlink(disk_entry const& entry) {
     auto parent = open_parent(entry.path);
     auto const name = entry.path.filename();
     auto const& target = entry.symlink_target.value();
@@ -424,14 +439,19 @@ class disk_write_ops {
       fail("invalid symlink target", entry.path, EINVAL);
     }
 
-    create_entry(parent.get(), entry.path, "symlinkat", [&] {
+    auto const rv = try_create_entry(parent.get(), entry.path, [&] {
       return ::symlinkat(target.c_str(), parent.get(), name.c_str());
     });
 
+    if (rv < 0) {
+      return entry_creation_error("symlinkat", entry.path, errno);
+    }
+
     set_path_metadata(parent.get(), entry);
+    return {};
   }
 
-  void create_special(disk_entry const& entry) {
+  std::error_code create_special(disk_entry const& entry) {
     auto parent = open_parent(entry.path);
     auto const name = entry.path.filename();
     auto const type = entry.stat.type();
@@ -449,7 +469,7 @@ class disk_write_ops {
       device = static_cast<dev_t>(native);
     }
 
-    create_entry(parent.get(), entry.path, "create special file", [&] {
+    auto const rv = try_create_entry(parent.get(), entry.path, [&] {
 #ifdef __APPLE__
       // The *at variants were only introduced in macOS 13.
       // That's fine, we never supported anything older anyway.
@@ -462,12 +482,18 @@ class disk_write_ops {
         return ::mknodat(parent.get(), name.c_str(), type | mode, device);
 #ifdef __APPLE__
       } else {
-        fail("special file extraction requires macOS 13", entry.path, ENOTSUP);
+        errno = ENOTSUP;
+        return -1;
       }
 #endif
     });
 
+    if (rv < 0) {
+      return entry_creation_error("create special file", entry.path, errno);
+    }
+
     set_path_metadata(parent.get(), entry);
+    return {};
   }
 
   void set_file_metadata(native_handle const& file, disk_entry const& entry) {
@@ -683,9 +709,8 @@ class disk_write_ops {
   }
 
   template <typename Create>
-  static int
-  create_entry(int parent, fs::path const& path, char const* operation,
-               Create&& create, bool collision = false) {
+  static int try_create_entry(int parent, fs::path const& path, Create&& create,
+                              bool collision = false) {
     // Avoid an unnecessary unlink when extracting into a new directory.
     // Exclusive creation never truncates an existing file or follows a link.
     auto rv = collision ? -1 : create();
@@ -695,11 +720,25 @@ class disk_write_ops {
       rv = create();
     }
 
-    if (rv < 0) {
-      fail(operation, path);
-    }
-
     return rv;
+  }
+
+  // Only creation failures for links or special files are recoverable.
+  // Parent resolution and removal of conflicting entries still throw.
+  static std::error_code
+  entry_creation_error(char const* operation, fs::path const& path, int err) {
+    switch (err) {
+    case EPERM:
+    case ENOTSUP:
+#if EOPNOTSUPP != ENOTSUP
+    case EOPNOTSUPP:
+#endif
+    case ENOSYS:
+    case ENAMETOOLONG:
+      return {err, std::generic_category()};
+    default:
+      fail(operation, path, err);
+    }
   }
 
   static void remove_entry(int parent, fs::path const& path) {
@@ -926,11 +965,15 @@ class disk_write_ops {
     auto const parent = parent_handle(parent_dir);
     HANDLE handle{INVALID_HANDLE_VALUE};
 
-    create_entry(parent, path, "NtCreateFile", [&] {
+    auto const err = try_create_entry(parent, path, [&] {
       return windows_file_ops::try_open_relative(
           parent, path, GENERIC_WRITE, FILE_SHARE_READ,
           windows_file_ops::open_mode::create_file, handle);
     });
+
+    if (err != ERROR_SUCCESS) {
+      fail("NtCreateFile", path, err);
+    }
 
     native_handle file(handle);
 
@@ -997,27 +1040,39 @@ class disk_write_ops {
     }
   }
 
-  void create_hardlink(fs::path const& path, fs::path const& target) {
+  std::error_code
+  create_hardlink(fs::path const& path, disk_entry const& target) {
+    // Windows cannot hardlink a directory, even when it is a symlink.
+    if (target.stat.is_symlink() &&
+        target.symlink_type == symlink_target_type::directory) {
+      return {ERROR_NOT_SUPPORTED, std::system_category()};
+    }
+
     auto const parent_dir = open_parent(path);
-    auto const target_dir = open_parent(target);
+    auto const target_dir = open_parent(target.path);
     auto const parent = parent_handle(parent_dir);
     auto const target_parent = parent_handle(target_dir);
 
-    create_entry(
-        parent, path, "NtSetInformationFile(FileLinkInformation)", [&] {
-          // Release the source handle before removing a conflicting alias,
-          // which might refer to the same file. The source handle denies
-          // delete sharing.
-          auto source =
-              open_existing(target_parent, target, FILE_READ_ATTRIBUTES,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE);
+    auto const err = try_create_entry(parent, path, [&] {
+      auto source =
+          open_existing(target_parent, target.path, FILE_READ_ATTRIBUTES,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE);
+      return windows_file_ops::try_create_hardlink(source.get(), parent, path);
+    });
 
-          return windows_file_ops::try_create_hardlink(source.get(), parent,
-                                                       path);
-        });
+    if (err == ERROR_SUCCESS) {
+      return {};
+    }
+
+    if (is_unsupported(err) || err == ERROR_TOO_MANY_LINKS ||
+        err == ERROR_NOT_SAME_DEVICE) {
+      return {static_cast<int>(err), std::system_category()};
+    }
+
+    fail("NtSetInformationFile(FileLinkInformation)", path, err);
   }
 
-  void create_symlink(disk_entry const& entry) {
+  std::error_code create_symlink(disk_entry const& entry) {
     auto target = entry.symlink_target.value();
 
     if (target.contains('\0')) {
@@ -1026,7 +1081,8 @@ class disk_write_ops {
 
     if (entry.symlink_target_style == reader::path_style::posix) {
       if (target.starts_with("//")) {
-        fail("invalid symlink target", entry.path, ERROR_INVALID_PARAMETER);
+        // A POSIX double-slash target would be interpreted as a UNC path.
+        return {ERROR_BAD_PATHNAME, std::system_category()};
       }
 
       sanitize_windows_path(target);
@@ -1055,22 +1111,24 @@ class disk_write_ops {
 
     windows_file_ops::scoped_symlink_privilege privilege;
 
-    create_entry(parent, entry.path, "NtCreateFile(symlink)", [&] {
+    auto const create_err = try_create_entry(parent, entry.path, [&] {
       return windows_file_ops::try_open_relative(
           parent, entry.path, FILE_WRITE_ATTRIBUTES | DELETE, 0, mode, handle);
     });
 
+    if (create_err != ERROR_SUCCESS) {
+      if (is_unsupported(create_err) ||
+          create_err == ERROR_FILENAME_EXCED_RANGE) {
+        return {static_cast<int>(create_err), std::system_category()};
+      }
+      fail("NtCreateFile(symlink)", entry.path, create_err);
+    }
+
     native_handle file(handle);
 
-    try {
-      if (auto const err =
-              windows_file_ops::try_set_symlink(file.get(), linkpath);
-          err != ERROR_SUCCESS) {
-        fail("FSCTL_SET_REPARSE_POINT", entry.path, err);
-      }
-    } catch (...) {
+    auto discard_placeholder = [&] {
       // Remove only the placeholder we opened exclusively, never another
-      // entry that happens to have the same name. Preserve the original error.
+      // entry that happens to have the same name.
       FILE_DISPOSITION_INFO disposition{};
       disposition.DeleteFile = TRUE;
       if (!::SetFileInformationByHandle(file.get(), FileDispositionInfo,
@@ -1078,15 +1136,33 @@ class disk_write_ops {
         LOG_WARN << "cannot remove failed symlink placeholder: "
                  << path_to_utf8_string_sanitized(entry.path);
       }
+    };
+
+    DWORD err;
+    try {
+      err = windows_file_ops::try_set_symlink(file.get(), linkpath);
+    } catch (...) {
+      discard_placeholder();
       throw;
     }
 
+    if (err != ERROR_SUCCESS) {
+      discard_placeholder();
+
+      if (is_unsupported(err) || err == ERROR_PRIVILEGE_NOT_HELD ||
+          err == ERROR_FILENAME_EXCED_RANGE) {
+        return {static_cast<int>(err), std::system_category()};
+      }
+
+      fail("FSCTL_SET_REPARSE_POINT", entry.path, err);
+    }
+
     set_file_metadata(file, entry);
+    return {};
   }
 
-  void create_special(disk_entry const& entry) {
-    fail("special files are not supported on this platform", entry.path,
-         ERROR_NOT_SUPPORTED);
+  std::error_code create_special(disk_entry const&) {
+    return {ERROR_NOT_SUPPORTED, std::system_category()};
   }
 
   void set_file_metadata(native_handle const& file, disk_entry const& entry) {
@@ -1349,33 +1425,27 @@ class disk_write_ops {
     return false;
   }
 
+  static bool is_unsupported(DWORD err) {
+    return err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION ||
+           err == ERROR_CALL_NOT_IMPLEMENTED;
+  }
+
   template <typename Create>
-  void create_entry(HANDLE parent, fs::path const& path, char const* operation,
-                    Create&& create) {
+  DWORD try_create_entry(HANDLE parent, fs::path const& path, Create&& create) {
     auto err = create();
 
+    // Retry transient sharing or access errors before inspecting the leaf.
+    if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
+      err = create();
+    }
+
     // Avoid an unnecessary removal attempt in a new directory.
-    if (err != ERROR_SUCCESS) {
-      // Retry transient sharing or access errors before inspecting the leaf.
-      if (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
-        err = create();
-
-        if (err == ERROR_SUCCESS) {
-          return;
-        }
-      }
-
-      if (!is_name_collision(parent, path, err)) {
-        fail(operation, path, err);
-      }
-
+    if (is_name_collision(parent, path, err)) {
       remove_entry(parent, path);
       err = create();
-
-      if (err != ERROR_SUCCESS) {
-        fail(operation, path, err);
-      }
     }
+
+    return err;
   }
 
   void remove_entry(HANDLE parent, fs::path const& path) {
@@ -1588,7 +1658,7 @@ class native_disk_writer final : public filesystem_writer {
 
             LOG_DEBUG << "extracting hardlink "
                       << path_to_utf8_string_sanitized(alias);
-            ops_->create_hardlink(alias, entry.path);
+            write_hardlink(alias, entry);
           } else {
             LOG_WARN << "skipping hardlink to failed entry: "
                      << path_to_utf8_string_sanitized(alias);
@@ -1794,13 +1864,45 @@ class native_disk_writer final : public filesystem_writer {
               << " (" << entry.stat.size() << " bytes)";
   }
 
+  bool check_entry_result(std::error_code ec, fs::path const& path,
+                          std::string_view type) {
+    if (ec) {
+      LOG_WARN << "cannot create " << type << " "
+               << path_to_utf8_string_sanitized(path) << ": " << ec.message();
+      ++soft_error_;
+      return false;
+    }
+    return true;
+  }
+
+  void write_hardlink(fs::path const& path, disk_entry const& entry) {
+    auto const ec = ops_->create_hardlink(path, entry);
+    if (!ec) {
+      return;
+    }
+
+    if (entry.stat.is_symlink()) {
+      LOG_WARN << "cannot create hardlink "
+               << path_to_utf8_string_sanitized(path)
+               << "; creating a separate symlink: " << ec.message();
+      auto alias = entry;
+      alias.path = path;
+      check_entry_result(ops_->create_symlink(alias), path, "symlink");
+    } else {
+      check_entry_result(ec, path, "hardlink (try --no-hardlinks)");
+    }
+  }
+
   bool write_entry(disk_entry const& entry, prepared_file_data& data) {
     switch (entry.stat.type()) {
     case posix_file_type::regular:
       return write_file(entry, data);
 
     case posix_file_type::symlink:
-      ops_->create_symlink(entry);
+      if (!check_entry_result(ops_->create_symlink(entry), entry.path,
+                              "symlink")) {
+        return false;
+      }
 
       if (progress_) {
         progress_(entry.stat.size());
@@ -1812,8 +1914,8 @@ class native_disk_writer final : public filesystem_writer {
     case posix_file_type::character:
     case posix_file_type::fifo:
     case posix_file_type::socket:
-      ops_->create_special(entry);
-      break;
+      return check_entry_result(ops_->create_special(entry), entry.path,
+                                "special file");
 
     default:
       DWARFS_THROW(runtime_error, "unsupported entry type");

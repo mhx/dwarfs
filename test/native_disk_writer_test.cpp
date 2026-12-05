@@ -713,9 +713,6 @@ TEST_P(native_disk_writer_test, windows_symlink_target_translation) {
 
 TEST_P(native_disk_writer_test, invalid_symlink_target) {
   std::vector<std::string> targets{std::string{"embedded\0nul", 12}};
-#ifdef _WIN32
-  targets.emplace_back("//host/share");
-#endif
   for (auto const& target : targets) {
     SCOPED_TRACE(target);
     begin();
@@ -731,6 +728,51 @@ TEST_P(native_disk_writer_test, invalid_symlink_target) {
     EXPECT_TRUE(fs::is_empty(destination_.path()));
   }
 }
+
+TEST_P(native_disk_writer_test, unrepresentable_symlink_target) {
+  std::string const target(32768, 'a');
+
+  begin();
+  submit_directories();
+  auto entry = make_entry("link", 1, posix_file_type::symlink | 0777,
+                          static_cast<file_stat::off_type>(target.size()), 2);
+  entry.symlink_target = target;
+  writer_->submit(entry,
+                  [done = false]() mutable -> std::optional<std::string> {
+                    if (std::exchange(done, true)) {
+                      return std::nullopt;
+                    }
+                    return "alias";
+                  });
+  writer_->submit(add_file("independent", 2, "inside"));
+  EXPECT_FALSE(finish());
+
+  auto const root = destination_.path();
+  EXPECT_FALSE(fs::exists(fs::symlink_status(root / "link")));
+  EXPECT_FALSE(fs::exists(fs::symlink_status(root / "alias")));
+  EXPECT_EQ("inside", dwarfs::read_file(root / "independent"));
+  EXPECT_EQ(6, progress_.load());
+}
+
+#ifdef _WIN32
+TEST_P(native_disk_writer_test, unsupported_windows_entries) {
+  begin();
+  submit_directories();
+  writer_->submit(make_entry("fifo", 1, posix_file_type::fifo | 0644));
+
+  auto entry = make_entry("link", 2, posix_file_type::symlink | 0777, 12);
+  entry.symlink_target = "//host/share";
+  writer_->submit(std::move(entry));
+  writer_->submit(add_file("independent", 3, "inside"));
+  EXPECT_FALSE(finish());
+
+  auto const root = destination_.path();
+  EXPECT_FALSE(fs::exists(root / "fifo"));
+  EXPECT_FALSE(fs::exists(fs::symlink_status(root / "link")));
+  EXPECT_EQ("inside", dwarfs::read_file(root / "independent"));
+  EXPECT_THAT(lgr_.as_string(), ::testing::HasSubstr("2 error(s)"));
+}
+#endif
 
 #ifndef _WIN32
 TEST_P(native_disk_writer_test, posix_symlink_target) {
@@ -1174,10 +1216,8 @@ TEST_P(native_disk_writer_test, failed_symlink_cleanup) {
     begin();
     submit_directories();
     writer_->submit(std::move(entry));
-    EXPECT_THAT([&] { finish(); },
-                ::testing::ThrowsMessage<fs::filesystem_error>(
-                    ::testing::HasSubstr("FSCTL_SET_REPARSE_POINT")));
-    abort();
+    // An unrepresentable target is a recoverable extraction error.
+    EXPECT_FALSE(finish());
     EXPECT_TRUE(fs::is_empty(destination_.path()));
   }
 }
@@ -1537,6 +1577,55 @@ TEST_P(native_disk_writer_test, hardlinked_symlink) {
   EXPECT_EQ(primary_stat.ino(), alias_stat.ino());
   EXPECT_EQ(2, primary_stat.nlink());
   EXPECT_EQ(2, alias_stat.nlink());
+}
+
+TEST_P(native_disk_writer_test, hardlinked_directory_symlink) {
+  auto const root = destination_.path();
+  std::error_code ec;
+  fs::create_directory_symlink("missing", root / "probe", ec);
+  if (ec) {
+    GTEST_SKIP() << "directory symlinks unavailable: " << ec.message();
+  }
+  fs::remove(root / "probe");
+
+  auto entry = make_entry("link", 1, posix_file_type::symlink | 0777, 7, 2);
+  entry.symlink_target = "missing";
+  entry.symlink_type = symlink_target_type::directory;
+
+  begin();
+  submit_directories();
+  writer_->submit(entry,
+                  [done = false]() mutable -> std::optional<std::string> {
+                    if (std::exchange(done, true)) {
+                      return std::nullopt;
+                    }
+                    return "alias";
+                  });
+  ASSERT_TRUE(finish());
+
+  auto const primary = root / "link";
+  auto const alias = root / "alias";
+  EXPECT_TRUE(fs::is_symlink(primary));
+  EXPECT_TRUE(fs::is_symlink(alias));
+  EXPECT_EQ(fs::path("missing"), fs::read_symlink(primary));
+  EXPECT_EQ(fs::path("missing"), fs::read_symlink(alias));
+  file_stat const primary_stat(primary);
+  file_stat const alias_stat(alias);
+  ASSERT_FALSE(primary_stat.error());
+  ASSERT_FALSE(alias_stat.error());
+#ifdef _WIN32
+  EXPECT_NE(primary_stat.ino(), alias_stat.ino());
+  EXPECT_EQ(1, primary_stat.nlink());
+  EXPECT_EQ(1, alias_stat.nlink());
+  auto const attrs = ::GetFileAttributesW(alias.c_str());
+  ASSERT_NE(INVALID_FILE_ATTRIBUTES, attrs);
+  EXPECT_NE(0, attrs & FILE_ATTRIBUTE_DIRECTORY);
+#else
+  EXPECT_EQ(primary_stat.ino(), alias_stat.ino());
+  EXPECT_EQ(2, primary_stat.nlink());
+  EXPECT_EQ(2, alias_stat.nlink());
+#endif
+  EXPECT_EQ(7, progress_.load());
 }
 
 TEST_P(native_disk_writer_test, many_hardlink_groups) {
