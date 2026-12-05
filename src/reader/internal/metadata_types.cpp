@@ -1504,29 +1504,18 @@ void dir_entry_view_impl::append_to(std::string& p) const {
 }
 
 data_order_dir_entry_range::data_order_dir_entry_range(
-    ordered_entries_type&& entries, global_metadata const& g)
+    ordered_entries_type&& entries, global_metadata const& g, size_t dir_count,
+    dir_entry_predicate const& predicate)
     : entries_{std::move(entries)}
-    , g_{g}
-    , dir_count_{static_cast<size_t>(g.meta().directories().size() - 1)} {}
-
-dir_entry_view data_order_dir_entry_range::at(size_t index) const {
-  auto const& [self_index, parent_index] = entries_.at(index);
-  return dir_entry_view{dir_entry_view_impl::from_dir_entry_index_shared(
-      self_index, parent_index, g_)};
-}
-
-void data_order_dir_entry_range::filter(
-    dir_entry_view_iterable::filter_type const& predicate) try {
-  if (dir_count_ > entries_.size()) {
-    DWARFS_THROW(runtime_error, "invalid directory prefix in data order");
-  }
-
-  if (entries_.empty()) {
+    , g_{g} {
+  if (!predicate) {
     return;
   }
 
-  auto const dir_count =
-      static_cast<size_t>(g_.meta().directories().size() - 1);
+  if (dir_count > entries_.size()) {
+    DWARFS_THROW(runtime_error, "invalid directory prefix in data order");
+  }
+
   std::vector<bool> selected(dir_count, false);
 
   auto const directory_inode = [&](uint32_t index) {
@@ -1542,9 +1531,9 @@ void data_order_dir_entry_range::filter(
   };
 
   // Compact matching non-directory entries and mark their ancestors.
-  size_t end = dir_count_;
+  size_t end = dir_count;
 
-  for (size_t i = dir_count_; i < entries_.size(); ++i) {
+  for (size_t i = dir_count; i < entries_.size(); ++i) {
     if (!predicate(at(i))) {
       continue;
     }
@@ -1576,24 +1565,21 @@ void data_order_dir_entry_range::filter(
 
   // Remove unselected directories without changing their relative order.
   auto const dirs_end = std::remove_if(
-      entries_.begin(), entries_.begin() + dir_count_, [&](auto const& entry) {
+      entries_.begin(), entries_.begin() + dir_count, [&](auto const& entry) {
         return !selected[directory_inode(entry.first)];
       });
 
-  auto const new_dir_count = static_cast<size_t>(dirs_end - entries_.begin());
-
-  entries_.erase(dirs_end, entries_.begin() + dir_count_);
-
-  dir_count_ = new_dir_count;
+  entries_.erase(dirs_end, entries_.begin() + dir_count);
 
   if (entries_.size() < entries_.capacity() / 2) {
     entries_.shrink_to_fit();
   }
-} catch (...) {
-  // Filtering may have partially compacted the range.
-  entries_.clear();
-  dir_count_ = 0;
-  throw;
+}
+
+dir_entry_view data_order_dir_entry_range::at(size_t index) const {
+  auto const& [self_index, parent_index] = entries_.at(index);
+  return dir_entry_view{dir_entry_view_impl::from_dir_entry_index_shared(
+      self_index, parent_index, g_)};
 }
 
 dir_entry_view directories_dir_entry_range::at(size_t index) const {
@@ -1606,11 +1592,6 @@ dir_entry_view directories_dir_entry_range::at(size_t index) const {
 
   throw std::out_of_range(
       fmt::format("index {} out of range (size={})", index, count_));
-}
-
-void directories_dir_entry_range::filter(
-    dir_entry_view_iterable::filter_type const&) {
-  DWARFS_PANIC("filtering is not supported for directories_dir_entry_range");
 }
 
 } // namespace dwarfs::reader::internal

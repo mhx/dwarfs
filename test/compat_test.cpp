@@ -1331,8 +1331,7 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
     ASSERT_EQ(kept.size(), expected.size());
 
     size_t calls = 0;
-    auto selected = fs.entries_in_data_order();
-    selected.filter([&](auto const& entry) {
+    auto selected = fs.entries_in_data_order([&](auto const& entry) {
       EXPECT_FALSE(entry.inode().is_directory());
       ++calls;
       return wanted.contains(entry.unix_path());
@@ -1345,38 +1344,27 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
     }
     EXPECT_EQ(expected, paths);
 
-    // Filtering again only visits the remaining non-directories, and can
-    // discard more ancestors without changing their order.
-    calls = 0;
-    selected.filter([&](auto const& entry) {
-      ++calls;
-      return entry.unix_path() == "bench.sh";
-    });
-    EXPECT_EQ(wanted.size(), calls);
-    ASSERT_EQ(2, selected.size());
-    EXPECT_TRUE(selected.at(0).is_root());
-    EXPECT_EQ("bench.sh", selected.at(1).unix_path());
-    selected.filter([](auto const&) { return false; });
-    EXPECT_EQ(0, selected.size());
-    selected.filter([](auto const&) { return true; });
-    EXPECT_EQ(0, selected.size());
+    auto one_entry = fs.entries_in_data_order(
+        [](auto const& entry) { return entry.unix_path() == "bench.sh"; });
+    ASSERT_EQ(2, one_entry.size());
+    EXPECT_TRUE(one_entry.at(0).is_root());
+    EXPECT_EQ("bench.sh", one_entry.at(1).unix_path());
 
-    auto all_entries = fs.entries_in_data_order();
-    all_entries.filter([](auto const&) { return true; });
+    auto all_entries =
+        fs.entries_in_data_order([](auto const&) { return true; });
     paths.clear();
     for (auto const& entry : all_entries) {
       paths.push_back(entry.unix_path());
     }
     EXPECT_EQ(all, paths);
-    all_entries.filter([](auto const&) { return false; });
-    EXPECT_EQ(0, all_entries.size());
+    auto no_entries =
+        fs.entries_in_data_order([](auto const&) { return false; });
+    EXPECT_EQ(0, no_entries.size());
 
-    auto failing = fs.entries_in_data_order();
-    EXPECT_THROW(failing.filter([](auto const&) -> bool {
+    EXPECT_THROW(fs.entries_in_data_order([](auto const&) -> bool {
       throw std::runtime_error("filter failed");
     }),
                  std::runtime_error);
-    EXPECT_EQ(0, failing.size());
   }
 }
 

@@ -77,7 +77,8 @@ class file_reader_backend : public filesystem_v2_lite::impl_lite {
   dir_entry_view_iterable directory_entries() const override {
     unexpected_call();
   }
-  dir_entry_view_iterable entries_in_data_order() const override {
+  dir_entry_view_iterable
+  entries_in_data_order(dir_entry_predicate const&) const override {
     unexpected_call();
   }
   dir_entry_view root() const override { unexpected_call(); }

@@ -429,7 +429,8 @@ class metadata_v2_data {
 
   template <typename LoggerPolicy>
   dir_entry_view_iterable
-      entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const;
+  entries_in_data_order(LOG_PROXY_REF_(LoggerPolicy)
+                            dir_entry_predicate const& predicate) const;
 
   std::optional<std::string> get_block_category(size_t block_number) const {
     if (auto catnames = meta_.category_names()) {
@@ -2221,8 +2222,8 @@ void metadata_v2_data::walk(LOG_PROXY_REF_(LoggerPolicy) uint32_t self_index,
 }
 
 template <typename LoggerPolicy>
-dir_entry_view_iterable
-metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
+dir_entry_view_iterable metadata_v2_data::entries_in_data_order(
+    LOG_PROXY_REF_(LoggerPolicy) dir_entry_predicate const& predicate) const {
   data_order_dir_entry_range::ordered_entries_type entries;
 
   {
@@ -2359,7 +2360,7 @@ metadata_v2_data::entries_in_data_order(LOG_PROXY_REF(LoggerPolicy)) const {
   }
 
   return dir_entry_view_iterable{std::make_unique<data_order_dir_entry_range>(
-      std::move(entries), global_)};
+      std::move(entries), global_, symlink_inode_offset_, predicate)};
 }
 
 std::optional<dir_entry_view>
@@ -2763,8 +2764,9 @@ class metadata_ final : public metadata_v2::impl {
     return data_.directory_entries();
   }
 
-  dir_entry_view_iterable entries_in_data_order() const override {
-    return data_.entries_in_data_order(LOG_PROXY_ARG);
+  dir_entry_view_iterable
+  entries_in_data_order(dir_entry_predicate const& predicate) const override {
+    return data_.entries_in_data_order(LOG_PROXY_ARG_ predicate);
   }
 
   dir_entry_view root() const override { return data_.root(); }

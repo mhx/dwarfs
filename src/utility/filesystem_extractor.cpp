@@ -358,13 +358,13 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
 
   // Asynchronously prepare walking all entries in data order
   std::packaged_task prepare_entries([&fs, matcher] {
-    auto entries = fs.entries_in_data_order();
+    reader::dir_entry_predicate predicate;
     if (matcher) {
-      entries.filter([matcher](auto const& entry) {
+      predicate = [matcher](auto const& entry) {
         return matcher->match(entry.unix_path());
-      });
+      };
     }
-    return entries;
+    return fs.entries_in_data_order(predicate);
   });
   auto ordered_entries = prepare_entries.get_future();
   compat::jthread prepare_thread(std::move(prepare_entries));

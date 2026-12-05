@@ -183,11 +183,11 @@ class directory_view {
   internal::global_metadata const* g_{nullptr};
 };
 
+using dir_entry_predicate = std::function<bool(dir_entry_view const&)>;
+
 class dir_entry_view_iterable {
  public:
   friend class internal::metadata_v2_data;
-
-  using filter_type = std::function<bool(dir_entry_view const&)>;
 
   class dir_entry_range {
    public:
@@ -195,7 +195,6 @@ class dir_entry_view_iterable {
 
     virtual size_t size() const noexcept = 0;
     virtual dir_entry_view at(size_t index) const = 0;
-    virtual void filter(filter_type const& predicate) = 0;
   };
 
   class iterator {
@@ -239,11 +238,6 @@ class dir_entry_view_iterable {
 
   size_t size() const noexcept;
   dir_entry_view at(size_t index) const;
-
-  // Keep matching non-directory entries and their ancestors, preserving
-  // their relative order. The predicate is not called for directories.
-  // If the predicate throws, the range is cleared.
-  void filter(filter_type const& predicate);
 
  private:
   explicit dir_entry_view_iterable(std::unique_ptr<dir_entry_range> range)

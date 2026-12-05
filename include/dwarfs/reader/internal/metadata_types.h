@@ -225,16 +225,15 @@ class data_order_dir_entry_range final
   using ordered_entries_type = std::vector<std::pair<uint32_t, uint32_t>>;
 
   data_order_dir_entry_range(ordered_entries_type&& entries,
-                             global_metadata const& g);
+                             global_metadata const& g, size_t dir_count,
+                             dir_entry_predicate const& predicate);
 
   size_t size() const noexcept override { return entries_.size(); }
   dir_entry_view at(size_t index) const override;
-  void filter(dir_entry_view_iterable::filter_type const& predicate) override;
 
  private:
   ordered_entries_type entries_;
   global_metadata const& g_;
-  size_t dir_count_;
 };
 
 class directories_dir_entry_range final
@@ -246,7 +245,6 @@ class directories_dir_entry_range final
 
   size_t size() const noexcept override { return count_; }
   dir_entry_view at(size_t index) const override;
-  void filter(dir_entry_view_iterable::filter_type const& predicate) override;
 
  private:
   size_t count_;
