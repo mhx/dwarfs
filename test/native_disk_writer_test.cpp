@@ -584,19 +584,6 @@ TEST_P(native_disk_writer_test, invalid_path) {
       "/absolute", "dir/../file", "dir/./file",
       "dir//file", "dir/",        std::string{"embedded\0nul", 12},
   };
-#ifdef _WIN32
-  paths.insert(paths.end(),
-               {
-                   "C:relative",  "C:/absolute",     "//host/share/file",
-                   "dir\\file",   "dir\\..\\file",   "\\absolute",
-                   "dir/\\file",  "invalid?name",    "Foo::Bar.3pm",
-                   "trailing.",   "trailing ",       "control\x01",
-                   "CON",         "con.txt",         "dir/PrN.log",
-                   "AUX",         "NUL .txt",        "COM1",
-                   "lPt9.txt",    "COM\xc2\xb9.txt", "LPT\xc2\xb2",
-                   "LPT\xc2\xb3", "CONIN$",          "CONOUT$.txt",
-               });
-#endif
 
   for (auto const& path : paths) {
     SCOPED_TRACE(path);
@@ -631,11 +618,103 @@ TEST_P(native_disk_writer_test, valid_path_components) {
   }
 }
 
+#ifdef _WIN32
+TEST_P(native_disk_writer_test, windows_filename_translation) {
+  std::vector<std::pair<std::string, std::string>> const names{
+      {"Foo::Bar.3pm", "Foo__Bar.3pm"},
+      {"system-systemd\\x2dcryptsetup.slice",
+       "system-systemd_x2dcryptsetup.slice"},
+      {"invalid?name", "invalid_name"},
+      {"a<>*\"|", "a_____"},
+      {"dir\\..\\file", "dir_.._file"},
+      {"\\absolute", "_absolute"},
+      {"C:relative", "C_relative"},
+      {"trailing.", "trailing_"},
+      {"space at end ", "space at end_"},
+      {"... ", "____"},
+      {"control\x01", "control_"},
+      {"CON", "_CON"},
+      {"con.txt", "_con.txt"},
+      {"aux.c", "_aux.c"},
+      {"NUL .txt", "_NUL .txt"},
+      {"LPT9.txt", "_LPT9.txt"},
+      {"COM\xc2\xb9.txt", "_COM\xc2\xb9.txt"},
+      {"CONIN$", "_CONIN$"},
+      {"CONOUT$.txt", "_CONOUT$.txt"},
+  };
+
+  begin();
+  submit_directories(
+      {make_entry("dir?", 1, posix_file_type::directory | 0755),
+       make_entry("dir?/AUX", 2, posix_file_type::directory | 0755),
+       make_entry("C:", 3, posix_file_type::directory | 0755)});
+
+  for (size_t i = 0; i < names.size(); ++i) {
+    writer_->submit(
+        add_file("dir?/AUX/" + names[i].first, i + 4, names[i].first));
+  }
+
+  auto primary = add_file("C:/primary?", names.size() + 4, "hardlink");
+  primary.stat.set_nlink(3);
+  writer_->submit(primary, [index = 0]() mutable -> std::optional<std::string> {
+    switch (index++) {
+    case 0:
+      return "C:/primary:";
+    case 1:
+      return "dir?/AUX/alias:";
+    default:
+      return std::nullopt;
+    }
+  });
+  writer_->submit(add_file("unaffected", names.size() + 5, "unaffected"));
+  ASSERT_TRUE(finish());
+
+  auto const root = destination_.path();
+  for (auto const& [original, translated] : names) {
+    SCOPED_TRACE(original);
+    EXPECT_EQ(original,
+              dwarfs::read_file(root / "dir_" / "_AUX" /
+                                fs::path(string_to_u8string(translated))));
+  }
+  EXPECT_TRUE(fs::equivalent(root / "C_" / "primary_",
+                             root / "dir_" / "_AUX" / "alias_"));
+  EXPECT_EQ("unaffected", dwarfs::read_file(root / "unaffected"));
+}
+
+TEST_P(native_disk_writer_test, windows_symlink_target_translation) {
+  auto const root = destination_.path();
+  std::error_code ec;
+  fs::create_symlink("missing", root / "probe", ec);
+  if (ec) {
+    GTEST_SKIP() << "file symlinks unavailable: " << ec.message();
+  }
+  fs::remove(root / "probe");
+
+  begin();
+  submit_directories(
+      {make_entry("dir?", 1, posix_file_type::directory | 0755),
+       make_entry("dir?/AUX", 2, posix_file_type::directory | 0755),
+       make_entry("other", 3, posix_file_type::directory | 0755)});
+  writer_->submit(add_file("dir?/AUX/Foo\\Bar", 4, "target"));
+  std::string const target = "../dir?/AUX/Foo\\Bar";
+  auto entry = make_entry("other/link?", 5, posix_file_type::symlink | 0777,
+                          static_cast<file_stat::off_type>(target.size()));
+  entry.symlink_target = target;
+  entry.symlink_target_style = reader::path_style::posix;
+  entry.symlink_type = symlink_target_type::file;
+  writer_->submit(std::move(entry));
+  ASSERT_TRUE(finish());
+
+  auto const link = root / "other" / "link_";
+  EXPECT_EQ(fs::path(L"..\\dir_\\_AUX\\Foo_Bar"), fs::read_symlink(link));
+  EXPECT_EQ("target", dwarfs::read_file(link));
+}
+#endif
+
 TEST_P(native_disk_writer_test, invalid_symlink_target) {
   std::vector<std::string> targets{std::string{"embedded\0nul", 12}};
 #ifdef _WIN32
-  targets.insert(targets.end(), {"dir\\file", "C:relative", "C:/absolute",
-                                 "//host/share", "dir/CON", "file?"});
+  targets.emplace_back("//host/share");
 #endif
   for (auto const& target : targets) {
     SCOPED_TRACE(target);
@@ -690,11 +769,7 @@ TEST_P(native_disk_writer_test, invalid_hardlink_path) {
                     if (std::exchange(done, true)) {
                       return std::nullopt;
                     }
-#ifdef _WIN32
-                    return "dir\\alias";
-#else
                     return "dir//alias";
-#endif
                   });
   EXPECT_THAT([&] { finish(); },
               ::testing::ThrowsMessage<fs::filesystem_error>(

@@ -130,36 +130,45 @@ bool is_reserved_windows_name(std::string_view name) {
   return false;
 }
 
-bool is_valid_windows_component(std::string_view name) {
-  return name.find_first_of("\\<>:\"|?*") == std::string_view::npos &&
-         name.back() != '.' && name.back() != ' ' &&
-         std::ranges::none_of(name, [](unsigned char c) { return c < 32; }) &&
-         !is_reserved_windows_name(name);
-}
+// Translate POSIX components before constructing a Windows path. In particular,
+// a backslash in an image name must never become a separator.
+void sanitize_windows_path(std::string& path) {
+  size_t start = 0;
 
-// Check if a POSIX path has the same meaning on Windows.
-bool is_valid_posix_target_on_windows(std::string_view target) {
-  if (target.starts_with("//")) {
-    return false; // would become a UNC path
-  }
-
-  while (!target.empty()) {
-    auto const sep = target.find('/');
-    auto const name = target.substr(0, sep);
-
-    if (!(name.empty() || name == "." || name == ".." ||
-          is_valid_windows_component(name))) {
-      return false;
+  for (;;) {
+    auto end = path.find('/', start);
+    if (end == std::string::npos) {
+      end = path.size();
     }
 
-    if (sep == std::string_view::npos) {
+    auto component = std::string_view(path).substr(start, end - start);
+
+    if (!component.empty() && component != "." && component != "..") {
+      for (size_t i = start; i < end; ++i) {
+        auto& c = path[i];
+        if (std::string_view(R"(\<>:"|?*)").contains(c) ||
+            static_cast<unsigned char>(c) < 32) {
+          c = '_';
+        }
+      }
+
+      for (auto i = end;
+           i > start && (path[i - 1] == '.' || path[i - 1] == ' '); --i) {
+        path[i - 1] = '_';
+      }
+
+      if (is_reserved_windows_name(component)) {
+        path.insert(start, 1, '_');
+        ++end;
+      }
+    }
+
+    if (end == path.size()) {
       break;
     }
 
-    target.remove_prefix(sep + 1);
+    start = end + 1;
   }
-
-  return true;
 }
 #endif
 
@@ -178,12 +187,6 @@ void validate_path(std::string const& path) {
     if (name.empty() || name == "." || name == "..") {
       invalid_path(path);
     }
-
-#ifdef _WIN32
-    if (!is_valid_windows_component(name)) {
-      invalid_path(path);
-    }
-#endif
 
     if (sep == std::string_view::npos) {
       break;
@@ -1015,12 +1018,24 @@ class disk_write_ops {
   }
 
   void create_symlink(disk_entry const& entry) {
-    auto const& target = entry.symlink_target.value();
+    auto target = entry.symlink_target.value();
 
-    if (target.contains('\0') ||
-        (entry.symlink_target_style == reader::path_style::posix &&
-         !is_valid_posix_target_on_windows(target))) {
+    if (target.contains('\0')) {
       fail("invalid symlink target", entry.path, ERROR_INVALID_PARAMETER);
+    }
+
+    if (entry.symlink_target_style == reader::path_style::posix) {
+      if (target.starts_with("//")) {
+        fail("invalid symlink target", entry.path, ERROR_INVALID_PARAMETER);
+      }
+
+      sanitize_windows_path(target);
+
+      if (target != *entry.symlink_target) {
+        LOG_WARN << "translated symlink target of "
+                 << path_to_utf8_string_sanitized(entry.path) << " to "
+                 << target;
+      }
     }
 
     auto linkpath = fs::path(string_to_u8string(target));
@@ -1565,6 +1580,12 @@ class native_disk_writer final : public filesystem_writer {
           auto alias = make_disk_path(*path);
 
           if (success) {
+            // Windows name translation can map two names of the same inode
+            // to the same path. Don't remove the primary when linking it.
+            if (alias == entry.path) {
+              continue;
+            }
+
             LOG_DEBUG << "extracting hardlink "
                       << path_to_utf8_string_sanitized(alias);
             ops_->create_hardlink(alias, entry.path);
@@ -1682,20 +1703,34 @@ class native_disk_writer final : public filesystem_writer {
   }
 
  private:
-  static fs::path make_disk_path(std::string const& input) {
+  fs::path make_disk_path(std::string const& input,
+                          [[maybe_unused]] bool report_rename = true) {
     validate_path(input);
-    fs::path path(string_to_u8string(input));
+
 #ifdef _WIN32
+    auto sanitized = input;
+    sanitize_windows_path(sanitized);
+    fs::path path(string_to_u8string(sanitized));
+
     if (!is_well_formed_utf16_path(path)) {
       invalid_path(input);
     }
+
+    if (report_rename && sanitized != input) {
+      LOG_WARN << "translated extraction path " << input << " to " << sanitized;
+    }
+
     path.make_preferred();
-#endif
+
     return path;
+#else
+    return fs::path(string_to_u8string(input));
+#endif
   }
 
-  static disk_entry make_disk_entry(filesystem_entry input) {
-    return {.path = make_disk_path(input.path),
+  disk_entry
+  make_disk_entry(filesystem_entry input, bool report_rename = true) {
+    return {.path = make_disk_path(input.path, report_rename),
             .stat = std::move(input.stat),
             .symlink_target = std::move(input.symlink_target),
             .symlink_target_style = input.symlink_target_style,
@@ -1706,7 +1741,7 @@ class native_disk_writer final : public filesystem_writer {
     // Decrement before doing any work, including materializing the entry,
     // so abort() can continue with the remaining directories on failure.
     if (auto input = directory_source_(--directories_written_)) {
-      ops_->finish_directory(make_disk_entry(std::move(*input)));
+      ops_->finish_directory(make_disk_entry(std::move(*input), false));
     }
   }
 
