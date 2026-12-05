@@ -389,23 +389,75 @@ class disk_write_ops {
   }
 
   std::error_code
-  create_hardlink(fs::path const& path, disk_entry const& target) {
+  create_hardlink(fs::path const& path, disk_entry const& target,
+                  native_handle const& file) {
     auto parent = open_parent(path);
     auto target_parent = open_parent(target.path);
     auto const name = path.filename();
     auto const target_name = target.path.filename();
 
+    struct ::stat primary{};
+    if (file.valid() && ::fstat(file.get(), &primary) != 0) {
+      fail("fstat", target.path);
+    }
+
+    auto const matches_primary =
+        [&](int fd, fs::path const& leaf) -> std::optional<bool> {
+      struct ::stat st;
+      if (::fstatat(fd, leaf.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) {
+          return std::nullopt;
+        }
+        fail("fstatat", leaf);
+      }
+      return st.st_dev == primary.st_dev && st.st_ino == primary.st_ino;
+    };
+
     auto const rv = try_create_entry(parent.get(), path, [&] {
-      return ::linkat(target_parent.get(), target_name.c_str(), parent.get(),
-                      name.c_str(), 0);
+      // A concurrent extraction may have replaced the primary name.
+      if (file.valid() &&
+          !matches_primary(target_parent.get(), target_name).value_or(false)) {
+        errno = ESTALE;
+        return -1;
+      }
+
+      auto const result = ::linkat(target_parent.get(), target_name.c_str(),
+                                   parent.get(), name.c_str(), 0);
+
+      // On a case-insensitive filesystem the alias may already name the
+      // primary inode. Do not unlink it to retry the operation.
+      if (result < 0 && errno == EEXIST && file.valid()) {
+        if (matches_primary(parent.get(), name).value_or(false)) {
+          return 0;
+        }
+        errno = EEXIST;
+      }
+
+      return result;
     });
 
     if (rv < 0) {
       auto const err = errno;
-      if (err == EMLINK || err == EXDEV) {
+      if (err == EMLINK || err == EXDEV || err == ESTALE ||
+          (file.valid() && err == ENOENT)) {
         return {err, std::generic_category()};
       }
       return entry_creation_error("linkat", path, err);
+    }
+
+    // linkat() still resolves the source by name. Detect replacement between
+    // the identity check and the link operation rather than silently linking
+    // to the wrong file.
+    if (file.valid()) {
+      auto const matches = matches_primary(parent.get(), name);
+      if (!matches.value_or(false)) {
+        // If the alias is already gone, do not attempt to remove it again.
+        if (matches && ::unlinkat(parent.get(), name.c_str(), 0) != 0 &&
+            errno != ENOENT) {
+          fail("unlink incorrect hardlink", path);
+        }
+        return {ESTALE, std::generic_category()};
+      }
     }
 
     return {};
@@ -960,7 +1012,7 @@ class disk_write_ops {
 
     auto const err = try_create_entry(parent, path, [&] {
       return windows_file_ops::try_open_relative(
-          parent, path, GENERIC_WRITE, FILE_SHARE_READ,
+          parent, path, GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
           windows_file_ops::open_mode::create_file, handle);
     });
 
@@ -1034,7 +1086,8 @@ class disk_write_ops {
   }
 
   std::error_code
-  create_hardlink(fs::path const& path, disk_entry const& target) {
+  create_hardlink(fs::path const& path, disk_entry const& target,
+                  native_handle const& file) {
     // Windows cannot hardlink a directory, even when it is a symlink.
     if (target.stat.is_symlink() &&
         target.symlink_type == symlink_target_type::directory) {
@@ -1042,15 +1095,32 @@ class disk_write_ops {
     }
 
     auto const parent_dir = open_parent(path);
-    auto const target_dir = open_parent(target.path);
     auto const parent = parent_handle(parent_dir);
-    auto const target_parent = parent_handle(target_dir);
+
+    // For regular files, link directly from the still-open write handle.
+    // Only non-regular entries need a pathname-based source open.
+    native_handle opened;
+
+    if (!file.valid()) {
+      auto const target_dir = open_parent(target.path);
+      opened = open_existing(parent_handle(target_dir), target.path,
+                             FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+
+    auto const source = file.valid() ? file.get() : opened.get();
 
     auto const err = try_create_entry(parent, path, [&] {
-      auto source =
-          open_existing(target_parent, target.path, FILE_READ_ATTRIBUTES,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE);
-      return windows_file_ops::try_create_hardlink(source.get(), parent, path);
+      auto const result =
+          windows_file_ops::try_create_hardlink(source, parent, path);
+      if ((result == ERROR_FILE_EXISTS || result == ERROR_ALREADY_EXISTS ||
+           result == ERROR_SHARING_VIOLATION ||
+           result == ERROR_ACCESS_DENIED) &&
+          same_file(source, parent, path)) {
+        return DWORD{ERROR_SUCCESS};
+      }
+
+      return result;
     });
 
     if (err == ERROR_SUCCESS) {
@@ -1384,6 +1454,27 @@ class disk_write_ops {
     return result;
   }
 
+  static bool same_file(HANDLE source, HANDLE parent, fs::path const& path) {
+    HANDLE handle{INVALID_HANDLE_VALUE};
+
+    if (try_open_existing(parent, path, FILE_READ_ATTRIBUTES,
+                          FILE_SHARE_READ | FILE_SHARE_WRITE |
+                              FILE_SHARE_DELETE,
+                          handle) != ERROR_SUCCESS) {
+      return false;
+    }
+
+    native_handle entry(handle);
+    BY_HANDLE_FILE_INFORMATION a{}, b{};
+
+    return ::GetFileInformationByHandle(source, &a) &&
+           ::GetFileInformationByHandle(entry.get(), &b) &&
+           (a.nFileIndexHigh || a.nFileIndexLow) &&
+           a.dwVolumeSerialNumber == b.dwVolumeSerialNumber &&
+           a.nFileIndexHigh == b.nFileIndexHigh &&
+           a.nFileIndexLow == b.nFileIndexLow;
+  }
+
   static DWORD try_entry_attributes(HANDLE parent, fs::path const& path) {
     HANDLE handle{INVALID_HANDLE_VALUE};
 
@@ -1466,6 +1557,10 @@ class disk_write_ops {
     if (err != ERROR_SUCCESS) {
       if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
         return;
+      }
+
+      if (err == ERROR_SHARING_VIOLATION) {
+        fail("cannot replace conflicting entry (sharing violation)", path, err);
       }
 
       fail("open entry for removal", path, err);
@@ -1616,7 +1711,15 @@ class native_disk_writer final : public filesystem_writer {
     enqueue([this, entry = std::move(entry), data = std::move(data),
              aliases = std::move(aliases)]() mutable {
       log_entry(entry);
-      bool const success = write_entry(entry, data);
+      native_handle file;
+      bool success;
+
+      if (entry.stat.is_regular_file()) {
+        file = write_file(entry, data);
+        success = file.valid();
+      } else {
+        success = write_nonregular_entry(entry);
+      }
 
       if (aliases) {
         // Release read leases before doing potentially many metadata-only
@@ -1641,13 +1744,17 @@ class native_disk_writer final : public filesystem_writer {
 
             LOG_DEBUG << "extracting hardlink "
                       << path_to_utf8_string_sanitized(alias);
-            write_hardlink(alias, entry);
+            write_hardlink(alias, entry, file);
           } else {
             LOG_WARN << "skipping hardlink to failed entry: "
                      << path_to_utf8_string_sanitized(alias);
             ++soft_error_;
           }
         }
+      }
+
+      if (file.valid()) {
+        close_file(file, entry.path);
       }
     });
   }
@@ -1858,8 +1965,9 @@ class native_disk_writer final : public filesystem_writer {
     return true;
   }
 
-  void write_hardlink(fs::path const& path, disk_entry const& entry) {
-    auto const ec = ops_->create_hardlink(path, entry);
+  void write_hardlink(fs::path const& path, disk_entry const& entry,
+                      native_handle const& file) {
+    auto const ec = ops_->create_hardlink(path, entry, file);
     if (!ec) {
       return;
     }
@@ -1876,11 +1984,8 @@ class native_disk_writer final : public filesystem_writer {
     }
   }
 
-  bool write_entry(disk_entry const& entry, prepared_file_data& data) {
+  bool write_nonregular_entry(disk_entry const& entry) {
     switch (entry.stat.type()) {
-    case posix_file_type::regular:
-      return write_file(entry, data);
-
     case posix_file_type::symlink:
       if (!check_entry_result(ops_->create_symlink(entry), entry.path,
                               "symlink")) {
@@ -1907,7 +2012,7 @@ class native_disk_writer final : public filesystem_writer {
     return true;
   }
 
-  bool write_file(disk_entry const& entry, prepared_file_data& data) {
+  native_handle write_file(disk_entry const& entry, prepared_file_data& data) {
     auto const size = entry.stat.size();
 
     bool const sparse = std::ranges::any_of(data.extents, [](auto const& ext) {
@@ -1922,7 +2027,7 @@ class native_disk_writer final : public filesystem_writer {
           // Cancel this file.
           close_file(file, entry.path);
           ops_->remove_file(entry.path);
-          return false;
+          return native_handle{};
         }
 
         std::optional<file_data_block> block;
@@ -1938,7 +2043,7 @@ class native_disk_writer final : public filesystem_writer {
           ++soft_error_;
           close_file(file, entry.path);
           ops_->remove_file(entry.path);
-          return false;
+          return native_handle{};
         }
 
         if (!block) {
@@ -1966,9 +2071,7 @@ class native_disk_writer final : public filesystem_writer {
 
     ops_->finish_file_size(file, entry.path, size, written_size);
     ops_->set_file_metadata(file, entry);
-    close_file(file, entry.path);
-
-    return true;
+    return file;
   }
 
   LOG_PROXY_DECL(debug_logger_policy);

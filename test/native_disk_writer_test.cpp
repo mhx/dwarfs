@@ -1554,6 +1554,72 @@ TEST_P(native_disk_writer_test, hardlink_alias_collisions) {
   }
 }
 
+TEST_P(native_disk_writer_test, case_only_hardlink_alias) {
+  auto const root = destination_.path();
+  auto entry = add_file("primary", 1, "inside");
+  entry.stat.set_nlink(3);
+
+  begin();
+  submit_directories();
+  writer_->submit(entry, [index = 0]() mutable -> std::optional<std::string> {
+    switch (index++) {
+    case 0:
+      return "PRIMARY";
+    case 1:
+      return "alias";
+    default:
+      return std::nullopt;
+    }
+  });
+  ASSERT_TRUE(finish());
+
+  EXPECT_EQ("inside", dwarfs::read_file(root / "primary"));
+  EXPECT_TRUE(fs::equivalent(root / "primary", root / "PRIMARY"));
+  EXPECT_TRUE(fs::equivalent(root / "primary", root / "alias"));
+}
+
+TEST_P(native_disk_writer_test, hardlink_primary_replacement) {
+  auto const root = destination_.path();
+  auto entry = add_file("primary", 1, "inside");
+  entry.stat.set_nlink(2);
+
+  begin();
+  submit_directories();
+  auto alias = [&, done = false]() mutable -> std::optional<std::string> {
+    if (std::exchange(done, true)) {
+      return std::nullopt;
+    }
+
+    // Simulate a collision while the primary's alias group is being processed.
+    std::error_code ec;
+    fs::rename(root / "primary", root / "moved", ec);
+#ifdef _WIN32
+    EXPECT_TRUE(ec);
+#else
+    EXPECT_FALSE(ec);
+    if (!ec) {
+      dwarfs::write_file(root / "primary", "replacement");
+    }
+#endif
+    return "alias";
+  };
+  writer_->submit(entry, std::move(alias));
+
+#ifdef _WIN32
+  // The write handle pins the primary, so the alias links to the right file.
+  ASSERT_TRUE(finish());
+  EXPECT_FALSE(fs::exists(root / "moved"));
+  EXPECT_EQ("inside", dwarfs::read_file(root / "primary"));
+  EXPECT_TRUE(fs::equivalent(root / "primary", root / "alias"));
+#else
+  // POSIX allows the rename, but must not link to the replacement inode.
+  EXPECT_FALSE(finish());
+  EXPECT_EQ("replacement", dwarfs::read_file(root / "primary"));
+  EXPECT_EQ("inside", dwarfs::read_file(root / "moved"));
+  EXPECT_FALSE(fs::exists(root / "alias"));
+#endif
+}
+
 TEST_P(native_disk_writer_test, hardlinked_symlink) {
   auto const root = destination_.path();
   std::error_code ec;
