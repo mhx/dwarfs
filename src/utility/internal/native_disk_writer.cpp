@@ -317,13 +317,15 @@ class disk_write_ops {
 
     constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
     bool collision = false;
+    native_handle file;
 
 #ifdef DWARFS_HAVE_OPEN_BENEATH
     if (can_open_beneath() && path.has_parent_path()) {
       auto const fd = open_beneath(path, flags, 0600);
 
       if (fd >= 0) {
-        return native_handle(fd);
+        file.reset(fd);
+        return file;
       }
 
       auto const err = errno;
@@ -357,7 +359,7 @@ class disk_write_ops {
       fail("openat", path);
     }
 
-    native_handle file(fd);
+    file.reset(fd);
 #if defined(__linux__) && defined(DWARFS_LEGACY_LINUX_KERNEL)
     ensure_cloexec(file, path);
 #endif
@@ -2048,7 +2050,7 @@ class native_disk_writer final : public filesystem_writer {
           // Cancel this file.
           close_file(file, entry.path);
           ops_->remove_file(entry.path);
-          return native_handle{};
+          return file;
         }
 
         std::optional<file_data_block> block;
@@ -2064,7 +2066,7 @@ class native_disk_writer final : public filesystem_writer {
           ++soft_error_;
           close_file(file, entry.path);
           ops_->remove_file(entry.path);
-          return native_handle{};
+          return file;
         }
 
         if (!block) {
