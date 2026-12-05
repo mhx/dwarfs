@@ -1661,6 +1661,47 @@ TEST_P(native_disk_writer_test, hardlinked_symlink) {
   EXPECT_EQ(2, alias_stat.nlink());
 }
 
+TEST_P(native_disk_writer_test, case_only_hardlinked_symlink) {
+  auto const root = destination_.path();
+  std::error_code ec;
+  // A different symlink with the same target must still be replaced.
+  fs::create_symlink("missing", root / "alias", ec);
+  if (ec) {
+    GTEST_SKIP() << "file symlinks unavailable: " << ec.message();
+  }
+
+  auto entry = make_entry("link", 1, posix_file_type::symlink | 0777, 7, 3);
+  entry.symlink_target = "missing";
+  entry.symlink_type = symlink_target_type::file;
+
+  begin();
+  submit_directories();
+  writer_->submit(entry, [index = 0]() mutable -> std::optional<std::string> {
+    switch (index++) {
+    case 0:
+      return "LINK";
+    case 1:
+      return "alias";
+    default:
+      return std::nullopt;
+    }
+  });
+  ASSERT_TRUE(finish());
+
+  file_stat const primary_stat(root / "link");
+  ASSERT_FALSE(primary_stat.error());
+
+  for (auto name : {"link", "LINK", "alias"}) {
+    SCOPED_TRACE(name);
+    auto const path = root / name;
+    ASSERT_TRUE(fs::is_symlink(path));
+    EXPECT_EQ(fs::path("missing"), fs::read_symlink(path));
+    file_stat const stat(path);
+    ASSERT_FALSE(stat.error());
+    EXPECT_EQ(primary_stat.ino(), stat.ino());
+  }
+}
+
 TEST_P(native_disk_writer_test, hardlinked_directory_symlink) {
   auto const root = destination_.path();
   std::error_code ec;

@@ -426,7 +426,13 @@ class disk_write_ops {
 
       // On a case-insensitive filesystem the alias may already name the
       // primary inode. Do not unlink it to retry the operation.
-      if (result < 0 && errno == EEXIST && file.valid()) {
+      if (result < 0 && errno == EEXIST) {
+        // For non-regular entries, resolve the source inode only on collision.
+        if (!file.valid() && ::fstatat(target_parent.get(), target_name.c_str(),
+                                       &primary, AT_SYMLINK_NOFOLLOW) != 0) {
+          fail("fstatat", target.path);
+        }
+
         if (matches_primary(parent.get(), name).value_or(false)) {
           return 0;
         }
