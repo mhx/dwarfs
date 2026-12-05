@@ -110,7 +110,10 @@ pitfalls when extracting files to archive formats.
 - `--continue-on-error`:
   Try to continue with extraction even when errors are encountered. This
   only applies to errors when reading from the file system image. Errors
-  when writing the extracted files will still be fatal.
+  when writing file data will still be fatal. When extracting to disk,
+  extraction also continues with a warning if the destination does not
+  support certain links or special files, regardless of this option.
+  If entries had to be skipped, the exit code will be nonzero.
 
 - `--disable-integrity-check`:
   This option disables all block integrity checks on the file system data.
@@ -128,10 +131,10 @@ pitfalls when extracting files to archive formats.
 
 - `--num-disk-writers=`*value*:
   When extracting to disk (instead of an archive), use this number of extra
-  writer threads to create and write regular files. This can improve throughput
-  at the cost of higher CPU usage, in particular when extracting a large number
-  of small files. The default value of `0` means that only a single writer is
-  used for all file system entries.
+  writer threads. This can improve throughput at the cost of higher CPU usage,
+  in particular when extracting a large number of small files. The default
+  value of `0` means that only a single writer is used for all file system
+  entries. With extra writers, file creation order is not guaranteed.
 
 - `-s`, `--cache-size=`*value*:
   Size of the block cache, in bytes. You can append suffixes (`k`, `m`, `g`)

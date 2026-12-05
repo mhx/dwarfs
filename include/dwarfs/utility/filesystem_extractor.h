@@ -54,6 +54,10 @@ namespace utility {
 
 struct filesystem_extractor_archive_format;
 
+namespace detail {
+class filesystem_writer;
+} // namespace detail
+
 struct filesystem_extractor_options {
   size_t max_queued_bytes{static_cast<size_t>(512) << 20};
   bool continue_on_error{false};
@@ -66,6 +70,10 @@ struct filesystem_extractor_options {
 class filesystem_extractor {
  public:
   struct progress_info {
+    // Per-extraction source bytes consumed by the writer, including symlink
+    // targets. Sparse disk holes and duplicate hardlink contents are
+    // excluded when the writer preserves them. Not a durability guarantee.
+    // With progress disabled, the count is zero and the total is unknown.
     uint64_t extracted_bytes{0};
     std::optional<uint64_t> total_bytes{};
   };
@@ -92,6 +100,9 @@ class filesystem_extractor {
   open_disk(std::filesystem::path const& output, size_t num_data_writers = 0) {
     impl_->open_disk(output, num_data_writers);
   }
+
+  // Internal writer injection, primarily for testing extraction policy.
+  void open_writer(std::unique_ptr<detail::filesystem_writer> writer);
 
   void close() { impl_->close(); }
 
@@ -122,6 +133,8 @@ class filesystem_extractor {
                 filesystem_extractor_archive_format const& format) = 0;
     virtual void
     open_disk(std::filesystem::path const& output, size_t num_data_writers) = 0;
+    virtual void
+    open_writer(std::unique_ptr<detail::filesystem_writer> writer) = 0;
     virtual void close() = 0;
     virtual bool
     extract(reader::filesystem_v2_lite const& fs, glob_matcher const* matcher,
