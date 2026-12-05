@@ -711,8 +711,10 @@ class disk_write_ops {
                                 .mode = mode,
                                 .resolve =
                                     RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS};
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
     auto const fd =
         ::syscall(SYS_openat2, root_.get(), path.c_str(), &how, sizeof(how));
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
 
     if (fd < 0 && (errno == ENOSYS || errno == EPERM)) {
       use_openat2_ = false;
@@ -768,8 +770,8 @@ class disk_write_ops {
   }
 
   template <typename Create>
-  static int try_create_entry(int parent, fs::path const& path, Create&& create,
-                              bool collision = false) {
+  static int try_create_entry(int parent, fs::path const& path,
+                              Create const& create, bool collision = false) {
     // Avoid an unnecessary unlink when extracting into a new directory.
     // Exclusive creation never truncates an existing file or follows a link.
     auto rv = collision ? -1 : create();
@@ -1530,7 +1532,8 @@ class disk_write_ops {
   }
 
   template <typename Create>
-  DWORD try_create_entry(HANDLE parent, fs::path const& path, Create&& create) {
+  DWORD
+  try_create_entry(HANDLE parent, fs::path const& path, Create const& create) {
     auto err = create();
 
     // Retry transient sharing or access errors before inspecting the leaf.
@@ -1858,7 +1861,7 @@ class native_disk_writer final : public filesystem_writer {
       } catch (...) {
         try {
           LOG_WARN << exception_str(std::current_exception());
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
           // abort() must not throw
         }
       }
@@ -1902,7 +1905,7 @@ class native_disk_writer final : public filesystem_writer {
 
     return path;
 #else
-    return fs::path(string_to_u8string(input));
+    return {string_to_u8string(input)};
 #endif
   }
 
