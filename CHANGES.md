@@ -71,6 +71,9 @@
 - (feature) File system images can now be padded to a specified size alignment
   using the `--image-size-alignment` option. Fixes GitHub issue #356.
 
+- (feature) All options that take a time value now accept ISO 8601 timestamps
+  in addition to the existing epoch seconds format.
+
 - (feature) Add BLAKE3 digest support. This is now the default and only
   algorithm for de-duplication. The `--file-hash` option has been deprecated
   and will issue a warning. `--file-hash=none` is replaced by `--no-dedupe`.
@@ -89,6 +92,18 @@
 
 - (feature) `dwarfsextract` now has a `--no-hardlinks` option to extract all
   hardlinked files independently. Addresses GitHub issue #387.
+
+- (feature) `dwarfsextract` now has new options `--(no-)same-owner` and
+  `--(no-)same-permissions` that work like the `tar` options of the same name.
+  When extracting files as a superuser, `--same-owner` and `--same-permissions`
+  are the default. When extracting files as a regular user, `--no-same-owner`
+  and `--no-same-permissions` are the default.
+
+- (feature) `dwarfsextract` now has a `--source-os-hint` option to specify
+  the source operating system of the input image if this cannot be reliably
+  determined. This is mostly useful when extracting images containing devices
+  when the major/minor device numbers must be translated for older DwarFS
+  image versions.
 
 - (feature) Add support for ARM64 and RISC-V filters in the LZMA compressor.
 
@@ -138,6 +153,13 @@
   read-based I/O instead of the default memory-mapped I/O has been reduced
   from between 50%-70% to just about 5%-8%.
 
+- (perf) The libarchive-based disk writer has been replaced with a native
+  disk writer that is thread-safe and has been heavily optimized for speed.
+  Especially when extracting large numbers of small files, the new code can
+  be up to 50% faster. On Windows, the new disk writer can be more than
+  three times faster than 7-Zip. At the same time, the new disk writer is
+  signficantly smaller.
+
 - (build) The static release builds now use libc++ instead of libstdc++,
   as it was *much* easier to build the former with LTO enabled. This allows
   for better optimization and smaller binaries. Despite adding a lot of new
@@ -148,6 +170,9 @@
   Boost.ProgramOptions, Boost.Process, Boost.Regex, or Boost.Thread. The only
   remaining non-header-only Boost dependency is Boost.Chrono, which is used for
   CPU time measurements. There are still several header-only Boost dependencies.
+
+- (other) The statically linked release binaries as well as the (non-UPX)
+  universal binaries have been tested on Linux kernels as old as 2.6.18.
 
 - (other) The Boost.Process based pager has been replaced with a native
   implementation that removes the dependency on both Boost.Process and
