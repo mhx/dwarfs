@@ -337,10 +337,10 @@ struct HashTableLayout : public ArrayLayout<T, Item> {
           if (0 == (1 & (mask >> minor))) {
             return this->end();
           }
-          auto found = this->begin() + offset +
+          auto const index = offset +
               std::popcount(mask & ((1ULL << minor) - 1)) /* subOffset */;
-          if (KeyExtractor::getViewKey(*found) == key) {
-            return found;
+          if (KeyExtractor::getViewKey(*iterator(*this, index)) == key) {
+            return iterator(*this, index);
           }
           minor += ++p;
           if (minor < Block::bits) [[likely]] {
