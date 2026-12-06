@@ -73,8 +73,9 @@
 #include <dwarfs/utility/filesystem_extractor.h>
 
 #ifdef _WIN32
+#include <dwarfs/synchronized.h>
+
 #include <dwarfs/internal/lru_cache.h>
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/utility/internal/windows_file_ops.h>
 #endif
 #include <dwarfs/internal/file_handle.h>
@@ -1657,7 +1658,7 @@ class disk_write_ops {
   native_handle root_;
   std::atomic<bool> warned_sparse_unsupported_{false};
   // A disengaged cache stays disabled for the lifetime of the writer.
-  dwarfs::internal::synchronized<std::optional<
+  dwarfs::synchronized<std::optional<
       dwarfs::internal::lru_cache<fs::path::string_type, directory_ptr>>>
       directory_cache_;
 };

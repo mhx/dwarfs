@@ -35,10 +35,10 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <dwarfs/internal/synchronized.h>
+#include <dwarfs/synchronized.h>
 
 using namespace std::chrono_literals;
-using dwarfs::internal::synchronized;
+using dwarfs::synchronized;
 
 namespace {
 

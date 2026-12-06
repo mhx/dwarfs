@@ -23,10 +23,11 @@
 
 #pragma once
 
-#include <mutex>
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include <dwarfs/synchronized.h>
 #include <dwarfs/writer/fragment_category.h>
 
 #include <dwarfs/writer/internal/inode_hole_mapper.h>
@@ -49,9 +50,12 @@ class block_manager {
   size_t num_blocks() const;
 
  private:
-  std::mutex mutable mx_;
-  size_t mutable num_blocks_{0};
-  std::vector<std::optional<std::pair<size_t, fragment_category>>> block_map_;
+  struct state_type {
+    size_t num_blocks{0};
+    std::vector<std::optional<std::pair<size_t, fragment_category>>> block_map;
+  };
+
+  dwarfs::synchronized<state_type> mutable state_{std::in_place};
 };
 
 } // namespace dwarfs::writer::internal

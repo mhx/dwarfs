@@ -28,12 +28,13 @@
 
 #pragma once
 
-#include <mutex>
 #include <vector>
 
 #include <zstd.h>
 
-namespace dwarfs {
+#include <dwarfs/synchronized.h>
+
+namespace dwarfs::internal {
 
 class zstd_context_manager;
 
@@ -61,32 +62,37 @@ class zstd_context_manager {
  public:
   zstd_context_manager() = default;
 
-  ~zstd_context_manager() {
-    for (auto ctx : ctx_) {
-      ZSTD_freeCCtx(ctx);
-    }
-  }
-
   zstd_scoped_context make_context() { return zstd_scoped_context(this); }
 
  private:
-  ZSTD_CCtx* acquire() {
-    std::lock_guard lock(mx_);
-    if (ctx_.empty()) {
-      return ZSTD_createCCtx();
+  struct context_pool {
+    context_pool() = default;
+    context_pool(context_pool const&) = delete;
+    context_pool& operator=(context_pool const&) = delete;
+
+    ~context_pool() {
+      for (auto ctx : contexts) {
+        ZSTD_freeCCtx(ctx);
+      }
     }
-    auto ctx = ctx_.back();
-    ctx_.pop_back();
-    return ctx;
-  }
 
-  void release(ZSTD_CCtx* ctx) {
-    std::lock_guard lock(mx_);
-    ctx_.push_back(ctx);
-  }
+    ZSTD_CCtx* acquire() {
+      if (contexts.empty()) {
+        return ZSTD_createCCtx();
+      }
+      auto ctx = contexts.back();
+      contexts.pop_back();
+      return ctx;
+    }
 
-  std::mutex mx_;
-  std::vector<ZSTD_CCtx*> ctx_;
+    std::vector<ZSTD_CCtx*> contexts;
+  };
+
+  ZSTD_CCtx* acquire() { return pool_.lock()->acquire(); }
+
+  void release(ZSTD_CCtx* ctx) { pool_.lock()->contexts.push_back(ctx); }
+
+  synchronized<context_pool> pool_;
 };
 
 inline zstd_scoped_context::zstd_scoped_context(zstd_context_manager* mgr)
@@ -95,4 +101,4 @@ inline zstd_scoped_context::zstd_scoped_context(zstd_context_manager* mgr)
 
 inline zstd_scoped_context::~zstd_scoped_context() { mgr_->release(ctx_); }
 
-} // namespace dwarfs
+} // namespace dwarfs::internal

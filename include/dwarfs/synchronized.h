@@ -33,7 +33,7 @@
 #include <type_traits>
 #include <utility>
 
-namespace dwarfs::internal {
+namespace dwarfs {
 
 struct no_mutex {};
 
@@ -211,4 +211,4 @@ class synchronized final {
   value_type value_;
 };
 
-} // namespace dwarfs::internal
+} // namespace dwarfs

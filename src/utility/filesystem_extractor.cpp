@@ -31,7 +31,6 @@
 #include <future>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -45,6 +44,7 @@
 #include <dwarfs/reader/detail/file_reader.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/scope_exit.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
@@ -307,9 +307,8 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   }
 
   filesystem_extractor::progress_info get_progress() const override {
-    std::lock_guard lock(progress_mx_);
-    return {.extracted_bytes = bytes_written_.load(),
-            .total_bytes = bytes_total_};
+    auto total = bytes_total_.lock();
+    return {.extracted_bytes = bytes_written_.load(), .total_bytes = *total};
   }
 
   bool
@@ -322,8 +321,7 @@ class filesystem_extractor_ final : public filesystem_extractor::impl {
   std::shared_ptr<file_access const> fa_;
   std::unique_ptr<filesystem_writer> writer_;
   std::atomic<uint64_t> bytes_written_{0};
-  mutable std::mutex progress_mx_;
-  std::optional<uint64_t> bytes_total_;
+  dwarfs::synchronized<std::optional<uint64_t>> bytes_total_;
 };
 
 template <typename LoggerPolicy>
@@ -332,9 +330,9 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
     filesystem_extractor_options const& opts) {
   DWARFS_CHECK(writer_, "filesystem not opened");
   {
-    std::lock_guard lock(progress_mx_);
+    auto total = bytes_total_.lock();
     bytes_written_ = 0;
-    bytes_total_.reset();
+    total->reset();
   }
   extraction_data_source source(fs, opts.max_queued_bytes);
   // Keep this alive for delayed directory replay.
@@ -405,8 +403,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
         }
       }
 
-      std::lock_guard lock(progress_mx_);
-      bytes_total_ = data_size;
+      *bytes_total_.lock() = data_size;
     }
 
     auto const match_count = entries->size() - dir_count;
@@ -433,8 +430,7 @@ bool filesystem_extractor_<LoggerPolicy>::extract(
                              : vfs.total_hardlink_size;
     }
 
-    std::lock_guard lock(progress_mx_);
-    bytes_total_ = data_size;
+    *bytes_total_.lock() = data_size;
   }
 
   writer_->submit_directories(

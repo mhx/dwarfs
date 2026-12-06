@@ -47,13 +47,13 @@
 #include <dwarfs/error_fmt.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/malloc_byte_buffer.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/segmenter.h>
 #include <dwarfs/writer/writer_progress.h>
 
 #include <dwarfs/internal/associative_vector_types.h>
 #include <dwarfs/internal/malloc_buffer.h>
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
 #include <dwarfs/writer/internal/block_manager.h>
 #include <dwarfs/writer/internal/chunkable.h>
@@ -1349,7 +1349,7 @@ class segmenter_progress : public progress::context {
   }
 
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  dwarfs::internal::synchronized<const_file_handle> current_file{};
+  dwarfs::synchronized<const_file_handle> current_file{};
   std::atomic<uint64_t> bytes_processed{0};
   // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 

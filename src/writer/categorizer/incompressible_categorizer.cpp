@@ -35,13 +35,15 @@
 #include <dwarfs/logger.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/categorizer.h>
-#include <dwarfs/zstd_context_manager.h>
 
 #include <dwarfs/internal/malloc_buffer.h>
+#include <dwarfs/internal/zstd_context_manager.h>
 
 namespace dwarfs::writer {
 
 namespace {
+
+using dwarfs::internal::zstd_context_manager;
 
 constexpr std::string_view const INCOMPRESSIBLE_CATEGORY{"incompressible"};
 

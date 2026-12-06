@@ -40,10 +40,10 @@
 #include <dwarfs/library_dependencies.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/string.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/categorizer.h>
 
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/writer/internal/magic_database.h>
 
 namespace dwarfs::writer {
@@ -175,7 +175,7 @@ class magic_wrapper {
     magic_wrapper const& w_;
   };
 
-  mutable dwarfs::internal::synchronized<magic_state, std::shared_mutex> state_;
+  mutable dwarfs::synchronized<magic_state, std::shared_mutex> state_;
   std::size_t const max_bytes_{64_KiB};
   std::optional<std::string> const magic_file_;
 };
@@ -279,8 +279,8 @@ class libmagic_categorizer_ final : public random_access_categorizer {
   magic_wrapper m_;
   std::vector<category_matcher> const matchers_;
   std::vector<std::string_view> const categories_;
-  dwarfs::internal::synchronized<std::map<std::string, size_t>,
-                                 std::shared_mutex> mutable mimetypes_;
+  dwarfs::synchronized<std::map<std::string, size_t>,
+                       std::shared_mutex> mutable mimetypes_;
 };
 
 template <typename LoggerPolicy>

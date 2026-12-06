@@ -35,11 +35,11 @@
 #include <variant>
 #include <vector>
 
+#include <dwarfs/synchronized.h>
 #include <dwarfs/terminal.h>
 #include <dwarfs/types.h>
 
 #include <dwarfs/internal/activity_barrier.h>
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/writer/internal/entry_handle.h>
 #include <dwarfs/writer/internal/inode_handle.h>
 #include <dwarfs/writer/internal/speedometer.h>
@@ -97,7 +97,7 @@ class progress {
       std::variant<std::monostate, const_file_handle, const_inode_handle>;
 
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  dwarfs::internal::synchronized<current_type> current{};
+  dwarfs::synchronized<current_type> current{};
   std::atomic<uint64_t> total_bytes_read{0};
   std::atomic<file_size_t> current_size{0};
   std::atomic<file_off_t> current_offset{0};
@@ -169,10 +169,9 @@ class progress {
  private:
   void add_context(std::shared_ptr<context> const& ctx) const;
 
-  dwarfs::internal::synchronized<status_function_type> status_fun_;
+  dwarfs::synchronized<status_function_type> status_fun_;
   dwarfs::internal::activity_barrier status_activity_;
-  dwarfs::internal::synchronized<
-      std::vector<std::weak_ptr<context>>> mutable contexts_;
+  dwarfs::synchronized<std::vector<std::weak_ptr<context>>> mutable contexts_;
 };
 
 } // namespace internal

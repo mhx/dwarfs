@@ -30,6 +30,7 @@
 #include <atomic>
 #include <cassert>
 #include <deque>
+#include <initializer_list>
 #include <mutex>
 #include <string_view>
 #include <thread>
@@ -54,6 +55,7 @@
 #include <dwarfs/file_access.h>
 #include <dwarfs/performance_monitor.h>
 #include <dwarfs/sort.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
@@ -80,8 +82,7 @@ class single_timer {
     total_time_.fetch_add(elapsed);
 
     if ((samples_.fetch_add(1) % histogram_interval) == 0) {
-      std::lock_guard lock(latency_mutex_);
-      latency_.add(elapsed);
+      latency_.lock()->add(elapsed);
     }
   }
 
@@ -98,10 +99,10 @@ class single_timer {
 
     double p50_raw, p90_raw, p99_raw;
     {
-      std::lock_guard lock(latency_mutex_);
-      p50_raw = latency_.quantile(0.50);
-      p90_raw = latency_.quantile(0.90);
-      p99_raw = latency_.quantile(0.99);
+      auto latency = latency_.lock();
+      p50_raw = latency->quantile(0.50);
+      p90_raw = latency->quantile(0.90);
+      p99_raw = latency->quantile(0.99);
     }
     auto samples = samples_.load();
     auto total_time = total_time_.load();
@@ -126,8 +127,8 @@ class single_timer {
  private:
   std::atomic<uint64_t> samples_{};
   std::atomic<uint64_t> total_time_{};
-  std::mutex mutable latency_mutex_;
-  value_stream_quantile_estimator latency_{0.50, 0.90, 0.99};
+  synchronized<value_stream_quantile_estimator> latency_{
+      std::in_place, std::initializer_list<double>{0.50, 0.90, 0.99}};
   std::string const namespace_;
   std::string const name_;
   std::vector<std::string> const context_;

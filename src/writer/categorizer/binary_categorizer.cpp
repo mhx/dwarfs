@@ -33,10 +33,9 @@
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/sort.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/type_list.h>
 #include <dwarfs/writer/categorizer.h>
-
-#include <dwarfs/internal/synchronized.h>
 
 namespace dwarfs::writer {
 
@@ -92,7 +91,7 @@ class category_subcategory_map {
 };
 
 using sync_subcat_map =
-    dwarfs::internal::synchronized<category_subcategory_map, std::shared_mutex>;
+    dwarfs::synchronized<category_subcategory_map, std::shared_mutex>;
 
 //----- Minimal ELF definitions ------------------------------------------------
 

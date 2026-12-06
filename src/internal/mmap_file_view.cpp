@@ -33,6 +33,7 @@
 #include <utility>
 
 #include <dwarfs/binary_literals.h>
+#include <dwarfs/synchronized.h>
 
 #include <dwarfs/internal/io_ops_helpers.h>
 #include <dwarfs/internal/mappable_file.h>
@@ -50,21 +51,21 @@ class zero_filled_mapping {
 
   std::shared_ptr<readonly_memory_mapping const>
   get(io_ops const& ops, size_t size) {
-    std::lock_guard lock{mx_};
-    if (!mapping_ || mapping_->size() < size) {
-      mapping_ = std::make_shared<readonly_memory_mapping>(
-          mappable_file::map_empty_readonly(ops, std::bit_ceil(size)));
-    }
-    return mapping_;
+    return mapping_.with_lock([&](auto& mapping) {
+      if (!mapping || mapping->size() < size) {
+        mapping = std::make_shared<readonly_memory_mapping>(
+            mappable_file::map_empty_readonly(ops, std::bit_ceil(size)));
+      }
+      return mapping;
+    });
   }
 
  private:
-  std::mutex mx_;
-  std::shared_ptr<readonly_memory_mapping const> mapping_;
+  synchronized<std::shared_ptr<readonly_memory_mapping const>> mapping_;
 };
 
 class mmap_file_view final
-    : public detail::file_view_impl,
+    : public dwarfs::detail::file_view_impl,
       public std::enable_shared_from_this<mmap_file_view> {
  public:
   mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
@@ -136,13 +137,13 @@ class mmap_file_view final
   mappable_file file_;
   std::optional<readonly_memory_mapping> mapping_;
   std::filesystem::path const path_;
-  detail::file_extent_vector const extents_;
+  dwarfs::detail::file_extent_vector const extents_;
   std::once_flag mutable zero_filled_mapping_init_;
   std::unique_ptr<zero_filled_mapping> mutable zero_filled_mapping_;
   io_ops const& ops_;
 };
 
-class mmap_ref_file_segment final : public detail::file_segment_impl {
+class mmap_ref_file_segment final : public dwarfs::detail::file_segment_impl {
  public:
   mmap_ref_file_segment(std::shared_ptr<mmap_file_view const> const& mm,
                         file_range range)
@@ -179,7 +180,7 @@ class mmap_ref_file_segment final : public detail::file_segment_impl {
   file_range const range_;
 };
 
-class mmap_file_segment final : public detail::file_segment_impl {
+class mmap_file_segment final : public dwarfs::detail::file_segment_impl {
  public:
   mmap_file_segment(readonly_memory_mapping mm, file_range range)
       : mm_{std::move(mm)}
@@ -208,7 +209,7 @@ class mmap_file_segment final : public detail::file_segment_impl {
   file_range const range_;
 };
 
-class mmap_zero_file_segment final : public detail::file_segment_impl {
+class mmap_zero_file_segment final : public dwarfs::detail::file_segment_impl {
  public:
   mmap_zero_file_segment(std::shared_ptr<readonly_memory_mapping const> mm,
                          file_range range)

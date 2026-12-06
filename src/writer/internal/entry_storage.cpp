@@ -47,12 +47,12 @@
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/match.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/inode_fragments.h>
 #include <dwarfs/writer/metadata_options.h>
 
 #include <dwarfs/internal/fsst.h>
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/writer/internal/chmod_transformer.h>
 #include <dwarfs/writer/internal/entry_id_vector.h>
 #include <dwarfs/writer/internal/entry_storage.h>
@@ -3716,7 +3716,7 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
   }
 
  private:
-  dwarfs::internal::synchronized<entry_storage_<false>> impl_;
+  dwarfs::synchronized<entry_storage_<false>> impl_;
 };
 
 class synchronized_inode_storage_ final : public entry_storage::inode_impl {
@@ -3832,7 +3832,7 @@ class synchronized_inode_storage_ final : public entry_storage::inode_impl {
   }
 
  private:
-  dwarfs::internal::synchronized<inode_storage_<false>> impl_;
+  dwarfs::synchronized<inode_storage_<false>> impl_;
 };
 
 entry_storage::entry_storage()

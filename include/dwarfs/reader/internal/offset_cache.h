@@ -31,12 +31,12 @@
 #include <algorithm>
 #include <cassert>
 #include <memory>
-#include <mutex>
 #include <ostream>
 #include <span>
 #include <vector>
 
 #include <dwarfs/container/small_vector.h>
+#include <dwarfs/synchronized.h>
 
 #include <dwarfs/internal/lru_cache.h>
 
@@ -56,24 +56,23 @@ class basic_offset_cache {
 
   class chunk_offsets {
    public:
-    explicit chunk_offsets(chunk_index_type total_chunks) {
-      offsets_.reserve(total_chunks / chunk_index_interval - 1);
-    }
+    explicit chunk_offsets(chunk_index_type total_chunks)
+        : state_{std::in_place, total_chunks} {}
 
     void update(chunk_index_type first_index,
                 std::span<file_offset_type const> offsets,
                 chunk_index_type chunk_index, file_offset_type file_offset,
                 file_offset_type chunk_size) {
-      std::lock_guard lock(mx_);
+      auto state = state_.lock();
 
-      last_chunk_index_ = chunk_index;
-      last_file_offset_ = file_offset;
-      last_chunk_size_ = chunk_size;
+      state->last_chunk_index = chunk_index;
+      state->last_file_offset = file_offset;
+      state->last_chunk_size = chunk_size;
 
-      if (first_index + offsets.size() > offsets_.size()) {
-        assert(first_index <= offsets_.size());
-        auto new_offsets = offsets.subspan(offsets_.size() - first_index);
-        std::ranges::copy(new_offsets, std::back_inserter(offsets_));
+      if (first_index + offsets.size() > state->offsets.size()) {
+        assert(first_index <= state->offsets.size());
+        auto new_offsets = offsets.subspan(state->offsets.size() - first_index);
+        std::ranges::copy(new_offsets, std::back_inserter(state->offsets));
       }
     }
 
@@ -85,29 +84,30 @@ class basic_offset_cache {
 
     std::pair<chunk_index_type, file_offset_type>
     find(file_offset_type offset, updater& upd) {
-      std::lock_guard lock(mx_);
+      auto state = state_.lock();
+      auto const& offsets = state->offsets;
 
-      upd.set_first_index(offsets_.size());
+      upd.set_first_index(offsets.size());
 
-      if (last_file_offset_ <= offset &&
-          offset <= last_file_offset_ + last_chunk_size_) {
+      if (state->last_file_offset <= offset &&
+          offset <= state->last_file_offset + state->last_chunk_size) {
         // this is likely a sequential read
-        return {last_chunk_index_, last_file_offset_};
+        return {state->last_chunk_index, state->last_file_offset};
       }
 
-      if (!offsets_.empty()) {
-        chunk_index_type best_index = offsets_.size();
+      if (!offsets.empty()) {
+        chunk_index_type best_index = offsets.size();
 
-        if (offset < offsets_.back()) {
-          auto it = std::lower_bound(offsets_.begin(), offsets_.end(), offset);
+        if (offset < offsets.back()) {
+          auto it = std::lower_bound(offsets.begin(), offsets.end(), offset);
 
-          if (it != offsets_.end()) {
-            best_index = std::distance(offsets_.begin(), it);
+          if (it != offsets.end()) {
+            best_index = std::distance(offsets.begin(), it);
           }
         }
 
         if (best_index > 0) {
-          return {chunk_index_interval * best_index, offsets_[best_index - 1]};
+          return {chunk_index_interval * best_index, offsets[best_index - 1]};
         }
       }
 
@@ -115,22 +115,26 @@ class basic_offset_cache {
     }
 
     void dump(std::ostream& os) const {
-      std::vector<file_offset_type> offsets;
-      {
-        std::lock_guard lock(mx_);
-        offsets = offsets_;
-      }
+      auto offsets =
+          state_.with_lock([](auto const& state) { return state.offsets; });
       for (auto off : offsets) {
         os << "  " << off << "\n";
       }
     }
 
    private:
-    std::mutex mutable mx_;
-    chunk_index_type last_chunk_index_{0};
-    file_offset_type last_file_offset_{0};
-    file_offset_type last_chunk_size_{0};
-    std::vector<file_offset_type> offsets_;
+    struct state_type {
+      explicit state_type(chunk_index_type total_chunks) {
+        offsets.reserve(total_chunks / chunk_index_interval - 1);
+      }
+
+      chunk_index_type last_chunk_index{0};
+      file_offset_type last_file_offset{0};
+      file_offset_type last_chunk_size{0};
+      std::vector<file_offset_type> offsets;
+    };
+
+    dwarfs::synchronized<state_type> state_;
   };
 
   using value_type = std::shared_ptr<chunk_offsets>;
@@ -168,13 +172,13 @@ class basic_offset_cache {
   };
 
   explicit basic_offset_cache(size_t cache_size)
-      : cache_{cache_size} {}
+      : cache_{std::in_place, cache_size} {}
 
   value_type find(inode_type inode, chunk_index_type num_chunks) const {
     {
-      std::lock_guard lock(mx_);
+      auto cache = cache_.lock();
 
-      if (auto it = cache_.find(inode); it != cache_.end()) {
+      if (auto it = cache->find(inode); it != cache->end()) {
         return it->second;
       }
     }
@@ -183,8 +187,7 @@ class basic_offset_cache {
   }
 
   void set(inode_type inode, value_type value) {
-    std::lock_guard lock(mx_);
-    cache_.set(inode, std::move(value));
+    cache_.lock()->set(inode, std::move(value));
   }
 
   void dump(std::ostream& os) const {
@@ -193,8 +196,8 @@ class basic_offset_cache {
         contents;
 
     {
-      std::lock_guard lock(mx_);
-      std::ranges::copy(cache_, std::back_inserter(contents));
+      auto cache = cache_.lock();
+      std::ranges::copy(*cache, std::back_inserter(contents));
     }
 
     for (auto const& [inode, ent] : contents) {
@@ -206,8 +209,7 @@ class basic_offset_cache {
  private:
   using cache_type = dwarfs::internal::lru_cache<inode_type, value_type>;
 
-  cache_type mutable cache_;
-  std::mutex mutable mx_;
+  dwarfs::synchronized<cache_type> mutable cache_;
 };
 
 } // namespace dwarfs::reader::internal

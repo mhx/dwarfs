@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <mutex>
 #include <ostream>
@@ -45,6 +46,7 @@
 #include <dwarfs/performance_monitor.h>
 #include <dwarfs/reader/inode_reader_options.h>
 #include <dwarfs/reader/iovec_read_buf.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/lru_cache.h>
@@ -131,13 +133,13 @@ class inode_reader_ final : public inode_reader_v2::impl {
       PERFMON_CLS_TIMER_INIT(readv_iovec, "offset", "size")
       PERFMON_CLS_TIMER_INIT(readv_future, "offset", "size") // clang-format on
       , offset_cache_{offset_cache_size}
-      , readahead_cache_{readahead_cache_size} {}
+      , readahead_cache_{std::in_place, readahead_cache_size} {}
 
   ~inode_reader_() override {
-    std::lock_guard lock(iovec_sizes_mutex_);
-    LOG_VERBOSE << "iovec size p90: " << iovec_sizes_.quantile(0.9);
-    LOG_VERBOSE << "iovec size p95: " << iovec_sizes_.quantile(0.95);
-    LOG_VERBOSE << "iovec size p99: " << iovec_sizes_.quantile(0.99);
+    auto sizes = iovec_sizes_.lock();
+    LOG_VERBOSE << "iovec size p90: " << sizes->quantile(0.9);
+    LOG_VERBOSE << "iovec size p95: " << sizes->quantile(0.95);
+    LOG_VERBOSE << "iovec size p99: " << sizes->quantile(0.99);
   }
 
   size_t read(char* buf, uint32_t inode, size_t size, file_off_t offset,
@@ -204,10 +206,9 @@ class inode_reader_ final : public inode_reader_v2::impl {
   PERFMON_CLS_TIMER_DECL(readv_iovec)
   PERFMON_CLS_TIMER_DECL(readv_future)
   mutable offset_cache_type offset_cache_;
-  mutable std::mutex readahead_cache_mutex_;
-  mutable readahead_cache_type readahead_cache_;
-  mutable std::mutex iovec_sizes_mutex_;
-  mutable value_stream_quantile_estimator iovec_sizes_{0.9, 0.95, 0.99};
+  mutable synchronized<readahead_cache_type> readahead_cache_;
+  mutable synchronized<value_stream_quantile_estimator> iovec_sizes_{
+      std::in_place, std::initializer_list<double>{0.9, 0.95, 0.99}};
   mutable std::once_flag hole_data_init_flag_;
   mutable readonly_memory_mapping hole_data_;
 };
@@ -234,10 +235,10 @@ void inode_reader_<LoggerPolicy>::do_readahead(uint32_t inode,
           : current_offset + static_cast<file_off_t>(opts_.readahead);
 
   {
-    std::lock_guard lock(readahead_cache_mutex_);
+    auto cache = readahead_cache_.lock();
 
     if (read_offset > 0) {
-      if (auto i = readahead_cache_.find(inode); i != readahead_cache_.end()) {
+      if (auto i = cache->find(inode); i != cache->end()) {
         readahead_pos = i->second;
       }
 
@@ -246,7 +247,7 @@ void inode_reader_<LoggerPolicy>::do_readahead(uint32_t inode,
       }
     }
 
-    readahead_cache_.set(inode, readahead_until);
+    cache->set(inode, readahead_until);
   }
 
   while (it != end) {
@@ -499,10 +500,7 @@ size_t inode_reader_<LoggerPolicy>::readv(iovec_read_buf& buf, uint32_t inode,
                             buf.ranges.emplace_back(br);
                           });
 
-  {
-    std::lock_guard lock(iovec_sizes_mutex_);
-    iovec_sizes_.add(buf.buf.size());
-  }
+  iovec_sizes_.lock()->add(buf.buf.size());
 
   return rv;
 }

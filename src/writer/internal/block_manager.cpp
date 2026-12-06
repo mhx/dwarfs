@@ -28,36 +28,31 @@
 namespace dwarfs::writer::internal {
 
 size_t block_manager::get_logical_block() const {
-  size_t block_no;
-  {
-    std::lock_guard lock{mx_};
-    block_no = num_blocks_++;
-  }
-  return block_no;
+  return state_.lock()->num_blocks++;
 }
 
 void block_manager::set_written_block(size_t logical_block,
                                       size_t written_block,
                                       fragment_category category) {
-  std::lock_guard lock{mx_};
-  assert(logical_block < num_blocks_);
-  if (block_map_.size() < num_blocks_) {
-    block_map_.resize(num_blocks_);
+  auto state = state_.lock();
+  assert(logical_block < state->num_blocks);
+  if (state->block_map.size() < state->num_blocks) {
+    state->block_map.resize(state->num_blocks);
   }
-  block_map_[logical_block] = std::make_pair(written_block, category);
+  state->block_map[logical_block] = std::make_pair(written_block, category);
 }
 
 void block_manager::map_logical_blocks(
     chunks_type& vec,
     std::optional<inode_hole_mapper> const& hole_mapper) const {
-  std::lock_guard lock{mx_};
+  auto state = std::as_const(state_).lock();
   for (auto&& c : vec) {
     if (hole_mapper && hole_mapper->is_hole(c)) {
       continue;
     }
     size_t block = c.block().value();
-    assert(block < num_blocks_);
-    c.block() = block_map_.at(block).value().first;
+    assert(block < state->num_blocks);
+    c.block() = state->block_map.at(block).value().first;
   }
 }
 
@@ -66,11 +61,11 @@ block_manager::get_written_block_categories() const {
   std::vector<fragment_category> result;
 
   {
-    std::lock_guard lock{mx_};
+    auto state = std::as_const(state_).lock();
 
-    result.resize(num_blocks_);
+    result.resize(state->num_blocks);
 
-    for (auto& b : block_map_) {
+    for (auto& b : state->block_map) {
       auto& mapping = b.value();
       result[mapping.first] = mapping.second;
     }
@@ -79,9 +74,6 @@ block_manager::get_written_block_categories() const {
   return result;
 }
 
-size_t block_manager::num_blocks() const {
-  std::lock_guard lock{mx_};
-  return num_blocks_;
-}
+size_t block_manager::num_blocks() const { return state_.lock()->num_blocks; }
 
 } // namespace dwarfs::writer::internal

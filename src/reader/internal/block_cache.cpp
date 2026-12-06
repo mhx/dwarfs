@@ -50,6 +50,7 @@
 #include <dwarfs/reader/block_cache_options.h>
 #include <dwarfs/reader/cache_tidy_config.h>
 #include <dwarfs/scope_exit.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/fs_section.h>
@@ -86,44 +87,45 @@ class no_sequential_access_detector : public sequential_access_detector {
 class lru_sequential_access_detector : public sequential_access_detector {
  public:
   explicit lru_sequential_access_detector(size_t seq_blocks)
-      : lru_{seq_blocks}
+      : state_{std::in_place, seq_blocks}
       , seq_blocks_{seq_blocks} {}
 
   void set_block_count(size_t num_blocks) override {
-    std::lock_guard lock(mx_);
-    num_blocks_ = num_blocks;
-    lru_.clear();
-    is_sequential_.reset();
+    auto state = state_.lock();
+    state->num_blocks = num_blocks;
+    state->lru.clear();
+    state->is_sequential.reset();
   }
 
   void touch(size_t block_no) override {
-    std::lock_guard lock(mx_);
-    lru_.set(
-        block_no, block_no, /* true, */
+    auto state = state_.lock();
+    state->lru.set(
+        block_no, block_no,
         // NOLINTNEXTLINE(cppcoreguidelines-rvalue-reference-param-not-moved)
-        [this](size_t, size_t&&) { is_sequential_.reset(); });
+        [&state](size_t, size_t&&) { state->is_sequential.reset(); });
   }
 
   std::optional<size_t> prefetch() const override {
-    std::lock_guard lock(mx_);
+    auto state = state_.lock();
 
-    if (lru_.size() < seq_blocks_) {
+    if (state->lru.size() < seq_blocks_) {
       return std::nullopt;
     }
 
-    if (is_sequential_.has_value()) {
+    if (state->is_sequential.has_value()) {
       return std::nullopt;
     }
 
     auto minmax = std::ranges::minmax_element(
-        lru_, [](auto const& a, auto const& b) { return a.first < b.first; });
+        state->lru,
+        [](auto const& a, auto const& b) { return a.first < b.first; });
 
     auto min = minmax.min->first;
     auto max = minmax.max->first;
 
-    is_sequential_ = max - min + 1 == seq_blocks_;
+    state->is_sequential = max - min + 1 == seq_blocks_;
 
-    if (*is_sequential_ && max + 1 < num_blocks_) {
+    if (*state->is_sequential && max + 1 < state->num_blocks) {
       return max + 1;
     }
 
@@ -133,10 +135,16 @@ class lru_sequential_access_detector : public sequential_access_detector {
  private:
   using lru_type = lru_cache<size_t, size_t>;
 
-  std::mutex mutable mx_;
-  lru_type lru_;
-  std::optional<bool> mutable is_sequential_;
-  size_t num_blocks_{0};
+  struct state_type {
+    explicit state_type(size_t seq_blocks)
+        : lru{seq_blocks} {}
+
+    lru_type lru;
+    std::optional<bool> is_sequential;
+    size_t num_blocks{0};
+  };
+
+  synchronized<state_type> mutable state_;
   size_t const seq_blocks_;
 };
 
@@ -711,11 +719,11 @@ class block_cache_ final : public block_cache::impl {
 
     // Check if another worker is already processing this block
     {
-      std::lock_guard lock_dec(mx_dec_);
+      auto decompressing = decompressing_.lock();
 
-      auto di = decompressing_.find(block_no);
+      auto di = decompressing->find(block_no);
 
-      if (di != decompressing_.end()) {
+      if (di != decompressing->end()) {
         std::lock_guard lock(mx_);
 
         if (auto other = di->second.lock()) {
@@ -727,7 +735,7 @@ class block_cache_ final : public block_cache::impl {
         }
       }
 
-      decompressing_[block_no] = brs;
+      (*decompressing)[block_no] = brs;
     }
 
     auto block = brs->block();
@@ -857,8 +865,7 @@ class block_cache_ final : public block_cache::impl {
       active_;
   periodic_executor tidy_runner_;
 
-  mutable std::mutex mx_dec_;
-  mutable fast_map_type<size_t, std::weak_ptr<block_request_set>>
+  mutable synchronized<fast_map_type<size_t, std::weak_ptr<block_request_set>>>
       decompressing_;
 
   mutable std::atomic<size_t> blocks_created_{0};

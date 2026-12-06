@@ -44,11 +44,11 @@
 #include <dwarfs/container/sorted_array_map.h>
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/writer/categorizer.h>
 #include <dwarfs/writer/compression_metadata_requirements.h>
 
 #include <dwarfs/internal/flat_dense_value_index.h>
-#include <dwarfs/internal/synchronized.h>
 
 #include "endian_formatter.h"
 
@@ -555,8 +555,8 @@ class pcmaudio_categorizer_ final : public pcmaudio_categorizer_base {
                      file_off_t pcm_start, file_size_t pcm_length) const;
 
   LOG_PROXY_DECL(LoggerPolicy);
-  dwarfs::internal::synchronized<pcmaudio_metadata_store,
-                                 std::shared_mutex> mutable meta_;
+  dwarfs::synchronized<pcmaudio_metadata_store,
+                       std::shared_mutex> mutable meta_;
   compression_metadata_requirements<pcmaudio_metadata> waveform_req_;
 };
 

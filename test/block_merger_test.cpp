@@ -40,8 +40,8 @@
 
 #include <dwarfs/compiler.h>
 #include <dwarfs/platform.h>
+#include <dwarfs/synchronized.h>
 
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/writer/internal/multi_queue_block_merger.h>
 
 #include "test_helpers.h"
@@ -141,7 +141,7 @@ struct timed_release_block {
 };
 
 template <typename T>
-using synchronized = ::dwarfs::internal::synchronized<T, std::shared_mutex>;
+using synchronized = ::dwarfs::synchronized<T, std::shared_mutex>;
 
 template <typename T>
 using sync_queue = synchronized<std::queue<T>>;

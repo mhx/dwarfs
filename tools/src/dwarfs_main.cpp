@@ -32,7 +32,6 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -118,11 +117,13 @@
 #include <dwarfs/scope_exit.h>
 #include <dwarfs/scoped_output_capture.h>
 #include <dwarfs/string.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/tool/iolayer.h>
 #include <dwarfs/tool/tool.h>
 #include <dwarfs/util.h>
 #include <dwarfs/version.h>
 #include <dwarfs/vfs_stat.h>
+
 #include <dwarfs_tool_main.h>
 #include <dwarfs_tool_manpage.h>
 
@@ -243,30 +244,35 @@ static_assert(std::is_standard_layout_v<options>);
 class dwarfs_analysis {
  public:
   explicit dwarfs_analysis(std::filesystem::path const& path)
-      : ofs_{path} {
-    if (!ofs_) {
-      throw std::system_error{errno, std::system_category()};
-    }
-  }
+      : state_{std::in_place, path} {}
 
   void add_lookup(uint32_t ino, std::string const& path) {
-    std::lock_guard lock{mx_};
-    lookup_.try_emplace(ino, path);
+    state_.lock()->lookup.try_emplace(ino, path);
   }
 
   void add_open(uint32_t ino) {
-    std::lock_guard lock{mx_};
-    if (opened_.insert(ino).second) {
-      ofs_ << lookup_.at(ino) << '\n';
-      ofs_.flush();
+    auto state = state_.lock();
+    if (state->opened.insert(ino).second) {
+      state->ofs << state->lookup.at(ino) << '\n';
+      state->ofs.flush();
     }
   }
 
  private:
-  std::mutex mx_;
-  std::ofstream ofs_;
-  std::unordered_map<uint32_t, std::string> lookup_;
-  std::unordered_set<uint32_t> opened_;
+  struct state_type {
+    explicit state_type(std::filesystem::path const& path)
+        : ofs{path} {
+      if (!ofs) {
+        throw std::system_error{errno, std::system_category()};
+      }
+    }
+
+    std::ofstream ofs;
+    std::unordered_map<uint32_t, std::string> lookup;
+    std::unordered_set<uint32_t> opened;
+  };
+
+  dwarfs::synchronized<state_type> state_;
 };
 
 struct dwarfs_userdata {

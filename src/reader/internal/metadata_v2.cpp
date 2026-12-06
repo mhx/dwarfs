@@ -66,6 +66,7 @@
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/reader/getattr_options.h>
 #include <dwarfs/reader/metadata_options.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/vfs_stat.h>
 
@@ -74,7 +75,6 @@
 #include <dwarfs/internal/metadata_utils.h>
 #include <dwarfs/internal/sparse_chunk_codec.h>
 #include <dwarfs/internal/string_table.h>
-#include <dwarfs/internal/synchronized.h>
 #include <dwarfs/internal/unicode_case_folding.h>
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
 #include <dwarfs/reader/internal/metadata_analyzer.h>

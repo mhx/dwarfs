@@ -44,12 +44,12 @@
 #include <dwarfs/container/sorted_array_map.h>
 #include <dwarfs/error.h>
 #include <dwarfs/logger.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/writer/categorizer.h>
 #include <dwarfs/writer/compression_metadata_requirements.h>
 
 #include <dwarfs/internal/flat_dense_value_index.h>
 #include <dwarfs/internal/memory.h>
-#include <dwarfs/internal/synchronized.h>
 
 #include "endian_formatter.h"
 
@@ -422,8 +422,7 @@ class fits_categorizer_ final : public fits_categorizer_base {
   bool check_metadata(fits_metadata const& meta, fs::path const& path) const;
 
   LOG_PROXY_DECL(LoggerPolicy);
-  dwarfs::internal::synchronized<fits_metadata_store,
-                                 std::shared_mutex> mutable meta_;
+  dwarfs::synchronized<fits_metadata_store, std::shared_mutex> mutable meta_;
   compression_metadata_requirements<fits_metadata> image_req_;
 };
 

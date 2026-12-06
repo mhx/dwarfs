@@ -45,7 +45,7 @@
 
 #include <parallel_hashmap/phmap.h>
 
-#include <dwarfs/internal/synchronized.h>
+#include <dwarfs/synchronized.h>
 
 namespace dwarfs::internal {
 
