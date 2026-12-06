@@ -33,7 +33,6 @@
 #include <filesystem>
 #include <initializer_list>
 #include <iosfwd>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -47,13 +46,17 @@ namespace dwarfs {
 
 class file_access;
 
+namespace detail {
+class performance_timer;
+}
+
 class performance_monitor {
  public:
-  using timer_id = size_t;
+  // Non-owning handle, valid only with the monitor that created it.
+  using timer_id = detail::performance_timer*;
   using time_type = uint64_t;
   static constexpr size_t kNumInlineContext{3};
-  static constexpr timer_id kInvalidTimerId{
-      std::numeric_limits<timer_id>::max()};
+  static constexpr timer_id kInvalidTimerId{nullptr};
 
   static std::unique_ptr<performance_monitor>
   create(std::unordered_set<std::string> enabled_namespaces,
@@ -124,7 +127,7 @@ class performance_monitor_proxy {
   performance_monitor::timer_id
   setup_timer(std::string const& name,
               std::initializer_list<std::string_view> context) const {
-    return mon_ ? mon_->setup_timer(namespace_, name, context) : 0;
+    return mon_ ? mon_->setup_timer(namespace_, name, context) : nullptr;
   }
 
   section_timer scoped_section(performance_monitor::timer_id id) const {

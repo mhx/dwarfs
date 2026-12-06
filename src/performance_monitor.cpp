@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifdef _WIN32
@@ -62,16 +63,14 @@
 
 namespace dwarfs {
 
-namespace internal {
+namespace detail {
 
-namespace {
-
-class single_timer {
+class performance_timer {
  public:
   static constexpr uint64_t const histogram_interval = 1;
 
-  single_timer(std::string const& name_space, std::string const& name,
-               std::initializer_list<std::string_view> context)
+  performance_timer(std::string const& name_space, std::string const& name,
+                    std::initializer_list<std::string_view> context)
       : namespace_{name_space}
       , name_{name}
       , context_{context.begin(), context.end()} {
@@ -127,19 +126,22 @@ class single_timer {
  private:
   std::atomic<uint64_t> samples_{};
   std::atomic<uint64_t> total_time_{};
-  synchronized<value_stream_quantile_estimator> latency_{
+  synchronized<internal::value_stream_quantile_estimator> latency_{
       std::in_place, std::initializer_list<double>{0.50, 0.90, 0.99}};
   std::string const namespace_;
   std::string const name_;
   std::vector<std::string> const context_;
 };
 
-} // namespace
+} // namespace detail
+
+namespace internal {
 
 class performance_monitor_impl final : public performance_monitor {
  public:
   using performance_monitor::time_type;
   using performance_monitor::timer_id;
+  using timer_type = dwarfs::detail::performance_timer;
 
   struct trace_event {
     trace_event(timer_id id, time_type start, time_type end,
@@ -179,10 +181,7 @@ class performance_monitor_impl final : public performance_monitor {
   timer_id
   setup_timer(std::string const& ns, std::string const& name,
               std::initializer_list<std::string_view> context) const override {
-    std::lock_guard lock(timers_mx_);
-    timer_id rv = timers_.size();
-    timers_.emplace_back(ns, name, context);
-    return rv;
+    return &timers_.lock()->emplace_back(ns, name, context);
   }
 
   time_type now() const override {
@@ -206,12 +205,8 @@ class performance_monitor_impl final : public performance_monitor {
   void add_sample(timer_id id, time_type start,
                   std::span<uint64_t const> context) const override {
     auto end = now();
-    // No need to acquire the mutex here as existing timers
-    // never move in the deque.
     assert(id != kInvalidTimerId);
-    assert(id < timers_.size());
-    auto& t = timers_[id];
-    t.add_sample(end - start);
+    id->add_sample(end - start);
 
     if (trace_file_) {
       std::vector<trace_event>* events;
@@ -230,18 +225,15 @@ class performance_monitor_impl final : public performance_monitor {
   }
 
   void summarize(std::ostream& os) const override {
-    int count;
+    std::vector<std::tuple<std::string_view, uint64_t, timer_type const*>> ts;
 
     {
-      std::lock_guard lock(timers_mx_);
-      count = timers_.size();
-    }
+      auto timers = timers_.lock();
+      ts.reserve(timers->size());
 
-    std::vector<std::tuple<std::string_view, uint64_t, int>> ts;
-
-    for (int i = 0; i < count; ++i) {
-      auto& t = timers_[i];
-      ts.emplace_back(t.get_namespace(), t.total_latency(), i);
+      for (auto const& t : *timers) {
+        ts.emplace_back(t.get_namespace(), t.total_latency(), &t);
+      }
     }
 
     insert_sort(ts, [](auto const& a, auto const& b) {
@@ -251,7 +243,7 @@ class performance_monitor_impl final : public performance_monitor {
     });
 
     for (auto const& t : ts) {
-      timers_[std::get<2>(t)].summarize(os, timebase_);
+      std::get<2>(t)->summarize(os, timebase_);
     }
   }
 
@@ -327,15 +319,13 @@ class performance_monitor_impl final : public performance_monitor {
 
     os << "[\n";
 
-    std::lock_guard lock(timers_mx_);
-
     for (auto const& ev : events) {
       if (!first) {
         os << ",\n";
       }
       first = false;
 
-      auto& t = timers_[ev.id];
+      auto const& t = *ev.id;
       std::string name;
 
       if (!ev.args.empty()) {
@@ -374,8 +364,8 @@ class performance_monitor_impl final : public performance_monitor {
     output->close();
   }
 
-  std::deque<single_timer> mutable timers_;
-  std::mutex mutable timers_mx_;
+  // append-only, timer handles remain valid until the monitor is destroyed
+  synchronized<std::deque<timer_type>> mutable timers_;
   double const timebase_;
   std::unordered_set<std::string> const enabled_namespaces_;
   time_type const start_time_;
