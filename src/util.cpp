@@ -604,30 +604,42 @@ file_size_t parse_size_with_unit(std::string const& str) {
     return value;
   }
 
+  file_size_t scale{1};
   if (ptr[1] == '\0') {
     switch (ptr[0]) {
     case 't':
     case 'T':
-      value <<= 10;
+      scale <<= 10;
       [[fallthrough]];
     case 'g':
     case 'G':
-      value <<= 10;
+      scale <<= 10;
       [[fallthrough]];
     case 'm':
     case 'M':
-      value <<= 10;
+      scale <<= 10;
       [[fallthrough]];
     case 'k':
     case 'K':
-      value <<= 10;
-      return value;
+      scale <<= 10;
+      break;
     default:
       break;
     }
   }
 
-  DWARFS_THROW(runtime_error, fmt::format("unsupported size suffix: {}", ptr));
+  if (scale == 1) {
+    DWARFS_THROW(runtime_error,
+                 fmt::format("unsupported size suffix: {}", ptr));
+  }
+
+  if (value > std::numeric_limits<file_size_t>::max() / scale ||
+      value < std::numeric_limits<file_size_t>::min() / scale) {
+    DWARFS_THROW(runtime_error,
+                 fmt::format("size value out of range: {}", str));
+  }
+
+  return value * scale;
 }
 
 std::string ratio_to_string(std::uint64_t const num, std::uint64_t const den,

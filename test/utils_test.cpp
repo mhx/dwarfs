@@ -27,8 +27,10 @@
 #include <array>
 #include <csignal>
 #include <cstdlib>
+#include <limits>
 #include <numeric>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <dwarfs/binary_literals.h>
@@ -410,6 +412,60 @@ TEST(utils, parse_size_with_unit) {
   EXPECT_THROW(parse_size_with_unit("7y"), dwarfs::runtime_error);
   EXPECT_THROW(parse_size_with_unit("7tb"), dwarfs::runtime_error);
   EXPECT_THROW(parse_size_with_unit("asd"), dwarfs::runtime_error);
+}
+
+TEST(utils, parse_size_with_unit_overflow) {
+  constexpr auto max = std::numeric_limits<file_size_t>::max();
+  constexpr auto min = std::numeric_limits<file_size_t>::min();
+
+  EXPECT_EQ(max, parse_size_with_unit(std::to_string(max)));
+  EXPECT_EQ(min, parse_size_with_unit(std::to_string(min)));
+  EXPECT_THROW(parse_size_with_unit("9223372036854775808"),
+               dwarfs::runtime_error);
+  EXPECT_THROW(parse_size_with_unit("-9223372036854775809"),
+               dwarfs::runtime_error);
+
+  for (auto const& [suffix, unit] : std::array{
+           std::pair{'k', 1_KiB},
+           std::pair{'K', 1_KiB},
+           std::pair{'m', 1_MiB},
+           std::pair{'M', 1_MiB},
+           std::pair{'g', 1_GiB},
+           std::pair{'G', 1_GiB},
+           std::pair{'t', 1_TiB},
+           std::pair{'T', 1_TiB},
+       }) {
+    SCOPED_TRACE(suffix);
+
+    auto const scale = static_cast<file_size_t>(unit);
+    auto const high = max / scale;
+    auto const low = min / scale;
+    auto with_suffix = [suffix](file_size_t value) {
+      return std::to_string(value) + suffix;
+    };
+
+    EXPECT_EQ(0, parse_size_with_unit(with_suffix(0)));
+    EXPECT_EQ(-scale, parse_size_with_unit(with_suffix(-1)));
+    EXPECT_EQ(high * scale, parse_size_with_unit(with_suffix(high)));
+    EXPECT_EQ(low * scale, parse_size_with_unit(with_suffix(low)));
+    EXPECT_THAT([&] { parse_size_with_unit(with_suffix(high + 1)); },
+                ThrowsMessage<dwarfs::runtime_error>(
+                    HasSubstr("size value out of range")));
+    EXPECT_THAT([&] { parse_size_with_unit(with_suffix(low - 1)); },
+                ThrowsMessage<dwarfs::runtime_error>(
+                    HasSubstr("size value out of range")));
+  }
+
+  for (auto const& str : {
+           "18014398509481984K",
+           "18014398509481985K",
+           "16777217T",
+       }) {
+    SCOPED_TRACE(str);
+    EXPECT_THAT([&] { parse_size_with_unit(str); },
+                ThrowsMessage<dwarfs::runtime_error>(
+                    HasSubstr("size value out of range")));
+  }
 }
 
 TEST(utils, parse_time_point) {
