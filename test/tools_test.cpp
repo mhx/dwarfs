@@ -2239,7 +2239,7 @@ class sparse_files_test : public ::testing::Test {
     std::exponential_distribution<> data_size_dist(1 / cfg.avg_data_size);
 
     bool is_hole = std::uniform_int_distribution<>(0, 1)(rng) == 0;
-    std::vector<dwarfs::detail::file_extent_info> extents;
+    dwarfs::detail::file_extent_vector extents;
     file_off_t offset{0};
     file_size_t data_size{0};
 

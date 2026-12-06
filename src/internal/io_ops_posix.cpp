@@ -41,7 +41,7 @@
 
 namespace dwarfs::internal {
 
-using dwarfs::detail::file_extent_info;
+using dwarfs::detail::file_extent_vector;
 
 namespace {
 
@@ -71,9 +71,8 @@ int posix_advice(io_advice adv) {
 
 #if defined(SEEK_HOLE) && defined(SEEK_DATA)
 
-std::vector<file_extent_info>
-get_file_extents(int fd, off_t size, std::error_code& ec) {
-  std::vector<file_extent_info> extents;
+file_extent_vector get_file_extents(int fd, off_t size, std::error_code& ec) {
+  file_extent_vector extents;
   off_t offset = 0;
 
   while (offset < size) {
@@ -131,7 +130,7 @@ get_file_extents(int fd, off_t size, std::error_code& ec) {
 
 #else
 
-std::vector<file_extent_info>
+file_extent_vector
 get_file_extents(int /*fd*/, off_t /*size*/, std::error_code& ec) {
   ec = make_error_code(std::errc::not_supported);
   return {};
@@ -209,7 +208,7 @@ class io_ops_posix : public io_ops {
     return static_cast<size_t>(get_page_size());
   }
 
-  std::vector<file_extent_info>
+  file_extent_vector
   get_extents(std::any const& handle, std::error_code& ec) const override {
     if (auto const* h = get_handle(handle, ec)) {
       return get_file_extents(h->fd, h->size, ec);

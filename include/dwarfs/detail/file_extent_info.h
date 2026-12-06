@@ -29,6 +29,7 @@
 #pragma once
 
 #include <iosfwd>
+#include <vector>
 
 #include <dwarfs/extent_kind.h>
 #include <dwarfs/file_range.h>
@@ -49,6 +50,8 @@ struct file_extent_info {
     return lhs.kind == rhs.kind && lhs.range == rhs.range;
   }
 };
+
+using file_extent_vector = std::vector<file_extent_info>;
 
 std::ostream& operator<<(std::ostream& os, file_extent_info const& info);
 

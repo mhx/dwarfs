@@ -30,8 +30,8 @@
 
 #include <any>
 #include <filesystem>
+#include <span>
 #include <utility>
-#include <vector>
 
 #include <dwarfs/detail/file_extent_info.h>
 
@@ -81,14 +81,13 @@ class opened_file {
 opened_file
 open_file_handle(io_ops const& ops, std::filesystem::path const& path);
 
-std::vector<dwarfs::detail::file_extent_info>
-logical_data_extents(file_size_t size);
+dwarfs::detail::file_extent_vector logical_data_extents(file_size_t size);
 
 bool range_is_all_zero(
-    std::vector<dwarfs::detail::file_extent_info> const& extents,
+    std::span<dwarfs::detail::file_extent_info const> extents,
     file_range range) noexcept;
 
-std::vector<dwarfs::detail::file_extent_info>
+dwarfs::detail::file_extent_vector
 get_file_extents_noexcept(io_ops const& ops, std::any const& handle);
 
 } // namespace dwarfs::internal

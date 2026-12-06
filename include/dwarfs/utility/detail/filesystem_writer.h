@@ -34,7 +34,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <vector>
 
 #include <dwarfs/detail/file_extent_info.h>
 #include <dwarfs/file_stat.h>
@@ -79,7 +78,7 @@ class file_data_cursor {
 };
 
 struct prepared_file_data {
-  std::vector<dwarfs::detail::file_extent_info> extents;
+  dwarfs::detail::file_extent_vector extents;
   std::unique_ptr<file_data_cursor> contents;
 };
 

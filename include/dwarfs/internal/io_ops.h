@@ -32,7 +32,6 @@
 #include <cstddef>
 #include <filesystem>
 #include <system_error>
-#include <vector>
 
 #include <dwarfs/detail/file_extent_info.h>
 #include <dwarfs/io_advice.h>
@@ -57,7 +56,7 @@ class io_ops {
   size(std::any const& handle, std::error_code& ec) const = 0;
   virtual size_t granularity() const = 0;
 
-  virtual std::vector<dwarfs::detail::file_extent_info>
+  virtual dwarfs::detail::file_extent_vector
   get_extents(std::any const& handle, std::error_code& ec) const = 0;
 
   virtual size_t pread(std::any const& handle, void* buf, size_t size,

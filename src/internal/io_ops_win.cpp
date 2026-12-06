@@ -41,7 +41,7 @@
 
 namespace dwarfs::internal {
 
-using dwarfs::detail::file_extent_info;
+using dwarfs::detail::file_extent_vector;
 
 namespace {
 
@@ -107,9 +107,9 @@ win_pread(HANDLE h, void* buf, size_t n, uint64_t offset, std::error_code& ec) {
   return total;
 }
 
-std::vector<file_extent_info>
+file_extent_vector
 get_file_extents(HANDLE h, file_size_t size, std::error_code& ec) {
-  std::vector<file_extent_info> extents;
+  file_extent_vector extents;
   file_off_t last_end = 0;
 
   ec.clear();
@@ -260,7 +260,7 @@ class io_ops_win : public io_ops {
     return static_cast<size_t>(get_alloc_granularity());
   }
 
-  std::vector<file_extent_info>
+  file_extent_vector
   get_extents(std::any const& handle, std::error_code& ec) const override {
     if (auto const* h = get_handle(handle, ec)) {
       return get_file_extents(h->file, h->size, ec);

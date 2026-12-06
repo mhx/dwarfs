@@ -62,7 +62,7 @@ class fake_mm_ops_lowlevel {
   struct fake_handle {
     fs::path path;
     file_size_t size = 0;
-    std::vector<dwarfs::detail::file_extent_info> extents;
+    dwarfs::detail::file_extent_vector extents;
   };
 
   using handle_type = std::shared_ptr<fake_handle>;
@@ -70,9 +70,8 @@ class fake_mm_ops_lowlevel {
   explicit fake_mm_ops_lowlevel(size_t gran)
       : granularity_(gran) {}
 
-  handle_type
-  add_file(fs::path p, file_size_t sz,
-           std::vector<dwarfs::detail::file_extent_info> exts = {}) {
+  handle_type add_file(fs::path p, file_size_t sz,
+                       dwarfs::detail::file_extent_vector exts = {}) {
     auto h = std::make_shared<fake_handle>();
     h->path = std::move(p);
     h->size = sz;
@@ -107,7 +106,7 @@ class fake_mm_ops_lowlevel {
 
   size_t granularity() const { return granularity_; }
 
-  std::vector<dwarfs::detail::file_extent_info>
+  dwarfs::detail::file_extent_vector
   get_extents(handle_type handle, std::error_code& ec) const {
     if (auto h = check_handle(handle, ec)) {
       return h->extents;
@@ -172,7 +171,7 @@ class mm_ops_lowlevel_mock {
   MOCK_METHOD(file_size_t, size, (handle_type const&, std::error_code&),
               (const));
   MOCK_METHOD(size_t, granularity, (), (const));
-  MOCK_METHOD(std::vector<dwarfs::detail::file_extent_info>, get_extents,
+  MOCK_METHOD(dwarfs::detail::file_extent_vector, get_extents,
               (handle_type const&, std::error_code&), (const));
   MOCK_METHOD(size_t, pread,
               (handle_type const&, void*, size_t, file_off_t, std::error_code&),
@@ -242,7 +241,7 @@ class fake_mm_ops_adapter : public internal::io_ops {
 
   size_t granularity() const override { return ll_.granularity(); }
 
-  std::vector<dwarfs::detail::file_extent_info>
+  dwarfs::detail::file_extent_vector
   get_extents(std::any const& handle, std::error_code& ec) const override {
     return ll_.get_extents(get_handle(handle), ec);
   }
@@ -1083,7 +1082,7 @@ TEST(read_file_view, get_extents_error) {
       .WillOnce(
           [](fake_mm_ops_lowlevel::handle_type const&, std::error_code& ec) {
             ec = std::make_error_code(std::errc::io_error);
-            return std::vector<dwarfs::detail::file_extent_info>{};
+            return dwarfs::detail::file_extent_vector{};
           });
 
   auto view = create_read_file_view(ops, path);
@@ -1120,7 +1119,7 @@ TEST(mmap_file_view, sparse_file) {
       .WillOnce(
           [](fake_mm_ops_lowlevel::handle_type const&, std::error_code& ec) {
             ec.clear();
-            return std::vector<dwarfs::detail::file_extent_info>{
+            return dwarfs::detail::file_extent_vector{
                 {extent_kind::data, file_range{0, 512_KiB}},
                 {extent_kind::hole, file_range{512_KiB, 256_KiB}},
                 {extent_kind::data, file_range{768_KiB, 256_KiB}},

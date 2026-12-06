@@ -148,7 +148,7 @@ class eager_read_file_view final
  private:
   file_size_t const size_;
   std::filesystem::path const path_;
-  std::vector<detail::file_extent_info> const extents_;
+  detail::file_extent_vector const extents_;
   // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays)
   std::unique_ptr<std::byte[]> const bytes_;
 };

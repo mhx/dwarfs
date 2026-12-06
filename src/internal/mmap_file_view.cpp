@@ -136,7 +136,7 @@ class mmap_file_view final
   mappable_file file_;
   std::optional<readonly_memory_mapping> mapping_;
   std::filesystem::path const path_;
-  std::vector<detail::file_extent_info> const extents_;
+  detail::file_extent_vector const extents_;
   std::once_flag mutable zero_filled_mapping_init_;
   std::unique_ptr<zero_filled_mapping> mutable zero_filled_mapping_;
   io_ops const& ops_;

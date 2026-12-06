@@ -45,7 +45,7 @@ namespace {
 
 using namespace binary_literals;
 
-std::vector<detail::file_extent_info>
+detail::file_extent_vector
 file_extents(io_ops const& ops, std::any const& handle, file_extent_mode mode) {
   if (mode == file_extent_mode::discover) {
     return get_file_extents_noexcept(ops, handle);
@@ -108,7 +108,7 @@ class read_file_view final
  private:
   opened_file handle_;
   std::filesystem::path const path_;
-  std::vector<detail::file_extent_info> const extents_;
+  detail::file_extent_vector const extents_;
 };
 
 class read_file_segment final : public detail::file_segment_impl {

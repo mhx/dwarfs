@@ -42,9 +42,9 @@ struct mock_file_view_options {
 file_view
 make_mock_file_view(std::string data, mock_file_view_options const& opts = {});
 
-file_view make_mock_file_view(std::string data,
-                              std::vector<detail::file_extent_info> extents,
-                              mock_file_view_options const& opts = {});
+file_view
+make_mock_file_view(std::string data, detail::file_extent_vector extents,
+                    mock_file_view_options const& opts = {});
 
 file_view
 make_mock_file_view(std::string data, std::filesystem::path const& path,

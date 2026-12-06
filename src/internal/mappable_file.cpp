@@ -263,7 +263,7 @@ class mappable_file_ final : public mappable_file::impl {
     return size_;
   }
 
-  std::vector<dwarfs::detail::file_extent_info>
+  dwarfs::detail::file_extent_vector
   get_extents(std::error_code* ec) const override {
     if (ec) {
       ec->clear();
@@ -365,7 +365,7 @@ create_empty_mapping(io_ops const& ops, size_t size, memory_access access,
 
 } // namespace
 
-std::vector<dwarfs::detail::file_extent_info>
+dwarfs::detail::file_extent_vector
 mappable_file::get_extents_noexcept() const noexcept {
   std::error_code ec;
   auto extents = impl_->get_extents(&ec);

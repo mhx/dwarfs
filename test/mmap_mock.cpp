@@ -23,10 +23,10 @@
 
 #include <algorithm>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <xxhash.h>
 
@@ -50,12 +50,12 @@ class mmap_mock final : public detail::file_view_impl,
             mock_file_view_options const& opts)
       : mmap_mock(std::move(data), path, {}, opts) {}
 
-  mmap_mock(std::string data, std::vector<detail::file_extent_info> extents,
+  mmap_mock(std::string data, detail::file_extent_vector extents,
             mock_file_view_options const& opts)
       : mmap_mock(std::move(data), "<mock-file>", std::move(extents), opts) {}
 
   mmap_mock(std::string data, std::filesystem::path const& path,
-            std::vector<detail::file_extent_info> extents,
+            detail::file_extent_vector extents,
             mock_file_view_options const& opts)
       : data_{std::move(data)}
       , path_{path}
@@ -121,9 +121,8 @@ class mmap_mock final : public detail::file_view_impl,
   size_t default_segment_size() const override { return 64_KiB; }
 
  private:
-  static bool
-  check_extents(std::vector<detail::file_extent_info> const& extents,
-                file_size_t size) {
+  static bool check_extents(std::span<detail::file_extent_info const> extents,
+                            file_size_t size) {
     file_off_t pos{0};
 
     for (auto const& e : extents) {
@@ -178,9 +177,9 @@ class mmap_mock final : public detail::file_view_impl,
     return true;
   }
 
-  static std::vector<detail::file_extent_info>
+  static detail::file_extent_vector
   extents_from_data(test_file_data const& data) {
-    std::vector<detail::file_extent_info> extents;
+    detail::file_extent_vector extents;
     extents.reserve(data.extents.size());
     for (auto const& e : data.extents) {
       extents.push_back(e.info);
@@ -188,8 +187,8 @@ class mmap_mock final : public detail::file_view_impl,
     return extents;
   }
 
-  static std::vector<detail::file_extent_info>
-  default_extent(std::vector<detail::file_extent_info> ext, file_size_t size) {
+  static detail::file_extent_vector
+  default_extent(detail::file_extent_vector ext, file_size_t size) {
     if (ext.empty() && size > 0) {
       ext.emplace_back(extent_kind::data, file_range{0, size});
     }
@@ -207,7 +206,7 @@ class mmap_mock final : public detail::file_view_impl,
 
   std::variant<std::string, test_file_data> const data_;
   std::filesystem::path const path_;
-  std::vector<detail::file_extent_info> const extents_;
+  detail::file_extent_vector const extents_;
   mock_file_view_options const opts_;
   bool const supports_raw_bytes_{false};
 };
@@ -330,9 +329,9 @@ make_mock_file_view(std::string data, mock_file_view_options const& opts) {
   return file_view{std::make_shared<mmap_mock>(std::move(data), opts)};
 }
 
-file_view make_mock_file_view(std::string data,
-                              std::vector<detail::file_extent_info> extents,
-                              mock_file_view_options const& opts) {
+file_view
+make_mock_file_view(std::string data, detail::file_extent_vector extents,
+                    mock_file_view_options const& opts) {
   return file_view{
       std::make_shared<mmap_mock>(std::move(data), std::move(extents), opts)};
 }

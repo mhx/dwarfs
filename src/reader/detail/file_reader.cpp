@@ -213,8 +213,8 @@ file_reader::read_sequential(std::span<file_range const> ranges,
   return block_range_iterable{std::move(state)};
 }
 
-std::vector<dwarfs::detail::file_extent_info> file_reader::extents() const {
-  std::vector<dwarfs::detail::file_extent_info> extents;
+dwarfs::detail::file_extent_vector file_reader::extents() const {
+  dwarfs::detail::file_extent_vector extents;
 
   auto whence = seek_whence::data;
   file_off_t offset{0};

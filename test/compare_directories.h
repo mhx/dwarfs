@@ -76,8 +76,8 @@ struct entry_diff {
   std::optional<std::filesystem::path> right_link_target{};
 
   // For content diffs
-  std::vector<detail::file_extent_info> left_extents{};
-  std::vector<detail::file_extent_info> right_extents{};
+  detail::file_extent_vector left_extents{};
+  detail::file_extent_vector right_extents{};
   std::vector<mismatched_range> ranges{};
   file_size_t total_compared_bytes{0};
   file_size_t left_data_size{0};

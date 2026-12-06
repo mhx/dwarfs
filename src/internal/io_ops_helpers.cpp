@@ -47,8 +47,7 @@ open_file_handle(io_ops const& ops, std::filesystem::path const& path) {
   return opened_file{ops, std::move(handle)};
 }
 
-std::vector<dwarfs::detail::file_extent_info>
-logical_data_extents(file_size_t size) {
+dwarfs::detail::file_extent_vector logical_data_extents(file_size_t size) {
   if (size > 0) {
     return {{extent_kind::data, file_range{0, size}}};
   }
@@ -56,7 +55,7 @@ logical_data_extents(file_size_t size) {
 }
 
 bool range_is_all_zero(
-    std::vector<dwarfs::detail::file_extent_info> const& extents,
+    std::span<dwarfs::detail::file_extent_info const> extents,
     file_range range) noexcept {
   auto const it =
       std::ranges::upper_bound(extents, range.offset(), {},
@@ -65,12 +64,10 @@ bool range_is_all_zero(
          range.end() <= it->range.end();
 }
 
-std::vector<dwarfs::detail::file_extent_info>
+dwarfs::detail::file_extent_vector
 get_file_extents_noexcept(io_ops const& ops, std::any const& handle) {
-  std::vector<dwarfs::detail::file_extent_info> extents;
-
   std::error_code ec;
-  extents = ops.get_extents(handle, ec);
+  auto extents = ops.get_extents(handle, ec);
 
   if (ec) {
     ec.clear();

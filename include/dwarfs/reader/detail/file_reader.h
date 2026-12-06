@@ -33,7 +33,6 @@
 #include <memory>
 #include <optional>
 #include <span>
-#include <vector>
 
 #include <dwarfs/counting_semaphore.h>
 #include <dwarfs/detail/file_extent_info.h>
@@ -95,7 +94,7 @@ class file_reader {
 
   file_size_t size() const noexcept { return size_; }
 
-  std::vector<dwarfs::detail::file_extent_info> extents() const;
+  dwarfs::detail::file_extent_vector extents() const;
 
   block_range_iterable
   read_sequential(std::span<file_range const> ranges, counting_semaphore& sem,

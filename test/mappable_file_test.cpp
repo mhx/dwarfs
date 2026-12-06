@@ -52,6 +52,7 @@ using namespace dwarfs::binary_literals;
 using namespace dwarfs::internal;
 using namespace dwarfs::test;
 using dwarfs::detail::file_extent_info;
+using dwarfs::detail::file_extent_vector;
 
 namespace {
 
@@ -391,7 +392,7 @@ TEST_F(sparse_file_test, basic) {
   auto mf = mappable_file::create(ops, path);
   EXPECT_EQ(mf.size(), 3 * granularity.value());
 
-  std::vector<file_extent_info> const expected_extents = {
+  file_extent_vector const expected_extents = {
       {extent_kind::data,
        file_range(0, static_cast<file_size_t>(granularity.value()))},
       {extent_kind::hole,
@@ -416,7 +417,7 @@ TEST_F(sparse_file_test, hole_at_start) {
   sfb.punch_hole(0, granularity.value());
   sfb.commit();
 
-  std::vector<file_extent_info> const expected_extents = {
+  file_extent_vector const expected_extents = {
       {extent_kind::hole,
        file_range(0, static_cast<file_size_t>(granularity.value()))},
       {extent_kind::data,
@@ -439,7 +440,7 @@ TEST_F(sparse_file_test, hole_at_end) {
   sfb.punch_hole(granularity.value(), granularity.value());
   sfb.commit();
 
-  std::vector<file_extent_info> const expected_extents = {
+  file_extent_vector const expected_extents = {
       {extent_kind::data,
        file_range(0, static_cast<file_size_t>(granularity.value()))},
       {extent_kind::hole,
@@ -462,7 +463,7 @@ TEST_F(sparse_file_test, hole_only) {
   sfb.punch_hole(0, granularity.value());
   sfb.commit();
 
-  std::vector<file_extent_info> const expected_extents = {
+  file_extent_vector const expected_extents = {
       {extent_kind::hole,
        file_range(0, static_cast<file_size_t>(granularity.value()))},
   };
@@ -490,7 +491,7 @@ TEST_F(sparse_file_test, multiple_holes_and_data_blocks) {
   sfb.punch_hole(3 * granularity.value(), 2 * granularity.value());
   sfb.commit();
 
-  std::vector<file_extent_info> const expected_extents = {
+  file_extent_vector const expected_extents = {
       {extent_kind::data,
        file_range(0, static_cast<file_size_t>(granularity.value()))},
       {extent_kind::hole,
@@ -529,7 +530,7 @@ TEST_F(sparse_file_test, dense_and_empty) {
 
   {
     auto mf = mappable_file::create(ops, path);
-    std::vector<file_extent_info> const expected = {
+    file_extent_vector const expected = {
         {extent_kind::data, file_range{0, 5}},
     };
     EXPECT_EQ(expected, mf.get_extents());
@@ -575,7 +576,7 @@ TEST_F(sparse_file_test, many_extents_with_trailing_hole) {
     sfb.write_data(2 * i * block_size, data);
   }
 
-  std::vector<file_extent_info> expected;
+  file_extent_vector expected;
 
   for (size_t i = 0; i < kNumDataRanges; ++i) {
     auto const offset = 2 * i * block_size;
