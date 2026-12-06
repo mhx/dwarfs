@@ -369,7 +369,7 @@ class fs_section_v2_lazy final : public fs_section::impl {
  private:
   fs_section::impl const& section() const;
 
-  std::mutex mutable mx_;
+  std::once_flag mutable sec_init_flag_;
   std::unique_ptr<fs_section::impl const> mutable sec_;
   std::optional<file_view> mutable mm_;
   section_type const type_;
@@ -444,22 +444,21 @@ fs_section_v2_lazy::fs_section_v2_lazy(file_view const& mm,
 }
 
 fs_section::impl const& fs_section_v2_lazy::section() const {
-  std::lock_guard lock(mx_);
-
-  if (!sec_) {
-    sec_ = std::make_unique<fs_section_v2>(*mm_, offset_, image_end_);
-    mm_.reset();
-    if (sec_->type() != type_) [[unlikely]] {
+  std::call_once(sec_init_flag_, [this] {
+    auto sec = std::make_unique<fs_section_v2>(*mm_, offset_, image_end_);
+    if (sec->type() != type_) [[unlikely]] {
       DWARFS_THROWF(runtime_error,
                     "section type mismatch: expected {} from index, got {}",
-                    get_section_name(type_), get_section_name(sec_->type()));
+                    get_section_name(type_), get_section_name(sec->type()));
     }
-    if (sec_->length() != this->length()) [[unlikely]] {
+    if (sec->length() != this->length()) [[unlikely]] {
       DWARFS_THROWF(runtime_error,
                     "section length mismatch: expected {} from index, got {}",
-                    this->length(), sec_->length());
+                    this->length(), sec->length());
     }
-  }
+    sec_ = std::move(sec);
+    mm_.reset();
+  });
 
   return *sec_;
 }
