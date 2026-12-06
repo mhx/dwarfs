@@ -44,8 +44,8 @@ class zstd_scoped_context {
  public:
   ~zstd_scoped_context();
 
-  zstd_scoped_context(zstd_scoped_context&&) = default;
-  zstd_scoped_context& operator=(zstd_scoped_context&&) = default;
+  zstd_scoped_context(zstd_scoped_context&&) = delete;
+  zstd_scoped_context& operator=(zstd_scoped_context&&) = delete;
 
   ZSTD_CCtx* get() const { return ctx_; }
 
