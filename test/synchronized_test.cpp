@@ -87,6 +87,118 @@ TYPED_TEST(synchronized_scalar_test, release_restores_value_initialized_state) {
   EXPECT_EQ(pointer.load(), nullptr);
 }
 
+template <typename Sync>
+concept can_lock_rvalue = requires(Sync&& s) { std::move(s).lock(); };
+
+template <typename Sync>
+concept can_wlock_rvalue = requires(Sync&& s) { std::move(s).wlock(); };
+
+template <typename Sync>
+concept can_rlock_rvalue = requires(Sync&& s) { std::move(s).rlock(); };
+
+template <typename Ptr>
+concept can_get_rvalue = requires(Ptr&& ptr) { std::move(ptr).get(); };
+
+template <typename Ptr, typename Lock, typename Value>
+constexpr bool safe_locked_ptr =
+    !std::is_constructible_v<Ptr, Lock, Value*> &&
+    !std::is_copy_constructible_v<Ptr> && !std::is_copy_assignable_v<Ptr> &&
+    std::is_nothrow_move_constructible_v<Ptr> &&
+    std::is_nothrow_move_assignable_v<Ptr> && !can_get_rvalue<Ptr> &&
+    !can_get_rvalue<Ptr const>;
+
+TYPED_TEST(synchronized_scalar_test, locked_ptr_safety_constraints) {
+  using sync_type = synchronized<int, TypeParam>;
+
+  static_assert(safe_locked_ptr<typename sync_type::write_locked_ptr,
+                                typename sync_type::write_lock_type, int>);
+  static_assert(safe_locked_ptr<typename sync_type::read_locked_ptr,
+                                typename sync_type::read_lock_type, int const>);
+
+  static_assert(!can_lock_rvalue<sync_type>);
+  static_assert(!can_lock_rvalue<sync_type const>);
+  static_assert(!can_wlock_rvalue<sync_type>);
+  static_assert(!can_rlock_rvalue<sync_type>);
+  static_assert(!can_rlock_rvalue<sync_type const>);
+}
+
+TYPED_TEST(synchronized_scalar_test, moving_locked_ptr_transfers_ownership) {
+  using sync_type = synchronized<int, TypeParam>;
+
+  auto check_moves = [](auto lock) {
+    sync_type first(42), second(7);
+    std::future<int> second_value;
+
+    {
+      auto src = lock(first);
+      auto moved = std::move(src);
+
+      EXPECT_EQ(src.get(), nullptr);
+      EXPECT_EQ(*moved, 42);
+
+      auto dst = lock(second);
+      dst = std::move(moved);
+
+      EXPECT_EQ(moved.get(), nullptr);
+      EXPECT_EQ(*dst, 42);
+
+      // Move assignment must release the lock previously held by dst.
+      second_value =
+          std::async(std::launch::async, [&] { return second.load(); });
+      EXPECT_EQ(second_value.wait_for(2s), std::future_status::ready);
+    }
+
+    EXPECT_EQ(second_value.get(), 7);
+    EXPECT_EQ(first.load(), 42);
+  };
+
+  if constexpr (sync_type::is_shared) {
+    check_moves([](auto& s) { return s.wlock(); });
+    check_moves([](auto& s) { return s.rlock(); });
+  } else {
+    check_moves([](auto& s) { return s.lock(); });
+    check_moves([](auto& s) { return std::as_const(s).lock(); });
+  }
+}
+
+TYPED_TEST(synchronized_scalar_test, locked_ptr_ignores_overloaded_address_of) {
+  struct address_overload {
+    address_overload* operator&() { return nullptr; }
+    address_overload const* operator&() const { return nullptr; }
+    int value{42};
+  };
+
+  using sync_type = synchronized<address_overload, TypeParam>;
+  sync_type s;
+
+  auto check_address = [](auto ptr) {
+    ASSERT_NE(ptr.get(), nullptr);
+    EXPECT_EQ(ptr.get(), std::addressof(*ptr));
+    EXPECT_EQ(ptr->value, 42);
+  };
+
+  if constexpr (sync_type::is_shared) {
+    check_address(s.wlock());
+    check_address(s.rlock());
+  } else {
+    check_address(s.lock());
+    check_address(std::as_const(s).lock());
+  }
+}
+
+#ifndef NDEBUG
+TEST(synchronized_test, moved_from_locked_ptr_cannot_dereference_or_wait) {
+  synchronized<int> s(42);
+  auto src = s.lock();
+  auto dst = std::move(src);
+  std::condition_variable cv;
+
+  EXPECT_DEATH_IF_SUPPORTED(static_cast<void>(*src), "");
+  EXPECT_DEATH_IF_SUPPORTED(src.wait(cv, [] { return true; }), "");
+  EXPECT_EQ(*dst, 42);
+}
+#endif
+
 TEST(synchronized_test, default_constructor_value_initializes_aggregate) {
   struct explicit_member {
     explicit explicit_member() = default;

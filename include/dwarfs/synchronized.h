@@ -28,8 +28,10 @@
 
 #pragma once
 
+#include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <type_traits>
@@ -108,13 +110,32 @@ class synchronized final {
          !std::is_same_v<mutex_type, no_mutex>);
 
    public:
-    locked_ptr(Lock lock, Value* ptr) noexcept
-        : lock_{std::move(lock)}
-        , ptr_{ptr} {}
+    locked_ptr(locked_ptr const&) = delete;
+    locked_ptr& operator=(locked_ptr const&) = delete;
 
-    Value* operator->() const noexcept { return ptr_; }
-    Value& operator*() const noexcept { return *ptr_; }
-    Value* get() const noexcept { return ptr_; }
+    locked_ptr(locked_ptr&& other) noexcept
+        : lock_{std::move(other.lock_)}
+        , ptr_{std::exchange(other.ptr_, nullptr)} {}
+
+    locked_ptr& operator=(locked_ptr&& other) noexcept {
+      if (this != &other) {
+        lock_ = std::move(other.lock_);
+        ptr_ = std::exchange(other.ptr_, nullptr);
+      }
+      return *this;
+    }
+
+    // Access is valid only while this pointer holds the lock and the
+    // synchronized object is alive. A moved-from pointer is empty.
+    Value* operator->() const noexcept {
+      assert(ptr_);
+      return ptr_;
+    }
+
+    Value& operator*() const noexcept { return *operator->(); }
+
+    Value* get() const& noexcept { return ptr_; }
+    Value* get() const&& = delete;
 
     // Waiting temporarily releases the lock and reacquires it before returning.
     // Predicates run with the lock held and can access the value through the
@@ -122,12 +143,14 @@ class synchronized final {
     template <typename CV>
       requires can_wait<CV>
     void wait(CV& cv) {
+      assert(ptr_ && lock_.owns_lock());
       cv.wait(lock_);
     }
 
     template <typename CV, typename Predicate>
       requires can_wait<CV>
     void wait(CV& cv, Predicate&& pred) {
+      assert(ptr_ && lock_.owns_lock());
       cv.wait(lock_, std::forward<Predicate>(pred));
     }
 
@@ -135,6 +158,7 @@ class synchronized final {
       requires can_wait<CV>
     std::cv_status
     wait_for(CV& cv, std::chrono::duration<Rep, Period> const& duration) {
+      assert(ptr_ && lock_.owns_lock());
       return cv.wait_for(lock_, duration);
     }
 
@@ -142,6 +166,7 @@ class synchronized final {
       requires can_wait<CV>
     bool wait_for(CV& cv, std::chrono::duration<Rep, Period> const& duration,
                   Predicate&& pred) {
+      assert(ptr_ && lock_.owns_lock());
       return cv.wait_for(lock_, duration, std::forward<Predicate>(pred));
     }
 
@@ -150,6 +175,7 @@ class synchronized final {
     std::cv_status
     wait_until(CV& cv,
                std::chrono::time_point<Clock, Duration> const& deadline) {
+      assert(ptr_ && lock_.owns_lock());
       return cv.wait_until(lock_, deadline);
     }
 
@@ -159,10 +185,17 @@ class synchronized final {
     bool
     wait_until(CV& cv, std::chrono::time_point<Clock, Duration> const& deadline,
                Predicate&& pred) {
+      assert(ptr_ && lock_.owns_lock());
       return cv.wait_until(lock_, deadline, std::forward<Predicate>(pred));
     }
 
    private:
+    friend class synchronized;
+
+    locked_ptr(Lock lock, Value* ptr) noexcept
+        : lock_{std::move(lock)}
+        , ptr_{ptr} {}
+
     Lock lock_;
     Value* ptr_;
   };
@@ -171,18 +204,24 @@ class synchronized final {
   using write_locked_ptr = locked_ptr<value_type, write_lock_type>;
   using read_locked_ptr = locked_ptr<value_type const, read_lock_type>;
 
-  [[nodiscard]] write_locked_ptr lock()
+  [[nodiscard]] write_locked_ptr lock() &
     requires(!is_shared)
   {
-    return write_locked_ptr(write_lock_type(mx_), &value_);
+    return write_locked_ptr(write_lock_type(mx_), std::addressof(value_));
   }
 
-  [[nodiscard]] read_locked_ptr lock() const
+  [[nodiscard]] read_locked_ptr lock() const&
     requires(!is_shared)
   {
-    return read_locked_ptr(read_lock_type(mx_), &value_);
+    return read_locked_ptr(read_lock_type(mx_), std::addressof(value_));
   }
 
+  read_locked_ptr lock() const&&
+    requires(!is_shared)
+  = delete;
+
+  // Callbacks execute with the lock held. Any returned pointers, views or
+  // other borrowed handles must remain valid after the lock is released.
   template <typename F>
   auto with_lock(F&& f)
     requires(!is_shared)
@@ -199,17 +238,21 @@ class synchronized final {
     return std::forward<F>(f)(value_);
   }
 
-  [[nodiscard]] write_locked_ptr wlock()
+  [[nodiscard]] write_locked_ptr wlock() &
     requires is_shared
   {
-    return write_locked_ptr(write_lock_type(mx_), &value_);
+    return write_locked_ptr(write_lock_type(mx_), std::addressof(value_));
   }
 
-  [[nodiscard]] read_locked_ptr rlock() const
+  [[nodiscard]] read_locked_ptr rlock() const&
     requires is_shared
   {
-    return read_locked_ptr(read_lock_type(mx_), &value_);
+    return read_locked_ptr(read_lock_type(mx_), std::addressof(value_));
   }
+
+  read_locked_ptr rlock() const&&
+    requires is_shared
+  = delete;
 
   template <typename F>
   auto with_wlock(F&& f)
