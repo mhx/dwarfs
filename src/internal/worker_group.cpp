@@ -221,22 +221,20 @@ class worker_group_impl_ final : public worker_group_impl {
   void do_work(worker_context& state, bool is_background) {
     auto th = thread_helper{};
 
+    std::unique_lock lock(mx_);
+
     for (;;) {
-      std::optional<queued_job> job;
+      jobs_available_.wait(lock,
+                           [this] { return !running_ || !jobs_.empty(); });
 
-      {
-        std::unique_lock lock(mx_);
-
-        jobs_available_.wait(lock,
-                             [this] { return !running_ || !jobs_.empty(); });
-
-        if (jobs_.empty()) {
-          break;
-        }
-
-        job.emplace(std::move(jobs_.front()));
-        jobs_.pop();
+      if (jobs_.empty()) {
+        break;
       }
+
+      std::optional<queued_job> job(std::move(jobs_.front()));
+
+      jobs_.pop();
+      lock.unlock();
 
       queue_space_available_.notify_one();
 
@@ -267,14 +265,9 @@ class worker_group_impl_ final : public worker_group_impl {
 
       job.reset();
 
-      bool notify_done = false;
+      lock.lock();
 
-      {
-        std::lock_guard lock(mx_);
-        notify_done = (--pending_ == 0);
-      }
-
-      if (notify_done) {
+      if (--pending_ == 0) {
         all_done_.notify_all();
       }
     }
