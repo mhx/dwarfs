@@ -58,7 +58,9 @@
 #include <dwarfs/string.h>
 #include <dwarfs/util.h>
 
+#include <dwarfs/internal/eager_read_file_view.h>
 #include <dwarfs/internal/io_ops.h>
+#include <dwarfs/internal/io_ops_helpers.h>
 #include <dwarfs/internal/mappable_file.h>
 #include <dwarfs/internal/mmap_file_view.h>
 #include <dwarfs/internal/os_access_generic_data.h>
@@ -207,12 +209,31 @@ fs::path os_access_generic::read_symlink(fs::path const& path) const {
 file_view
 os_access_generic::open_file_opts(fs::path const& path,
                                   open_file_options const& options) const {
-  if (data_->open_mode() == internal::open_file_mode::mmap) {
-    return internal::create_mmap_file_view(data_->mm_ops(), path,
-                                           data_->fv_opts(), options.extents);
+  auto const limit = data_->max_eager_read_size();
+  auto const mode = data_->open_mode();
+  auto file = internal::open_file_handle(data_->mm_ops(), path);
+
+  if (limit > 0 || mode == internal::open_file_mode::mmap) {
+    std::error_code ec;
+    auto const size = file.ops().size(file.get(), ec);
+    if (ec) {
+      throw std::system_error(ec, "failed to determine file size: " +
+                                      path_to_utf8_string_sanitized(path));
+    }
+
+    if (limit > 0 && size >= 0 && size <= limit) {
+      return internal::create_eager_read_file_view(std::move(file), path, size,
+                                                   options.extents);
+    }
+
+    if (mode == internal::open_file_mode::mmap) {
+      return internal::create_mmap_file_view(
+          data_->mm_ops(), path, data_->fv_opts(), options.extents,
+          internal::mappable_file::create(std::move(file), size));
+    }
   }
 
-  return internal::create_read_file_view(data_->mm_ops(), path,
+  return internal::create_read_file_view(std::move(file), path,
                                          options.extents);
 }
 

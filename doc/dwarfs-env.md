@@ -26,6 +26,15 @@ boolean options). The following options are supported:
   kibibytes, mebibytes, or gibibytes, respectively. The default is
   1 TiB on 64-bit systems and 32 MiB on 32-bit systems.
 
+- `max_eager_read_size=`*value*:
+  Files with a logical size of at most this value are eagerly read in
+  full into an owned memory buffer when opened, regardless of `open_mode`
+  or `max_eager_map_size`. Larger files use the configured I/O mode. This
+  avoids creating mappings for small files while still providing direct
+  access to their bytes. The value can be specified in bytes or with a
+  size suffix as above. The default is 64 KiB. A value of 0 disables eager
+  reading. The maximum allowed value is 1 MiB.
+
 - `open_mode=mmap`|`read`:
   Chooses between memory-mapped I/O (`mmap`) and using "standard" read
   calls (`pread`) to access file data. The default is `mmap`, which is

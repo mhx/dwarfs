@@ -34,14 +34,14 @@
 #include <system_error>
 #include <vector>
 
+#include <dwarfs/detail/file_extent_info.h>
 #include <dwarfs/memory_mapping.h>
 #include <dwarfs/types.h>
-
-#include <dwarfs/detail/file_extent_info.h>
 
 namespace dwarfs::internal {
 
 class io_ops;
+class opened_file;
 
 class mappable_file {
  public:
@@ -59,6 +59,8 @@ class mappable_file {
   static mappable_file
   create(io_ops const& ops, std::filesystem::path const& path,
          std::error_code& ec);
+
+  static mappable_file create(opened_file file, file_size_t size);
 
   mappable_file() = default;
 
@@ -134,6 +136,9 @@ class mappable_file {
       : impl_{std::move(impl)} {}
 
  private:
+  static mappable_file
+  create(opened_file&& file, file_size_t size, std::error_code& ec);
+
   std::unique_ptr<impl> impl_;
 };
 

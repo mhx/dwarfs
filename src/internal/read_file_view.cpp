@@ -45,16 +45,6 @@ namespace {
 
 using namespace binary_literals;
 
-std::any open_file(io_ops const& ops, std::filesystem::path const& path) {
-  std::error_code ec;
-  auto hdl = ops.open(path, ec);
-  if (ec) {
-    throw std::system_error(ec, "failed to open file: " +
-                                    path_to_utf8_string_sanitized(path));
-  }
-  return hdl;
-}
-
 std::vector<detail::file_extent_info>
 file_extents(io_ops const& ops, std::any const& handle, file_extent_mode mode) {
   if (mode == file_extent_mode::discover) {
@@ -64,28 +54,18 @@ file_extents(io_ops const& ops, std::any const& handle, file_extent_mode mode) {
   std::error_code ec;
   auto const size = ops.size(handle, ec);
 
-  if (!ec && size > 0) {
-    return {{extent_kind::data, file_range{0, size}}};
-  }
-
-  return {};
+  return logical_data_extents(ec ? 0 : size);
 }
 
 class read_file_view final
     : public detail::file_view_impl,
       public std::enable_shared_from_this<read_file_view> {
  public:
-  read_file_view(io_ops const& ops, std::filesystem::path const& path,
+  read_file_view(opened_file&& file, std::filesystem::path const& path,
                  file_extent_mode extents)
-      : handle_{open_file(ops, path)}
+      : handle_{std::move(file)}
       , path_{path}
-      , extents_{file_extents(ops, handle_, extents)}
-      , ops_{ops} {}
-
-  ~read_file_view() override {
-    std::error_code ec;
-    ops_.close(handle_, ec);
-  }
+      , extents_{file_extents(handle_.ops(), handle_.get(), extents)} {}
 
   file_size_t size() const override {
     return extents_.empty() ? 0 : extents_.back().range.end();
@@ -126,10 +106,9 @@ class read_file_view final
   std::filesystem::path const& path() const override { return path_; }
 
  private:
-  std::any handle_;
+  opened_file handle_;
   std::filesystem::path const path_;
   std::vector<detail::file_extent_info> const extents_;
-  io_ops const& ops_;
 };
 
 class read_file_segment final : public detail::file_segment_impl {
@@ -210,7 +189,7 @@ void read_file_view::copy_bytes(void* dest, file_range range,
     return;
   }
 
-  auto const rv = ops_.pread(handle_, dest, size, offset, ec);
+  auto const rv = handle_.ops().pread(handle_.get(), dest, size, offset, ec);
 
   if (!ec && std::cmp_not_equal(rv, size)) {
     ec = make_error_code(std::errc::io_error);
@@ -222,7 +201,14 @@ void read_file_view::copy_bytes(void* dest, file_range range,
 file_view
 create_read_file_view(io_ops const& ops, std::filesystem::path const& path,
                       file_extent_mode extents) {
-  return file_view(std::make_shared<read_file_view>(ops, path, extents));
+  return create_read_file_view(open_file_handle(ops, path), path, extents);
+}
+
+file_view
+create_read_file_view(opened_file&& file, std::filesystem::path const& path,
+                      file_extent_mode extents) {
+  return file_view(
+      std::make_shared<read_file_view>(std::move(file), path, extents));
 }
 
 } // namespace dwarfs::internal
