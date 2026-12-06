@@ -2005,6 +2005,11 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
     LOG_INFO << "total segmenting CPU time: "
              << time_with_unit(wg_blockify.try_get_cpu_time().value_or(0ns));
+
+    if (wg_fileprep) {
+      LOG_INFO << "total file prep CPU time: "
+               << time_with_unit(wg_fileprep->try_get_cpu_time().value_or(0ns));
+    }
   }
 
   wait_for_background_jobs.reset();
