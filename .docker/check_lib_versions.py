@@ -8,6 +8,7 @@ import subprocess
 
 # List of GitHub repositories in 'author/project' format
 repositories = [
+    "llvm/llvm-project",
     "libarchive/libarchive",
     "xiph/flac",
     "google/benchmark",
