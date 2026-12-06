@@ -23,10 +23,10 @@ LIBFUSE_VERSION=2.9.9                    # 2019-01-04
 LIBFUSE3_VERSION=3.18.3                  # 2026-09-08
 MIMALLOC_VERSION=3.2.8                   # 2026-02-03
 JEMALLOC_VERSION=5.4.0                   # 2026-09-17
-XZ_VERSION=5.8.4                         # 2026-09-09
-LIBDWARF_VERSION=2.3.3                   # 2026-09-24
+XZ_VERSION=5.8.5                         # 2026-12-03
+LIBDWARF_VERSION=2.3.4                   # 2026-12-05
 NLOHMANN_VERSION=3.12.0                  # 2025-04-07
-UTFCPP_VERSION=5.0.0                     # 2026-11-15
+UTFCPP_VERSION=5.0.1                     # 2026-12-05
 RANGE_V3_VERSION=0.12.0                  # 2022-06-21
 PARALLEL_HASHMAP_VERSION=2.1.0           # 2026-11-06
 
