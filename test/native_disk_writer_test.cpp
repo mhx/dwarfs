@@ -183,7 +183,7 @@ class read_barrier {
   }
 
  private:
-  synchronized<size_t> arrived_{0};
+  synchronized<size_t> arrived_;
   std::condition_variable cv_;
 };
 

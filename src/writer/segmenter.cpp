@@ -1349,7 +1349,7 @@ class segmenter_progress : public progress::context {
   }
 
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  dwarfs::synchronized<const_file_handle> current_file{};
+  dwarfs::synchronized<const_file_handle> current_file;
   std::atomic<uint64_t> bytes_processed{0};
   // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 

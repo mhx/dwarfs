@@ -97,7 +97,7 @@ class progress {
       std::variant<std::monostate, const_file_handle, const_inode_handle>;
 
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  dwarfs::synchronized<current_type> current{};
+  dwarfs::synchronized<current_type> current;
   std::atomic<uint64_t> total_bytes_read{0};
   std::atomic<file_size_t> current_size{0};
   std::atomic<file_off_t> current_offset{0};

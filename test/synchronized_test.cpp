@@ -56,6 +56,73 @@ static_assert(!std::is_copy_assignable_v<synchronized<int>>);
 static_assert(!std::is_move_constructible_v<synchronized<int>>);
 static_assert(!std::is_move_assignable_v<synchronized<int>>);
 
+template <typename Mutex>
+class synchronized_scalar_test : public testing::Test {};
+
+using scalar_mutex_types =
+    testing::Types<std::mutex, std::shared_mutex, dwarfs::no_mutex>;
+TYPED_TEST_SUITE(synchronized_scalar_test, scalar_mutex_types);
+
+TYPED_TEST(synchronized_scalar_test, default_constructor_value_initializes) {
+  synchronized<int, TypeParam> number;
+  synchronized<bool, TypeParam> flag;
+  synchronized<int*, TypeParam> pointer;
+
+  EXPECT_EQ(number.load(), 0);
+  EXPECT_FALSE(flag.load());
+  EXPECT_EQ(pointer.load(), nullptr);
+}
+
+TYPED_TEST(synchronized_scalar_test, release_restores_value_initialized_state) {
+  synchronized<int, TypeParam> number(42);
+  synchronized<bool, TypeParam> flag(true);
+  int value = 1;
+  synchronized<int*, TypeParam> pointer(&value);
+
+  EXPECT_EQ(number.release(), 42);
+  EXPECT_EQ(number.load(), 0);
+  EXPECT_TRUE(flag.release());
+  EXPECT_FALSE(flag.load());
+  EXPECT_EQ(pointer.release(), &value);
+  EXPECT_EQ(pointer.load(), nullptr);
+}
+
+TEST(synchronized_test, default_constructor_value_initializes_aggregate) {
+  struct explicit_member {
+    explicit explicit_member() = default;
+    int value{7};
+  };
+
+  struct aggregate {
+    int number;
+    bool flag;
+    explicit_member member;
+  };
+
+  synchronized<aggregate> s;
+
+  auto lk = s.lock();
+  EXPECT_EQ(lk->number, 0);
+  EXPECT_FALSE(lk->flag);
+  EXPECT_EQ(lk->member.value, 7);
+}
+
+TEST(synchronized_test,
+     in_place_constructor_accepts_non_default_constructible) {
+  struct non_default_constructible {
+    explicit non_default_constructible(int n)
+        : value{n} {}
+
+    int value;
+  };
+
+  static_assert(!std::is_default_constructible_v<
+                synchronized<non_default_constructible>>);
+
+  synchronized<non_default_constructible> s(std::in_place, 42);
+  EXPECT_EQ(s.lock()->value, 42);
+}
+
 TEST(synchronized_test, lock_grants_mutable_access) {
   synchronized<widget> s(std::in_place);
 
@@ -119,7 +186,7 @@ TEST(synchronized_test,
 
 TEST(synchronized_test,
      lock_holds_mutex_for_scope_other_thread_blocks_until_released) {
-  synchronized<int> s(0);
+  synchronized<int> s;
 
   std::latch thread_started(1);
   std::atomic<bool> acquired{false};
@@ -152,7 +219,7 @@ TEST(synchronized_test,
 }
 
 TEST(synchronized_test, concurrent_with_lock_increments_are_correct) {
-  synchronized<int> s(0);
+  synchronized<int> s;
 
   constexpr int num_threads = 8;
   constexpr int iters = 50'000;
@@ -184,7 +251,7 @@ TEST(synchronized_test, concurrent_with_lock_increments_are_correct) {
 }
 
 TEST(synchronized_test, store_and_load) {
-  synchronized<int> s(0);
+  synchronized<int> s;
 
   s.store(42);
   EXPECT_EQ(s.load(), 42);
@@ -245,7 +312,7 @@ TEST(synchronized_shared_test, with_wlock_can_mutate_and_returns_by_value) {
 }
 
 TEST(synchronized_shared_test, two_readers_can_acquire_concurrently) {
-  synchronized<int, std::shared_mutex> s(0);
+  synchronized<int, std::shared_mutex> s;
 
   std::promise<void> r1_acquired_p;
   std::promise<void> r2_acquired_p;
@@ -276,7 +343,7 @@ TEST(synchronized_shared_test, two_readers_can_acquire_concurrently) {
 }
 
 TEST(synchronized_shared_test, writer_blocks_reader_until_released) {
-  synchronized<int, std::shared_mutex> s(0);
+  synchronized<int, std::shared_mutex> s;
 
   // hold writer lock in main thread
   auto wlk = std::make_optional(s.wlock());
@@ -300,7 +367,7 @@ TEST(synchronized_shared_test, writer_blocks_reader_until_released) {
 }
 
 TEST(synchronized_shared_test, writer_blocks_writer_until_released) {
-  synchronized<int, std::shared_mutex> s(0);
+  synchronized<int, std::shared_mutex> s;
 
   auto wlk1 = std::make_optional(s.wlock());
 
@@ -321,7 +388,7 @@ TEST(synchronized_shared_test, writer_blocks_writer_until_released) {
 }
 
 TEST(synchronized_shared_test, store_and_load) {
-  synchronized<int, std::shared_mutex> s(0);
+  synchronized<int, std::shared_mutex> s;
 
   s.store(42);
   EXPECT_EQ(s.load(), 42);
@@ -361,7 +428,7 @@ static_assert(
     !can_wait<no_mutex_sync_t::write_locked_ptr, std::condition_variable>);
 
 TEST(synchronized_test, wait_releases_and_reacquires_lock) {
-  synchronized<int> s(0);
+  synchronized<int> s;
   std::condition_variable cv;
   std::thread producer;
 
@@ -382,7 +449,7 @@ TEST(synchronized_test, wait_releases_and_reacquires_lock) {
 }
 
 TEST(synchronized_test, wait_without_predicate) {
-  synchronized<int> s(0);
+  synchronized<int> s;
   std::condition_variable cv;
   std::thread producer;
 
@@ -403,7 +470,7 @@ TEST(synchronized_test, wait_without_predicate) {
 }
 
 TEST(synchronized_test, timed_waits_return_status_and_predicate_result) {
-  synchronized<int> s(0);
+  synchronized<int> s;
   std::condition_variable cv;
   auto lk = s.lock();
   auto deadline = [] { return std::chrono::steady_clock::now() + 10ms; };
@@ -422,7 +489,7 @@ TEST(synchronized_test, timed_waits_return_status_and_predicate_result) {
 }
 
 TEST(synchronized_test, const_locked_ptr_can_wait) {
-  synchronized<int> s(0);
+  synchronized<int> s;
   std::condition_variable cv;
   std::thread producer;
 
@@ -439,7 +506,7 @@ TEST(synchronized_test, const_locked_ptr_can_wait) {
 }
 
 TEST(synchronized_shared_test, read_locked_ptr_wait_allows_writer) {
-  shared_sync_t s(0);
+  shared_sync_t s;
   std::condition_variable_any cv;
   std::thread producer;
 
@@ -457,7 +524,7 @@ TEST(synchronized_shared_test, read_locked_ptr_wait_allows_writer) {
 }
 
 TEST(synchronized_shared_test, write_locked_ptr_wait_allows_writer) {
-  shared_sync_t s(0);
+  shared_sync_t s;
   std::condition_variable_any cv;
   std::thread producer;
 

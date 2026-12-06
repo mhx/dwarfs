@@ -60,7 +60,7 @@ class writer_progress {
 
  private:
   std::unique_ptr<internal::progress> prog_;
-  synchronized<bool> running_{false};
+  synchronized<bool> running_;
   std::condition_variable cond_;
   std::thread thread_;
 };

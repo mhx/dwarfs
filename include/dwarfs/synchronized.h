@@ -232,8 +232,10 @@ class synchronized final {
     return value_;
   }
 
-  value_type release() {
-    value_type value;
+  value_type release()
+    requires std::is_default_constructible_v<value_type>
+  {
+    value_type value = value_type();
     {
       write_lock_type lock(mx_);
       using std::swap;
@@ -254,7 +256,7 @@ class synchronized final {
 
  private:
   mutex_type mutable mx_;
-  value_type value_;
+  value_type value_ = value_type();
 };
 
 } // namespace dwarfs

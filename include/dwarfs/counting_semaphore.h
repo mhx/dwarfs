@@ -50,7 +50,7 @@ class counting_semaphore {
   }
 
  private:
-  synchronized<int64_t> count_{0};
+  synchronized<int64_t> count_;
   std::condition_variable cond_;
 };
 
