@@ -160,6 +160,37 @@ TEST(ordered_preparation_queue_test, move_only_result_and_fragment_context) {
   EXPECT_EQ(*result, 16);
 }
 
+TEST(ordered_preparation_queue_test, move_only_callable_and_result) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+  internal::worker_group workers(lgr, os, "prep", {.num_workers = 1});
+  internal::ordered_preparation_queue<std::unique_ptr<int>> queue(workers, 1);
+
+  queue.submit(
+      [value = std::make_unique<int>(42)] mutable { return std::move(value); });
+  auto result = queue.pop();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(*result, 42);
+}
+
+TEST(ordered_preparation_queue_test, destruction_ignores_unconsumed_exception) {
+  test::test_logger lgr;
+  test::os_access_mock os;
+  internal::worker_group workers(lgr, os, "prep", {.num_workers = 1});
+  std::atomic<bool> completed{false};
+
+  {
+    internal::ordered_preparation_queue<int> queue(workers, 2);
+    queue.submit([]() -> int { throw std::runtime_error("open failed"); });
+    queue.submit([&completed] {
+      completed.store(true);
+      return 42;
+    });
+  }
+
+  EXPECT_TRUE(completed.load());
+}
+
 TEST(ordered_preparation_queue_test, destruction_waits_for_outstanding_jobs) {
   test::test_logger lgr;
   test::os_access_mock os;

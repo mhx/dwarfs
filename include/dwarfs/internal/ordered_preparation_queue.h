@@ -31,66 +31,61 @@
 #include <cstddef>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iterator>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
-#include <dwarfs/internal/move_only_function.h>
-#include <dwarfs/internal/worker_group_fwd.h>
+#include <dwarfs/internal/worker_group.h>
 
 namespace dwarfs::internal {
 
-class ordered_preparation_queue_base {
- public:
-  ordered_preparation_queue_base(worker_group& workers, size_t capacity);
-  ~ordered_preparation_queue_base();
-
-  ordered_preparation_queue_base(ordered_preparation_queue_base const&) =
-      delete;
-  ordered_preparation_queue_base&
-  operator=(ordered_preparation_queue_base const&) = delete;
-
-  bool empty() const noexcept;
-  bool full() const noexcept;
-  size_t size() const noexcept;
-  size_t capacity() const noexcept;
-
- protected:
-  void submit_job(move_only_function<void()> job);
-  void pop_job();
-
- private:
-  class impl;
-  std::unique_ptr<impl> impl_;
-};
-
 template <typename T>
-class ordered_preparation_queue final : public ordered_preparation_queue_base {
+class ordered_preparation_queue final {
   static_assert(!std::is_void_v<T>);
 
  public:
-  using task_type = move_only_function<T()>;
-
   ordered_preparation_queue(worker_group& workers, size_t capacity)
-      : ordered_preparation_queue_base(workers, capacity) {}
+      : workers_{workers}
+      , capacity_{capacity} {
+    if (capacity == 0) {
+      throw std::invalid_argument("ordered preparation queue capacity is zero");
+    }
+  }
 
-  void submit(task_type task) {
+  ~ordered_preparation_queue() {
+    // Futures from packaged tasks do not wait on destruction.
+    for (auto& future : jobs_) {
+      future.wait();
+    }
+  }
+
+  ordered_preparation_queue(ordered_preparation_queue const&) = delete;
+  ordered_preparation_queue&
+  operator=(ordered_preparation_queue const&) = delete;
+
+  bool empty() const noexcept { return jobs_.empty(); }
+  bool full() const noexcept { return jobs_.size() == capacity_; }
+  size_t size() const noexcept { return jobs_.size(); }
+  size_t capacity() const noexcept { return capacity_; }
+
+  template <typename F>
+  void submit(F&& fn) {
     if (full()) {
       throw std::logic_error("ordered preparation queue is full");
     }
 
-    auto result = std::make_shared<slot>();
-    results_.push_back(result);
+    std::packaged_task<T()> task(std::forward<F>(fn));
+    jobs_.push_back(task.get_future());
 
     try {
-      submit_job([result, task = std::move(task)]() mutable {
-        result->value.emplace(task());
-      });
+      if (!workers_.add_job(std::move(task))) {
+        throw std::runtime_error("file preparation worker group stopped");
+      }
     } catch (...) {
-      results_.pop_back();
+      jobs_.pop_back();
       throw;
     }
   }
@@ -100,19 +95,15 @@ class ordered_preparation_queue final : public ordered_preparation_queue_base {
       throw std::logic_error("ordered preparation queue is empty");
     }
 
-    auto result = std::move(results_.front());
-    results_.pop_front();
-    pop_job();
-
-    return std::move(*result->value);
+    auto future = std::move(jobs_.front());
+    jobs_.pop_front();
+    return future.get();
   }
 
  private:
-  struct slot {
-    std::optional<T> value;
-  };
-
-  std::deque<std::shared_ptr<slot>> results_;
+  worker_group& workers_;
+  size_t const capacity_;
+  std::deque<std::future<T>> jobs_;
 };
 
 template <typename Range, typename Prepare>
