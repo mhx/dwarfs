@@ -963,6 +963,72 @@ TEST_F(entry_test, inode_number_order) {
   }
 }
 
+TEST_F(entry_test, append_inode_chunks) {
+  auto tree = entry_storage{};
+  constexpr file_size_t large_hole = INT64_C(1) << 40;
+
+  auto empty = tree.create_inode();
+  auto data = tree.create_inode();
+  auto sparse = tree.create_inode();
+  auto inconsistent = tree.create_inode();
+
+  writer::inode_fragments frags;
+  frags.emplace_back(writer::fragment_category(0), 10);
+  frags.emplace_back(writer::fragment_category(1), 0);
+  tree.set_inode_fragments(data.id(), frags);
+  data.fragments_view()[0].add_chunk(1, 20, 4);
+  data.fragments_view()[0].add_chunk(2, 30, 6);
+
+  frags.clear();
+  frags.emplace_back(writer::fragment_category(0), large_hole);
+  frags.emplace_back(writer::fragment_category(1), 7);
+  tree.set_inode_fragments(sparse.id(), frags);
+  tree.set_inode_fragments(inconsistent.id(), frags);
+  sparse.fragments_view()[0].add_hole(large_hole);
+  sparse.fragments_view()[1].add_chunk(3, 40, 7);
+  inconsistent.fragments_view()[0].add_hole(large_hole);
+  inconsistent.fragments_view()[1].add_chunk(3, 40, 6);
+
+  // Exercise both the synchronized and frozen storage implementations.
+  for (bool frozen : {false, true}) {
+    SCOPED_TRACE(frozen);
+
+    if (frozen) {
+      tree.freeze_inodes();
+    }
+
+    thrift::metadata::metadata::chunks_member_type chunks;
+    std::optional<wi::inode_hole_mapper> hole_mapper;
+    EXPECT_TRUE(empty.append_chunks_to(chunks, hole_mapper));
+    EXPECT_TRUE(chunks.empty());
+
+    ASSERT_TRUE(data.append_chunks_to(chunks, hole_mapper));
+    ASSERT_EQ(2, chunks.size());
+    EXPECT_EQ(1, chunks[0].block().value());
+    EXPECT_EQ(20, chunks[0].offset().value());
+    EXPECT_EQ(4, chunks[0].size().value());
+    EXPECT_EQ(2, chunks[1].block().value());
+    EXPECT_EQ(30, chunks[1].offset().value());
+    EXPECT_EQ(6, chunks[1].size().value());
+
+    hole_mapper.emplace(4, 4096, 4096);
+
+    EXPECT_FALSE(inconsistent.append_chunks_to(chunks, hole_mapper));
+    EXPECT_EQ(2, chunks.size());
+    EXPECT_FALSE(hole_mapper->has_holes());
+    EXPECT_TRUE(hole_mapper->large_hole_sizes().empty());
+
+    ASSERT_TRUE(sparse.append_chunks_to(chunks, hole_mapper));
+    ASSERT_EQ(4, chunks.size());
+    EXPECT_TRUE(hole_mapper->is_hole(chunks[2]));
+    EXPECT_THAT(hole_mapper->large_hole_sizes(),
+                ::testing::ElementsAre(large_hole));
+    EXPECT_EQ(3, chunks[3].block().value());
+    EXPECT_EQ(40, chunks[3].offset().value());
+    EXPECT_EQ(7, chunks[3].size().value());
+  }
+}
+
 TEST_F(entry_test, storage_file_hash_size_must_be_consistent) {
   auto tree = entry_storage{};
 

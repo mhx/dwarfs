@@ -21,8 +21,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-#include <numeric>
-
 #include <dwarfs/writer/internal/entry_storage.h>
 #include <dwarfs/writer/internal/single_inode_fragment_view.h>
 
@@ -48,23 +46,6 @@ void single_inode_fragment_view::add_chunk(size_t block, size_t offset,
 
 void single_inode_fragment_view::add_hole(file_size_t size) {
   storage_->inode_fragment_add_hole_chunk(id_, index_, size);
-}
-
-bool single_inode_fragment_view::chunks_are_consistent() const {
-  // TODO: probably move this into entry_storage?
-
-  auto const frag_size = size();
-  auto const chks = chunks();
-
-  if (frag_size > 0 && chks.empty()) {
-    return false;
-  }
-
-  auto const total_chunks_len =
-      std::accumulate(chks.begin(), chks.end(), file_size_t{0},
-                      [](auto acc, auto const& c) { return acc + c.size(); });
-
-  return total_chunks_len == frag_size;
 }
 
 } // namespace dwarfs::writer::internal

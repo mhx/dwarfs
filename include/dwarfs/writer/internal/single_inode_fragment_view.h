@@ -47,8 +47,6 @@ class single_inode_fragment_view {
 
   void add_hole(file_size_t size);
 
-  [[nodiscard]] bool chunks_are_consistent() const;
-
  private:
   entry_storage* storage_{nullptr};
   inode_id id_;

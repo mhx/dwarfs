@@ -1444,6 +1444,45 @@ class packed_inode_data {
     return fragment_chunks_.at(offset + index);
   }
 
+  bool append_chunks_to(inode_id id,
+                        thrift::metadata::metadata::chunks_member_type& vec,
+                        std::optional<inode_hole_mapper>& hole_mapper) const {
+    auto const [begin, count] = fragment_info_.at(id.index());
+    auto const end = begin + count;
+
+    // Validate all fragments before modifying either vec or hole_mapper.
+    for (auto i = begin; i < end; ++i) {
+      auto const& chunks = fragment_chunks_.at(i);
+      std::uint64_t total_size = 0;
+
+      for (std::size_t j = 0; j < chunks.size(); ++j) {
+        total_size += chunks.get_field<kChunkSizeField>(j);
+      }
+
+      if (total_size != fragment_data_.get_field<kFragmentSizeField>(i)) {
+        return false;
+      }
+    }
+
+    for (auto i = begin; i < end; ++i) {
+      for (auto const& [block, offset, size, kind] : fragment_chunks_.at(i)) {
+        if (kind == chunk_kind::hole) {
+          DWARFS_CHECK(hole_mapper.has_value(),
+                       "inode has hole chunk but there's no hole mapper");
+          hole_mapper->map_hole(vec.emplace_back(), size);
+        } else {
+          thrift::metadata::chunk chk;
+          chk.block() = block;
+          chk.offset() = offset;
+          chk.size() = size;
+          vec.push_back(chk);
+        }
+      }
+    }
+
+    return true;
+  }
+
   void set_similarity(inode_id id,
                       std::span<inode_similarity_hash_data const> data) {
     auto info = similarity_info_.at(id.index());
@@ -2953,6 +2992,13 @@ class inode_storage_ final : public entry_storage::inode_impl {
     return inodes_.get_fragment_packed_chunks(id, index);
   }
 
+  bool append_inode_chunks_to(
+      inode_id id, thrift::metadata::metadata::chunks_member_type& vec,
+      std::optional<inode_hole_mapper>& hole_mapper) const override {
+    TRACE_CALL;
+    return inodes_.append_chunks_to(id, vec, hole_mapper);
+  }
+
   void set_inode_similarity(
       inode_id id, std::span<inode_similarity_hash_data const> data) override {
     TRACE_CALL;
@@ -3742,6 +3788,12 @@ class synchronized_inode_storage_ final : public entry_storage::inode_impl {
   get_inode_fragment_packed_chunks(inode_id id,
                                    std::size_t index) const override {
     return impl_.lock()->get_inode_fragment_packed_chunks(id, index);
+  }
+
+  bool append_inode_chunks_to(
+      inode_id id, thrift::metadata::metadata::chunks_member_type& vec,
+      std::optional<inode_hole_mapper>& hole_mapper) const override {
+    return impl_.lock()->append_inode_chunks_to(id, vec, hole_mapper);
   }
 
   void set_inode_similarity(

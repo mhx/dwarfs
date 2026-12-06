@@ -35,37 +35,6 @@ namespace dwarfs::writer::internal {
 
 namespace {
 
-// TODO: maybe move this into entry_storage?
-bool append_chunks_to_impl(entry_storage& storage, inode_id id,
-                           thrift::metadata::metadata::chunks_member_type& vec,
-                           std::optional<inode_hole_mapper>& hole_mapper) {
-  auto fragments = inode_fragments_view(storage, id);
-
-  for (auto const& frag : fragments) {
-    if (!frag.chunks_are_consistent()) {
-      return false;
-    }
-  }
-
-  for (auto const& frag : fragments) {
-    for (auto const& src : frag.chunks()) {
-      auto&& chk = vec.emplace_back();
-      if (src.is_hole()) {
-        DWARFS_CHECK(hole_mapper.has_value(),
-                     "inode has hole chunk but there's no hole mapper");
-        auto& hm = hole_mapper.value();
-        hm.map_hole(chk, src.size());
-      } else {
-        chk.block() = src.block();
-        chk.offset() = src.offset();
-        chk.size() = src.size();
-      }
-    }
-  }
-
-  return true;
-}
-
 void dump_impl(entry_storage& storage, inode_id self_id, std::ostream& os,
                inode_options const& options) {
   auto catlabel =
@@ -243,7 +212,7 @@ template <detail::mutability Mut>
 bool basic_inode_handle<Mut>::append_chunks_to(
     thrift::metadata::metadata::chunks_member_type& vec,
     std::optional<inode_hole_mapper>& hole_mapper) const {
-  return append_chunks_to_impl(*storage_, self_id_, vec, hole_mapper);
+  return storage_->append_inode_chunks_to(self_id_, vec, hole_mapper);
 }
 
 template <detail::mutability Mut>

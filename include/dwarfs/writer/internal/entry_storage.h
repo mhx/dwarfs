@@ -350,6 +350,13 @@ class entry_storage {
     return inode_impl_->get_inode_fragment_packed_chunks(id, index);
   }
 
+  bool
+  append_inode_chunks_to(inode_id id,
+                         thrift::metadata::metadata::chunks_member_type& vec,
+                         std::optional<inode_hole_mapper>& hole_mapper) const {
+    return inode_impl_->append_inode_chunks_to(id, vec, hole_mapper);
+  }
+
   void set_inode_similarity(inode_id id,
                             std::span<inode_similarity_hash_data const> data) {
     inode_impl_->set_inode_similarity(id, data);
@@ -525,6 +532,10 @@ class entry_storage {
     get_inode_fragment_size(inode_id id, std::size_t index) const = 0;
     virtual packed_chunk_vector const&
     get_inode_fragment_packed_chunks(inode_id id, std::size_t index) const = 0;
+
+    virtual bool append_inode_chunks_to(
+        inode_id id, thrift::metadata::metadata::chunks_member_type& vec,
+        std::optional<inode_hole_mapper>& hole_mapper) const = 0;
 
     virtual void
     set_inode_similarity(inode_id id,
