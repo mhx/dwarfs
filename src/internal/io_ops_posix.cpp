@@ -26,6 +26,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <algorithm>
 #include <cerrno>
 
 #include <fcntl.h>
@@ -70,55 +71,59 @@ int posix_advice(io_advice adv) {
 
 #if defined(SEEK_HOLE) && defined(SEEK_DATA)
 
-std::vector<file_extent_info> get_file_extents(int fd, std::error_code& ec) {
+std::vector<file_extent_info>
+get_file_extents(int fd, off_t size, std::error_code& ec) {
   std::vector<file_extent_info> extents;
-
-  int whence = SEEK_DATA;
   off_t offset = 0;
 
-  for (;;) {
-    off_t rv = ::lseek(fd, offset, whence);
+  while (offset < size) {
+    auto hole = ::lseek(fd, offset, SEEK_HOLE);
 
-    if (rv < 0) {
+    if (hole < offset || (hole == offset && offset != 0)) {
+      ec.assign(hole < 0 ? errno : EIO, std::generic_category());
+      extents.clear();
+      break;
+    }
+
+    hole = std::min(hole, size);
+
+    if (hole > offset) {
+      extents.emplace_back(extent_kind::data,
+                           file_range{offset, hole - offset});
+    }
+
+    if (hole == size) {
+      break;
+    }
+
+    auto data = ::lseek(fd, hole, SEEK_DATA);
+
+    if (data < 0) {
       if (errno != ENXIO) {
         ec.assign(errno, std::generic_category());
         extents.clear();
-        return extents;
+        break;
       }
+
+      // There is no more data. Check EOF before treating the remainder
+      // as a hole, since the file may have been truncated since opening.
+      data = ::lseek(fd, 0, SEEK_END);
+
+      if (data < size) {
+        ec.assign(data < 0 ? errno : EIO, std::generic_category());
+        extents.clear();
+        break;
+      }
+    }
+
+    if (data <= hole) {
+      ec.assign(EIO, std::generic_category());
+      extents.clear();
       break;
     }
 
-    extent_kind kind;
-
-    switch (whence) {
-    case SEEK_DATA:
-      kind = extent_kind::hole;
-      whence = SEEK_HOLE;
-      break;
-    case SEEK_HOLE:
-      kind = extent_kind::data;
-      whence = SEEK_DATA;
-      break;
-    default:
-      DWARFS_PANIC("invalid whence");
-    }
-
-    if (rv > offset) {
-      extents.emplace_back(kind, file_range{offset, rv - offset});
-      offset = rv;
-    }
-  }
-
-  off_t rv = ::lseek(fd, 0, SEEK_END);
-
-  if (rv < 0) {
-    ec.assign(errno, std::generic_category());
-    extents.clear();
-    return extents;
-  }
-
-  if (rv > offset) {
-    extents.emplace_back(extent_kind::hole, file_range{offset, rv - offset});
+    offset = std::min(data, size);
+    extents.emplace_back(extent_kind::hole, file_range{hole, offset - hole});
   }
 
   return extents;
@@ -127,7 +132,7 @@ std::vector<file_extent_info> get_file_extents(int fd, std::error_code& ec) {
 #else
 
 std::vector<file_extent_info>
-get_file_extents(int /*fd*/, std::error_code& ec) {
+get_file_extents(int /*fd*/, off_t /*size*/, std::error_code& ec) {
   ec = make_error_code(std::errc::not_supported);
   return {};
 }
@@ -138,7 +143,7 @@ class io_ops_posix : public io_ops {
  public:
   struct posix_handle {
     int fd;
-    uint64_t size;
+    off_t size;
   };
 
   std::any
@@ -181,7 +186,7 @@ class io_ops_posix : public io_ops {
       return {};
     }
 
-    return posix_handle{fd, static_cast<uint64_t>(size)};
+    return posix_handle{fd, size};
   }
 
   void close(std::any const& handle, std::error_code& ec) const override {
@@ -207,7 +212,7 @@ class io_ops_posix : public io_ops {
   std::vector<file_extent_info>
   get_extents(std::any const& handle, std::error_code& ec) const override {
     if (auto const* h = get_handle(handle, ec)) {
-      return get_file_extents(h->fd, ec);
+      return get_file_extents(h->fd, h->size, ec);
     }
 
     return {};

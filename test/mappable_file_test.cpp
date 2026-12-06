@@ -516,6 +516,86 @@ TEST_F(sparse_file_test, multiple_holes_and_data_blocks) {
   EXPECT_EQ(expected_extents, actual_extents);
 }
 
+TEST_F(sparse_file_test, dense_and_empty) {
+  auto const& ops = internal::get_native_memory_mapping_ops();
+  auto const path = td->path() / "dense.bin";
+
+  {
+    std::ofstream os(path, std::ios::binary);
+    ASSERT_TRUE(os.good());
+    os << "dense";
+    ASSERT_TRUE(os.good());
+  }
+
+  {
+    auto mf = mappable_file::create(ops, path);
+    std::vector<file_extent_info> const expected = {
+        {extent_kind::data, file_range{0, 5}},
+    };
+    EXPECT_EQ(expected, mf.get_extents());
+  }
+
+  std::filesystem::resize_file(path, 0);
+  auto mf = mappable_file::create(ops, path);
+  EXPECT_TRUE(mf.get_extents().empty());
+}
+
+#ifndef _WIN32
+TEST_F(sparse_file_test, truncated_after_open) {
+  auto const& ops = internal::get_native_memory_mapping_ops();
+  auto const path = td->path() / "dense.bin";
+
+  {
+    std::ofstream os(path, std::ios::binary);
+    ASSERT_TRUE(os.good());
+    os << "dense";
+    ASSERT_TRUE(os.good());
+  }
+
+  auto mf = mappable_file::create(ops, path);
+  std::filesystem::resize_file(path, 1);
+
+  std::error_code ec;
+  EXPECT_TRUE(mf.get_extents(ec).empty());
+  EXPECT_TRUE(ec);
+}
+#endif
+
+TEST_F(sparse_file_test, many_extents_with_trailing_hole) {
+  // More than one batch of allocated ranges on Windows.
+  constexpr size_t kNumDataRanges{260};
+  auto const block_size = granularity.value();
+  auto path = td->path() / "sparse.bin";
+  auto sfb = sparse_file_builder::create(path);
+  sfb.truncate(2 * kNumDataRanges * block_size);
+
+  auto const data = create_random_string(block_size, rng);
+
+  for (size_t i = 0; i < kNumDataRanges; ++i) {
+    sfb.write_data(2 * i * block_size, data);
+  }
+
+  std::vector<file_extent_info> expected;
+
+  for (size_t i = 0; i < kNumDataRanges; ++i) {
+    auto const offset = 2 * i * block_size;
+    sfb.punch_hole(offset + block_size, block_size);
+    expected.emplace_back(
+        extent_kind::data,
+        file_range{static_cast<file_off_t>(offset), block_size});
+    expected.emplace_back(
+        extent_kind::hole,
+        file_range{static_cast<file_off_t>(offset + block_size), block_size});
+  }
+
+  sfb.commit();
+
+  auto const& ops = internal::get_native_memory_mapping_ops();
+  auto mf = mappable_file::create(ops, path);
+
+  EXPECT_EQ(expected, mf.get_extents());
+}
+
 TEST(extent_kind_test, ostream_operator) {
   std::ostringstream oss;
   oss << extent_kind::data << " and " << extent_kind::hole << " and "
