@@ -26,15 +26,15 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <algorithm>
 #include <bit>
-#include <cassert>
+#include <cstring>
 #include <mutex>
 
 #include <utility>
 
 #include <dwarfs/binary_literals.h>
 
+#include <dwarfs/internal/io_ops_helpers.h>
 #include <dwarfs/internal/mappable_file.h>
 #include <dwarfs/internal/mmap_file_view.h>
 
@@ -63,20 +63,14 @@ class zero_filled_mapping {
   std::shared_ptr<readonly_memory_mapping const> mapping_;
 };
 
-std::vector<detail::file_extent_info> logical_data_extents(file_size_t size) {
-  if (size > 0) {
-    return {{extent_kind::data, file_range{0, size}}};
-  }
-  return {};
-}
-
 class mmap_file_view final
     : public detail::file_view_impl,
       public std::enable_shared_from_this<mmap_file_view> {
  public:
   mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
-                 mmap_file_view_options const& opts, file_extent_mode extents)
-      : file_{mappable_file::create(ops, path)}
+                 mmap_file_view_options const& opts, file_extent_mode extents,
+                 mappable_file&& file)
+      : file_{std::move(file)}
       , path_{path}
       , extents_{extents == file_extent_mode::discover
                      ? file_.get_extents_noexcept()
@@ -137,7 +131,6 @@ class mmap_file_view final
   readonly_memory_mapping const& mapping() const { return mapping_.value(); }
 
  private:
-  bool range_is_all_zero(file_range range) const noexcept;
   file_segment make_zero_filled_segment(file_range range) const;
 
   mappable_file file_;
@@ -243,29 +236,6 @@ class mmap_zero_file_segment final : public detail::file_segment_impl {
   file_range const range_;
 };
 
-bool mmap_file_view::range_is_all_zero(file_range range) const noexcept {
-  auto const offset = range.offset();
-  auto const size = range.size();
-  auto const end = offset + size;
-
-  assert(!extents_.empty());
-  assert(offset >= 0);
-  assert(size > 0);
-  assert(end <= file_.size());
-
-  // first, find the extent that contains the offset
-  auto const it =
-      // NOLINTNEXTLINE(modernize-use-ranges)
-      std::lower_bound(extents_.begin(), extents_.end(), offset,
-                       [](detail::file_extent_info const& ei, file_off_t off) {
-                         return ei.range.end() <= off;
-                       });
-
-  // check if the extent contains the entire range and is a hole
-  return it != extents_.end() && it->kind == extent_kind::hole &&
-         std::cmp_less_equal(end, it->range.end());
-}
-
 file_segment mmap_file_view::make_zero_filled_segment(file_range range) const {
   std::call_once(zero_filled_mapping_init_, [this] {
     zero_filled_mapping_ = std::make_unique<zero_filled_mapping>();
@@ -284,7 +254,7 @@ file_segment mmap_file_view::segment_at(file_range range) const {
     return {};
   }
 
-  if (range_is_all_zero(range)) {
+  if (range_is_all_zero(extents_, range)) {
     return make_zero_filled_segment(range);
   }
 
@@ -332,7 +302,16 @@ file_view
 create_mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
                       mmap_file_view_options const& opts,
                       file_extent_mode extents) {
-  return file_view(std::make_shared<mmap_file_view>(ops, path, opts, extents));
+  return create_mmap_file_view(ops, path, opts, extents,
+                               mappable_file::create(ops, path));
+}
+
+file_view
+create_mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
+                      mmap_file_view_options const& opts,
+                      file_extent_mode extents, mappable_file&& file) {
+  return file_view(std::make_shared<mmap_file_view>(ops, path, opts, extents,
+                                                    std::move(file)));
 }
 
 file_view

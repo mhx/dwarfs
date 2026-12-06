@@ -365,12 +365,46 @@ TEST_F(io_ops_test, pread_bad_ptr) {
   EXPECT_NO_ERROR(ec);
 }
 
+#ifdef _WIN32
+TEST_F(io_ops_test, mapping_requires_preparation) {
+  auto const p = td->path() / "file.dat";
+  write_file(p, "Hello, World!");
+
+  std::error_code ec;
+  auto h = ops.open(p, ec);
+  ASSERT_NO_ERROR(ec);
+
+  EXPECT_EQ(ops.map(h, 0, 13, ec), nullptr);
+  EXPECT_EQ(ec, std::errc::bad_file_descriptor);
+
+  ops.prepare_mapping(h, ec);
+  ASSERT_NO_ERROR(ec);
+
+  // Repeated preparation should be a no-op
+  ops.prepare_mapping(h, ec);
+  ASSERT_NO_ERROR(ec);
+
+  auto const m = ops.map(h, 0, 13, ec);
+  ASSERT_NO_ERROR(ec);
+  ASSERT_NE(m, nullptr);
+  EXPECT_EQ(std::string_view(static_cast<char const*>(m), 13), "Hello, World!");
+
+  ops.unmap(m, 13, ec);
+  EXPECT_NO_ERROR(ec);
+  ops.close(h, ec);
+  EXPECT_NO_ERROR(ec);
+}
+#endif
+
 TEST_F(io_ops_test, map_readonly) {
   auto const p = td->path() / "file.dat";
   write_file(p, "Hello, World!");
 
   std::error_code ec;
   auto h = ops.open(p, ec);
+  ASSERT_NO_ERROR(ec);
+
+  ops.prepare_mapping(h, ec);
   ASSERT_NO_ERROR(ec);
 
   auto const gran = ops.granularity();
@@ -398,6 +432,9 @@ TEST_F(io_ops_test, map_errors) {
   std::error_code ec;
   auto h = ops.open(p, ec);
   EXPECT_NO_ERROR(ec);
+
+  ops.prepare_mapping(h, ec);
+  ASSERT_NO_ERROR(ec);
 
 #ifndef __FreeBSD__
   // TODO: not totally sure what FreeBSD is doing here...
@@ -440,6 +477,9 @@ TEST_F(io_ops_test, lock_mapping) {
 
   std::error_code ec;
   auto h = ops.open(p, ec);
+  ASSERT_NO_ERROR(ec);
+
+  ops.prepare_mapping(h, ec);
   ASSERT_NO_ERROR(ec);
 
   void* const m = ops.map(h, 0, 13, ec);

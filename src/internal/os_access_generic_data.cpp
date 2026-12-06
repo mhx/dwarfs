@@ -28,10 +28,13 @@
 
 #include <fmt/format.h>
 
+#include <stdexcept>
+
 #include <dwarfs/binary_literals.h>
 #include <dwarfs/platform.h>
 #include <dwarfs/util.h>
 
+#include <dwarfs/internal/eager_read_file_view.h>
 #include <dwarfs/internal/option_parser.h>
 #include <dwarfs/internal/os_access_generic_data.h>
 
@@ -43,6 +46,7 @@ namespace {
 
 constexpr auto kIolayerOptsVar = "DWARFS_IOLAYER_OPTS";
 constexpr auto kMaxEagerMapSizeOpt = "max_eager_map_size";
+constexpr auto kMaxEagerReadSizeOpt = "max_eager_read_size";
 constexpr auto kOpenModeOpt = "open_mode";
 
 } // namespace
@@ -67,6 +71,20 @@ os_access_generic_data::os_access_generic_data(std::ostream& err,
                              kIolayerOptsVar, kMaxEagerMapSizeOpt,
                              exception_str(e));
         }
+      }
+    }
+
+    if (auto const max_eager = parser.get(kMaxEagerReadSizeOpt)) {
+      try {
+        auto const size = parse_size_with_unit(std::string{*max_eager});
+        if (size < 0 || size > kMaxEagerReadSize) {
+          throw std::out_of_range("expected a size between 0 and 1 MiB");
+        }
+        max_eager_read_size_ = size;
+      } catch (std::exception const& e) {
+        err << fmt::format("warning: ignoring invalid {} option '{}': {}\n",
+                           kIolayerOptsVar, kMaxEagerReadSizeOpt,
+                           exception_str(e));
       }
     }
 

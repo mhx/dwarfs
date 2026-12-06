@@ -36,10 +36,15 @@
 namespace dwarfs::internal {
 
 class io_ops;
+class opened_file;
 
 file_view
 create_read_file_view(internal::io_ops const& ops,
                       std::filesystem::path const& path,
                       file_extent_mode extents = file_extent_mode::discover);
+
+file_view
+create_read_file_view(opened_file&& file, std::filesystem::path const& path,
+                      file_extent_mode extents);
 
 } // namespace dwarfs::internal

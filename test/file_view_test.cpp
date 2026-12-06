@@ -29,6 +29,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <dwarfs/binary_literals.h>
 #include <dwarfs/file_segments_iterable.h>
 #include <limits>
@@ -36,7 +37,9 @@
 #include <dwarfs/file_util.h>
 #include <dwarfs/file_view.h>
 
+#include <dwarfs/internal/eager_read_file_view.h>
 #include <dwarfs/internal/io_ops.h>
+#include <dwarfs/internal/io_ops_helpers.h>
 #include <dwarfs/internal/mappable_file.h>
 #include <dwarfs/internal/mmap_file_view.h>
 #include <dwarfs/internal/read_file_view.h>
@@ -177,6 +180,8 @@ class mm_ops_lowlevel_mock {
   MOCK_METHOD(void*, virtual_alloc,
               (size_t, internal::memory_access, std::error_code&), (const));
   MOCK_METHOD(void, virtual_free, (void*, size_t, std::error_code&), (const));
+  MOCK_METHOD(void, prepare_mapping, (handle_type const&, std::error_code&),
+              (const));
   MOCK_METHOD(void*, map,
               (handle_type const&, file_off_t, size_t, std::error_code&),
               (const));
@@ -205,6 +210,9 @@ class mm_ops_lowlevel_mock {
         .WillByDefault(Invoke(fake, &fake_mm_ops_lowlevel::virtual_alloc));
     ON_CALL(*this, virtual_free)
         .WillByDefault(Invoke(fake, &fake_mm_ops_lowlevel::virtual_free));
+    ON_CALL(*this, prepare_mapping)
+        .WillByDefault(
+            [](handle_type const&, std::error_code& ec) { ec.clear(); });
     ON_CALL(*this, map).WillByDefault(Invoke(fake, &fake_mm_ops_lowlevel::map));
     ON_CALL(*this, unmap)
         .WillByDefault(Invoke(fake, &fake_mm_ops_lowlevel::unmap));
@@ -252,6 +260,10 @@ class fake_mm_ops_adapter : public internal::io_ops {
   void
   virtual_free(void* addr, size_t size, std::error_code& ec) const override {
     ll_.virtual_free(addr, size, ec);
+  }
+
+  void prepare_mapping(std::any& handle, std::error_code& ec) const override {
+    ll_.prepare_mapping(get_handle(handle), ec);
   }
 
   void* map(std::any const& handle, file_off_t offset, size_t size,
@@ -798,6 +810,7 @@ TEST(mmap_file_view, memory_ops_mapped_segment) {
 
   EXPECT_CALL(mock_ops, open(path, _)).Times(1);
   EXPECT_CALL(mock_ops, size(handle, _)).Times(1);
+  EXPECT_CALL(mock_ops, prepare_mapping(handle, _)).Times(1);
   EXPECT_CALL(mock_ops, get_extents(handle, _)).Times(1);
 
   internal::mmap_file_view_options const opts{
@@ -888,6 +901,7 @@ TEST(mmap_file_view, memory_ops_ref_segment) {
   EXPECT_CALL(mock_ops, open(path, _)).Times(1);
 
   EXPECT_CALL(mock_ops, size(handle, _)).Times(1);
+  EXPECT_CALL(mock_ops, prepare_mapping(handle, _)).Times(1);
 
   EXPECT_CALL(mock_ops, granularity()).Times(1);
 
@@ -1178,6 +1192,7 @@ TEST(mmap_file_view, treat_as_data_skips_extent_discovery) {
 
   EXPECT_CALL(mock_ops, open(path, _)).Times(1);
   EXPECT_CALL(mock_ops, size(handle, _)).Times(1);
+  EXPECT_CALL(mock_ops, prepare_mapping(handle, _)).Times(1);
   EXPECT_CALL(mock_ops, get_extents(_, _)).Times(0);
   EXPECT_CALL(mock_ops, close(handle, _)).Times(1);
 
@@ -1190,6 +1205,46 @@ TEST(mmap_file_view, treat_as_data_skips_extent_discovery) {
   for (auto const& ext : exts) {
     EXPECT_EQ(extent_kind::data, ext.kind());
     EXPECT_EQ(file_range(0, kSize), ext.range());
+  }
+}
+
+TEST(mappable_file, failed_mapping_preparation_closes_handle) {
+  using namespace dwarfs::internal;
+
+  for (bool const preopened : {false, true}) {
+    SCOPED_TRACE(preopened);
+
+    fake_mm_ops_lowlevel fake(4096);
+    StrictMock<mm_ops_lowlevel_mock> mock_ops;
+    mock_ops.delegate_to(&fake);
+    fake_mm_ops_adapter ops{mock_ops};
+
+    fs::path const path{"/tmp/testfile"};
+    auto handle = fake.add_file(path, 8);
+    auto const expected = std::make_error_code(std::errc::permission_denied);
+
+    {
+      testing::InSequence seq;
+      EXPECT_CALL(mock_ops, open(path, _));
+      if (!preopened) {
+        EXPECT_CALL(mock_ops, size(handle, _));
+      }
+      EXPECT_CALL(mock_ops, prepare_mapping(handle, _))
+          .WillOnce([&](auto const&, std::error_code& ec) { ec = expected; });
+      EXPECT_CALL(mock_ops, close(handle, _));
+    }
+
+    if (preopened) {
+      auto file = open_file_handle(ops, path);
+      EXPECT_THAT([&] { mappable_file::create(std::move(file), 8); },
+                  testing::Throws<std::system_error>(
+                      testing::Property(&std::system_error::code, expected)));
+      EXPECT_FALSE(file.get().has_value());
+    } else {
+      std::error_code ec;
+      mappable_file::create(ops, path, ec);
+      EXPECT_EQ(ec, expected);
+    }
   }
 }
 
@@ -1283,4 +1338,159 @@ TEST(read_file_view, treat_as_data_size_error) {
                                               file_extent_mode::treat_as_data);
   EXPECT_EQ(0, view.size());
   EXPECT_EQ(0, view.extents().size());
+}
+
+TEST(eager_read_file_view, buffer_and_segment_lifetime) {
+  using namespace dwarfs::internal;
+
+  fake_mm_ops_lowlevel fake(4096);
+  StrictMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  std::string const contents{"abc\0\0def", 8};
+  auto handle = fake.add_file(path, contents.size(),
+                              {{extent_kind::data, {0, 3}},
+                               {extent_kind::hole, {3, 2}},
+                               {extent_kind::data, {5, 3}}});
+
+  {
+    testing::InSequence seq;
+    EXPECT_CALL(mock_ops, open(path, _));
+    EXPECT_CALL(mock_ops, get_extents(handle, _));
+    EXPECT_CALL(mock_ops, pread(handle, _, contents.size(), 0, _))
+        .WillOnce([&](auto const&, void* buf, size_t size, file_off_t,
+                      std::error_code& ec) {
+          ec.clear();
+          std::memcpy(buf, contents.data(), size);
+          return size;
+        });
+    EXPECT_CALL(mock_ops, close(handle, _));
+  }
+
+  auto view =
+      create_eager_read_file_view(open_file_handle(ops, path), path,
+                                  contents.size(), file_extent_mode::discover);
+
+  // The native handle must already be closed.
+  ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&mock_ops));
+  ASSERT_TRUE(view);
+  EXPECT_EQ(view.path(), path);
+  EXPECT_EQ(view.size(), contents.size());
+  ASSERT_TRUE(view.supports_raw_bytes());
+  EXPECT_EQ(std::string_view(view.raw_bytes<char>().data(), view.size()),
+            contents);
+  EXPECT_EQ(view.read_string(1, 6), contents.substr(1, 6));
+
+  std::vector<extent_kind> kinds;
+  for (auto const& ext : view.extents()) {
+    kinds.push_back(ext.kind());
+    EXPECT_TRUE(ext.supports_raw_bytes());
+    EXPECT_EQ(ext.raw_bytes().data(), view.raw_bytes().data() + ext.offset());
+  }
+  EXPECT_THAT(kinds, testing::ElementsAre(extent_kind::data, extent_kind::hole,
+                                          extent_kind::data));
+  EXPECT_EQ(view.extents().as_string(), contents);
+
+  auto segment = view.segment_at(1, 6);
+  ASSERT_TRUE(segment);
+  EXPECT_EQ(segment.span().data(), view.raw_bytes().data() + 1);
+  EXPECT_EQ(segment.range(), file_range(1, 6));
+  EXPECT_FALSE(segment.is_zero());
+  EXPECT_TRUE(view.segment_at(3, 2).is_zero());
+
+  EXPECT_FALSE(view.segment_at(-1, 1));
+  EXPECT_FALSE(view.segment_at(0, 0));
+  EXPECT_FALSE(view.segment_at(0, -1));
+  EXPECT_FALSE(view.segment_at(7, 2));
+  EXPECT_FALSE(view.segment_at(std::numeric_limits<file_off_t>::max(), 2));
+
+  std::array<char, 4> data{};
+  std::error_code ec;
+  view.copy_to(std::span<char>{data}, -1, ec);
+  EXPECT_EQ(std::errc::invalid_argument, ec);
+  view.copy_to(std::span<char>{data}, 6, ec);
+  EXPECT_EQ(std::errc::result_out_of_range, ec);
+  view.copy_to(std::span<char>{}, 0, ec);
+  EXPECT_FALSE(ec);
+
+  view.advise(io_advice::willneed, view.range(), ec);
+  EXPECT_FALSE(ec);
+  view.advise(io_advice::willneed, {7, 2}, ec);
+  EXPECT_EQ(std::errc::invalid_argument, ec);
+  view.release_until(view.size(), ec);
+  EXPECT_FALSE(ec);
+  segment.advise(io_advice::dontneed, ec);
+  EXPECT_FALSE(ec);
+  segment.lock(ec);
+  EXPECT_FALSE(ec);
+
+  view.reset();
+  EXPECT_EQ(std::string_view(segment.span<char>().data(), segment.size()),
+            contents.substr(1, 6));
+}
+
+TEST(eager_read_file_view, treat_as_data) {
+  using namespace dwarfs::internal;
+
+  fake_mm_ops_lowlevel fake(4096);
+  StrictMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  auto handle = fake.add_file(path, 8, {{extent_kind::hole, {0, 8}}});
+
+  EXPECT_CALL(mock_ops, open(path, _));
+  EXPECT_CALL(mock_ops, get_extents(_, _)).Times(0);
+  EXPECT_CALL(mock_ops, pread(handle, _, 8, 0, _))
+      .WillOnce([](auto const&, void* buf, size_t size, file_off_t,
+                   std::error_code& ec) {
+        ec.clear();
+        std::memset(buf, 0, size);
+        return size;
+      });
+  EXPECT_CALL(mock_ops, close(handle, _));
+
+  auto view = create_eager_read_file_view(open_file_handle(ops, path), path, 8,
+                                          file_extent_mode::treat_as_data);
+
+  EXPECT_EQ(view.extents().size(), 1);
+  EXPECT_EQ(view.extents().begin()->kind(), extent_kind::data);
+  EXPECT_EQ(view.read_string(0, 8), std::string(8, '\0'));
+  EXPECT_FALSE(view.segment_at(0, 8).is_zero());
+}
+
+TEST(eager_read_file_view, failed_read_closes_handle) {
+  using namespace dwarfs::internal;
+
+  for (auto const error : {std::errc{}, std::errc::permission_denied}) {
+    fake_mm_ops_lowlevel fake(4096);
+    StrictMock<mm_ops_lowlevel_mock> mock_ops;
+    mock_ops.delegate_to(&fake);
+    fake_mm_ops_adapter ops{mock_ops};
+
+    fs::path const path{"/tmp/testfile"};
+    auto handle = fake.add_file(path, 8);
+    EXPECT_CALL(mock_ops, open(path, _));
+    EXPECT_CALL(mock_ops, pread(handle, _, 8, 0, _))
+        .WillOnce(
+            [&](auto const&, void*, size_t, file_off_t, std::error_code& ec) {
+              ec = make_error_code(error);
+              return size_t{1};
+            });
+    EXPECT_CALL(mock_ops, close(handle, _));
+
+    auto const expected =
+        make_error_code(error == std::errc{} ? std::errc::io_error : error);
+
+    EXPECT_THAT(
+        [&] {
+          create_eager_read_file_view(open_file_handle(ops, path), path, 8,
+                                      file_extent_mode::treat_as_data);
+        },
+        testing::Throws<std::system_error>(
+            testing::Property(&std::system_error::code, expected)));
+  }
 }

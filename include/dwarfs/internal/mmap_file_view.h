@@ -37,6 +37,7 @@
 namespace dwarfs::internal {
 
 class io_ops;
+class mappable_file;
 
 struct mmap_file_view_options {
   std::optional<file_size_t> max_eager_map_size;
@@ -49,5 +50,10 @@ create_mmap_file_view(internal::io_ops const& ops,
                       std::filesystem::path const& path,
                       mmap_file_view_options const& opts,
                       file_extent_mode extents = file_extent_mode::discover);
+
+file_view
+create_mmap_file_view(io_ops const& ops, std::filesystem::path const& path,
+                      mmap_file_view_options const& opts,
+                      file_extent_mode extents, mappable_file&& file);
 
 } // namespace dwarfs::internal

@@ -26,9 +26,44 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <algorithm>
+
+#include <dwarfs/util.h>
+
 #include <dwarfs/internal/io_ops_helpers.h>
 
 namespace dwarfs::internal {
+
+opened_file
+open_file_handle(io_ops const& ops, std::filesystem::path const& path) {
+  std::error_code ec;
+  auto handle = ops.open(path, ec);
+
+  if (ec) {
+    throw std::system_error(ec, "failed to open file: " +
+                                    path_to_utf8_string_sanitized(path));
+  }
+
+  return opened_file{ops, std::move(handle)};
+}
+
+std::vector<dwarfs::detail::file_extent_info>
+logical_data_extents(file_size_t size) {
+  if (size > 0) {
+    return {{extent_kind::data, file_range{0, size}}};
+  }
+  return {};
+}
+
+bool range_is_all_zero(
+    std::vector<dwarfs::detail::file_extent_info> const& extents,
+    file_range range) noexcept {
+  auto const it =
+      std::ranges::upper_bound(extents, range.offset(), {},
+                               [](auto const& ei) { return ei.range.end(); });
+  return it != extents.end() && it->kind == extent_kind::hole &&
+         range.end() <= it->range.end();
+}
 
 std::vector<dwarfs::detail::file_extent_info>
 get_file_extents_noexcept(io_ops const& ops, std::any const& handle) {

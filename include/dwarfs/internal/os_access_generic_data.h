@@ -48,11 +48,13 @@ class os_access_generic_data {
 
   mmap_file_view_options const& fv_opts() const { return fv_opts_; }
   io_ops const& mm_ops() const { return mm_ops_; }
+  file_size_t max_eager_read_size() const { return max_eager_read_size_; }
   open_file_mode open_mode() const { return open_mode_; }
 
  private:
   mmap_file_view_options fv_opts_;
   io_ops const& mm_ops_;
+  file_size_t max_eager_read_size_{64 * 1024};
   open_file_mode open_mode_{open_file_mode::mmap};
 };
 

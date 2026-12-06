@@ -251,6 +251,10 @@ class io_ops_posix : public io_ops {
     }
   }
 
+  void prepare_mapping(std::any&, std::error_code& ec) const override {
+    ec.clear();
+  }
+
   void* map(std::any const& handle, file_off_t offset, size_t size,
             std::error_code& ec) const override {
     if (offset < 0) {

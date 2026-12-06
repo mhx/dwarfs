@@ -68,6 +68,8 @@ class io_ops {
   virtual void
   virtual_free(void* addr, size_t size, std::error_code& ec) const = 0;
 
+  virtual void prepare_mapping(std::any& handle, std::error_code& ec) const = 0;
+
   virtual void* map(std::any const& handle, file_off_t offset, size_t size,
                     std::error_code& ec) const = 0;
   virtual void unmap(void* addr, size_t size, std::error_code& ec) const = 0;

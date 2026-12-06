@@ -152,6 +152,7 @@ TEST(os_access_generic_data, empty_environment) {
   os_access_generic_data data{err, env};
 
   EXPECT_TRUE(err.str().empty());
+  EXPECT_EQ(data.max_eager_read_size(), 64_KiB);
 
   if constexpr (sizeof(void*) == 4) {
     EXPECT_EQ(data.fv_opts().max_eager_map_size, 32_MiB);
@@ -199,6 +200,45 @@ TEST(os_access_generic_data, invalid_max_eager_map_size) {
   EXPECT_THAT(err.str(), testing::HasSubstr(
                              "warning: ignoring invalid DWARFS_IOLAYER_OPTS "
                              "option 'max_eager_map_size'"));
+}
+
+TEST(os_access_generic_data, max_eager_read_size) {
+  for (auto const& [value, expected] :
+       std::vector<std::pair<std::string, dwarfs::file_size_t>>{
+           {"0", 0},
+           {"0g", 0},
+           {"123", 123},
+           {"16K", 16_KiB},
+           {"1048575", 1_MiB - 1},
+           {"1048576", 1_MiB},
+           {"1024k", 1_MiB},
+           {"1m", 1_MiB},
+           {"1M", 1_MiB}}) {
+    test_env env;
+    env.set("DWARFS_IOLAYER_OPTS", "max_eager_read_size=" + value);
+    std::ostringstream err;
+    os_access_generic_data data{err, env};
+
+    EXPECT_TRUE(err.str().empty());
+    EXPECT_EQ(data.max_eager_read_size(), expected);
+  }
+}
+
+TEST(os_access_generic_data, invalid_max_eager_read_size) {
+  for (auto const* value :
+       {"", "-1", "123foo", "unlimited", "1048577", "1025k", "2m", "1g", "1t",
+        "9223372036854775808", "18014398509481984K", "18014398509481985K",
+        "-18014398509481983K", "16777216T", "1048576t"}) {
+    test_env env;
+    env.set("DWARFS_IOLAYER_OPTS", std::string{"max_eager_read_size="} + value);
+    std::ostringstream err;
+    os_access_generic_data data{err, env};
+
+    EXPECT_EQ(data.max_eager_read_size(), 64_KiB);
+    EXPECT_THAT(err.str(), testing::HasSubstr(
+                               "warning: ignoring invalid DWARFS_IOLAYER_OPTS "
+                               "option 'max_eager_read_size'"));
+  }
 }
 
 TEST(os_access_generic_data, unknown_option) {
@@ -613,7 +653,8 @@ class open_file_test : public testing::TestWithParam<std::string> {
   void SetUp() override {
     auto const mode = GetParam();
     env.emplace();
-    env->set("DWARFS_IOLAYER_OPTS", "open_mode=" + mode);
+    env->set("DWARFS_IOLAYER_OPTS",
+             "open_mode=" + mode + ",max_eager_read_size=0");
     td.emplace();
     os.emplace();
   }
@@ -705,6 +746,104 @@ TEST_P(open_file_test, extent_free_view_preserves_logical_bytes) {
     EXPECT_EQ(extent_kind::data, ext.kind());
     EXPECT_EQ(file_range(0, logical.size()), ext.range());
   }
+}
+
+TEST_P(open_file_test, eager_read_size_threshold) {
+  using namespace dwarfs;
+
+  auto const path = td->path() / "file";
+
+  for (auto const limit : {0, 16, 17, 18}) {
+    SCOPED_TRACE(limit);
+
+    // Disable eager mapping to make the fallback unambiguous in both modes.
+    os.reset();
+    env->set("DWARFS_IOLAYER_OPTS",
+             "open_mode=" + GetParam() +
+                 ",max_eager_map_size=0,max_eager_read_size=" +
+                 std::to_string(limit));
+    os.emplace();
+
+    write_file(path, "0123456789abcdefg");
+    auto view = os->open_file(path);
+    ASSERT_TRUE(view);
+    EXPECT_EQ(view.size(), 17);
+    EXPECT_EQ(view.supports_raw_bytes(), limit >= 17);
+    EXPECT_EQ(view.read_string(0, 17), "0123456789abcdefg");
+    if (view.supports_raw_bytes()) {
+      EXPECT_EQ(std::string_view(view.raw_bytes<char>().data(), 17),
+                "0123456789abcdefg");
+    }
+  }
+}
+
+TEST_P(open_file_test, eager_read_default_and_maximum) {
+  using namespace dwarfs;
+
+  auto const path = td->path() / "file";
+
+  for (auto const limit : {64_KiB, 1_MiB}) {
+    SCOPED_TRACE(limit);
+
+    os.reset();
+    auto opts = "open_mode=" + GetParam() + ",max_eager_map_size=0";
+    if (limit == 1_MiB) {
+      opts += ",max_eager_read_size=1m";
+    }
+    env->set("DWARFS_IOLAYER_OPTS", opts);
+    os.emplace();
+
+    for (auto const size : {limit - 1, limit, limit + 1}) {
+      SCOPED_TRACE(size);
+
+      std::string const contents(size, 'x');
+      write_file(path, contents);
+
+      auto view = os->open_file(path);
+      ASSERT_TRUE(view);
+      EXPECT_EQ(view.size(), size);
+      EXPECT_EQ(view.supports_raw_bytes(), size <= limit);
+      EXPECT_EQ(view.read_string(0, size), contents);
+    }
+  }
+}
+
+TEST_P(open_file_test, eager_read_empty_file) {
+  using namespace dwarfs;
+
+  os.reset();
+  env->set("DWARFS_IOLAYER_OPTS",
+           "open_mode=" + GetParam() + ",max_eager_read_size=16");
+  os.emplace();
+
+  auto const path = td->path() / "empty";
+  write_file(path, "");
+  auto view = os->open_file(path);
+
+  ASSERT_TRUE(view);
+  EXPECT_EQ(view.size(), 0);
+  EXPECT_TRUE(view.supports_raw_bytes());
+  EXPECT_TRUE(view.raw_bytes().empty());
+  EXPECT_EQ(view.extents().size(), 0);
+  EXPECT_FALSE(view.segment_at(0, 1));
+}
+
+TEST_P(open_file_test, eager_read_fallback_uses_configured_mode) {
+  using namespace dwarfs;
+
+  os.reset();
+  env->set("DWARFS_IOLAYER_OPTS",
+           "open_mode=" + GetParam() +
+               ",max_eager_read_size=4,max_eager_map_size=16");
+  os.emplace();
+
+  auto const path = td->path() / "file";
+  write_file(path, "abcdefgh");
+  auto view = os->open_file(path);
+
+  ASSERT_TRUE(view);
+  EXPECT_EQ(view.supports_raw_bytes(), GetParam() == "mmap");
+  EXPECT_EQ(view.read_string(0, 8), "abcdefgh");
 }
 
 INSTANTIATE_TEST_SUITE_P(iolayer_modes, open_file_test,

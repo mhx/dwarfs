@@ -30,7 +30,6 @@
 #include <winioctl.h>
 
 #include <dwarfs/detail/file_extent_info.h>
-#include <dwarfs/error.h>
 #include <dwarfs/scope_exit.h>
 
 #include <dwarfs/internal/io_ops.h>
@@ -223,25 +222,12 @@ class io_ops_win : public io_ops {
 
     LARGE_INTEGER size_li{};
     if (!::GetFileSizeEx(file, &size_li)) {
-      ::CloseHandle(file);
       ec = std::error_code(::GetLastError(), std::system_category());
+      ::CloseHandle(file);
       return {};
     }
 
-    HANDLE mapping = nullptr;
-
-    if (size_li.QuadPart > 0) {
-      mapping =
-          ::CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-
-      if (!mapping) {
-        ::CloseHandle(file);
-        ec = std::error_code(::GetLastError(), std::system_category());
-        return {};
-      }
-    }
-
-    return win_handle{file, mapping, static_cast<uint64_t>(size_li.QuadPart)};
+    return win_handle{file, nullptr, static_cast<uint64_t>(size_li.QuadPart)};
   }
 
   void close(std::any const& handle, std::error_code& ec) const override {
@@ -305,6 +291,24 @@ class io_ops_win : public io_ops {
     }
   }
 
+  void prepare_mapping(std::any& handle, std::error_code& ec) const override {
+    ec.clear();
+
+    auto* h = std::any_cast<win_handle>(&handle);
+    if (!h) {
+      ec = std::make_error_code(std::errc::bad_file_descriptor);
+      return;
+    }
+
+    if (h->size > 0 && !h->mapping) {
+      h->mapping =
+          ::CreateFileMappingW(h->file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+      if (!h->mapping) {
+        ec = std::error_code(::GetLastError(), std::system_category());
+      }
+    }
+  }
+
   void* map(std::any const& handle, file_off_t offset, size_t size,
             std::error_code& ec) const override {
     if (offset < 0) {
@@ -317,7 +321,10 @@ class io_ops_win : public io_ops {
       auto const off_low = static_cast<DWORD>(map_offset & 0xFFFFFFFF);
       auto const off_high = static_cast<DWORD>((map_offset >> 32) & 0xFFFFFFFF);
 
-      DWARFS_CHECK(h->mapping, "file mapping not available for mapping");
+      if (!h->mapping) {
+        ec = std::make_error_code(std::errc::bad_file_descriptor);
+        return nullptr;
+      }
 
       auto const addr =
           ::MapViewOfFile(h->mapping, FILE_MAP_READ, off_high, off_low, size);

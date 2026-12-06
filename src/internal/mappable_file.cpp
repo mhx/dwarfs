@@ -34,6 +34,7 @@
 
 #include <dwarfs/internal/detail/align_advise_range.h>
 #include <dwarfs/internal/io_ops.h>
+#include <dwarfs/internal/io_ops_helpers.h>
 #include <dwarfs/internal/mappable_file.h>
 
 namespace dwarfs::internal {
@@ -240,10 +241,9 @@ class memory_mapping_ final : public dwarfs::detail::memory_mapping_impl {
 
 class mappable_file_ final : public mappable_file::impl {
  public:
-  mappable_file_(io_ops const& ops, std::any&& handle, file_size_t size)
-      : handle_{std::move(handle)}
-      , size_{size}
-      , ops_{ops} {}
+  mappable_file_(opened_file&& file, file_size_t size)
+      : handle_{std::move(file)}
+      , size_{size} {}
 
   mappable_file_(mappable_file_&& other) = delete;
   mappable_file_& operator=(mappable_file_&& other) = delete;
@@ -251,11 +251,9 @@ class mappable_file_ final : public mappable_file::impl {
   mappable_file_& operator=(mappable_file_ const&) = delete;
 
   ~mappable_file_() override {
-    if (handle_.has_value()) {
-      std::error_code ec;
-      ops_.close(handle_, ec);
-      DWARFS_CHECK(!ec, "close() failed: " + ec.message());
-    }
+    std::error_code ec;
+    handle_.close(ec);
+    DWARFS_CHECK(!ec, "close() failed: " + ec.message());
   }
 
   file_size_t size(std::error_code* ec) const override {
@@ -272,7 +270,7 @@ class mappable_file_ final : public mappable_file::impl {
     }
 
     std::error_code local_ec;
-    auto extents = ops_.get_extents(handle_, local_ec);
+    auto extents = handle_.ops().get_extents(handle_.get(), local_ec);
 
     if (local_ec) {
       handle_error("get_file_extents", ec, local_ec);
@@ -295,7 +293,7 @@ class mappable_file_ final : public mappable_file::impl {
       size = range->size();
     }
 
-    auto const granularity = ops_.granularity();
+    auto const granularity = handle_.ops().granularity();
     auto const misalign = offset % granularity;
     auto const map_offset = offset - misalign;
     auto const map_size = size + misalign;
@@ -304,7 +302,7 @@ class mappable_file_ final : public mappable_file::impl {
 
     if (size > 0) {
       std::error_code local_ec;
-      addr = ops_.map(handle_, map_offset, map_size, local_ec);
+      addr = handle_.ops().map(handle_.get(), map_offset, map_size, local_ec);
 
       if (local_ec) {
         handle_error("map", ec, local_ec);
@@ -313,7 +311,7 @@ class mappable_file_ final : public mappable_file::impl {
     }
 
     return readonly_memory_mapping{std::make_unique<memory_mapping_>(
-        ops_, addr, static_cast<size_t>(misalign),
+        handle_.ops(), addr, static_cast<size_t>(misalign),
         static_cast<size_t>(map_size), file_range{offset, size}, true,
         granularity)};
   }
@@ -335,8 +333,9 @@ class mappable_file_ final : public mappable_file::impl {
     size = std::min(size, static_cast<file_size_t>(buffer.size()));
 
     std::error_code local_ec;
-    auto const rv = ops_.pread(handle_, buffer.data(),
-                               static_cast<size_t>(size), offset, local_ec);
+    auto const rv =
+        handle_.ops().pread(handle_.get(), buffer.data(),
+                            static_cast<size_t>(size), offset, local_ec);
 
     handle_error("pread", ec, local_ec);
 
@@ -344,9 +343,8 @@ class mappable_file_ final : public mappable_file::impl {
   }
 
  private:
-  std::any handle_;
+  opened_file handle_;
   file_size_t size_{0};
-  io_ops const& ops_;
 };
 
 std::unique_ptr<memory_mapping_>
@@ -427,15 +425,33 @@ mappable_file::create(io_ops const& ops, std::filesystem::path const& path,
     return {};
   }
 
-  auto const size = ops.size(handle, ec);
+  opened_file file{ops, std::move(handle)};
+  auto const size = ops.size(file.get(), ec);
 
   if (ec) {
-    ops.close(handle, ec);
     return {};
   }
 
-  return mappable_file{
-      std::make_unique<mappable_file_>(ops, std::move(handle), size)};
+  return create(std::move(file), size, ec);
+}
+
+mappable_file mappable_file::create(opened_file&& file, file_size_t size,
+                                    std::error_code& ec) {
+  file.prepare_mapping(ec);
+  if (ec) {
+    return {};
+  }
+
+  return mappable_file{std::make_unique<mappable_file_>(std::move(file), size)};
+}
+
+mappable_file mappable_file::create(opened_file file, file_size_t size) {
+  std::error_code ec;
+  auto result = create(std::move(file), size, ec);
+  if (ec) {
+    throw std::system_error{ec, "prepare_mapping"};
+  }
+  return result;
 }
 
 mappable_file
