@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
 #include <type_traits>
@@ -95,35 +97,79 @@ class synchronized final {
   synchronized(synchronized&&) = delete;
   synchronized& operator=(synchronized&&) = delete;
 
-  class write_locked_ptr {
+ private:
+  template <typename Value, typename Lock>
+  class locked_ptr {
+    template <typename CV>
+    static constexpr bool can_wait =
+        (std::is_same_v<CV, std::condition_variable> &&
+         std::is_same_v<Lock, std::unique_lock<std::mutex>>) ||
+        (std::is_same_v<CV, std::condition_variable_any> &&
+         !std::is_same_v<mutex_type, no_mutex>);
+
    public:
-    write_locked_ptr(write_lock_type lock, value_type* ptr) noexcept
+    locked_ptr(Lock lock, Value* ptr) noexcept
         : lock_{std::move(lock)}
         , ptr_{ptr} {}
 
-    value_type* operator->() const noexcept { return ptr_; }
-    value_type& operator*() const noexcept { return *ptr_; }
-    value_type* get() const noexcept { return ptr_; }
+    Value* operator->() const noexcept { return ptr_; }
+    Value& operator*() const noexcept { return *ptr_; }
+    Value* get() const noexcept { return ptr_; }
+
+    // Waiting temporarily releases the lock and reacquires it before returning.
+    // Predicates run with the lock held and can access the value through the
+    // locked pointer.
+    template <typename CV>
+      requires can_wait<CV>
+    void wait(CV& cv) {
+      cv.wait(lock_);
+    }
+
+    template <typename CV, typename Predicate>
+      requires can_wait<CV>
+    void wait(CV& cv, Predicate&& pred) {
+      cv.wait(lock_, std::forward<Predicate>(pred));
+    }
+
+    template <typename CV, typename Rep, typename Period>
+      requires can_wait<CV>
+    std::cv_status
+    wait_for(CV& cv, std::chrono::duration<Rep, Period> const& duration) {
+      return cv.wait_for(lock_, duration);
+    }
+
+    template <typename CV, typename Rep, typename Period, typename Predicate>
+      requires can_wait<CV>
+    bool wait_for(CV& cv, std::chrono::duration<Rep, Period> const& duration,
+                  Predicate&& pred) {
+      return cv.wait_for(lock_, duration, std::forward<Predicate>(pred));
+    }
+
+    template <typename CV, typename Clock, typename Duration>
+      requires can_wait<CV>
+    std::cv_status
+    wait_until(CV& cv,
+               std::chrono::time_point<Clock, Duration> const& deadline) {
+      return cv.wait_until(lock_, deadline);
+    }
+
+    template <typename CV, typename Clock, typename Duration,
+              typename Predicate>
+      requires can_wait<CV>
+    bool
+    wait_until(CV& cv, std::chrono::time_point<Clock, Duration> const& deadline,
+               Predicate&& pred) {
+      return cv.wait_until(lock_, deadline, std::forward<Predicate>(pred));
+    }
 
    private:
-    write_lock_type lock_;
-    value_type* ptr_;
+    Lock lock_;
+    Value* ptr_;
   };
 
-  class read_locked_ptr {
-   public:
-    read_locked_ptr(read_lock_type lock, value_type const* ptr) noexcept
-        : lock_{std::move(lock)}
-        , ptr_{ptr} {}
-
-    value_type const* operator->() const noexcept { return ptr_; }
-    value_type const& operator*() const noexcept { return *ptr_; }
-    value_type const* get() const noexcept { return ptr_; }
-
-   private:
-    read_lock_type lock_;
-    value_type const* ptr_;
-  };
+ public:
+  using write_locked_ptr = locked_ptr<value_type, write_lock_type>;
+  using read_locked_ptr = locked_ptr<value_type const, read_lock_type>;
 
   [[nodiscard]] write_locked_ptr lock()
     requires(!is_shared)

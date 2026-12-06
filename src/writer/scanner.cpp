@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -56,6 +57,7 @@
 #include <dwarfs/match.h>
 #include <dwarfs/os_access.h>
 #include <dwarfs/scope_exit.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/thread_pool.h>
 #include <dwarfs/util.h>
 #include <dwarfs/version.h>
@@ -171,34 +173,34 @@ struct scan_context {
 class cancellable_latch {
  public:
   explicit cancellable_latch(std::ptrdiff_t n)
-      : count_{n} {}
+      : state_{state_type{n}} {}
 
   void count_down() {
-    std::lock_guard lock(mx_);
-    if (--count_ == 0) {
+    auto state = state_.lock();
+    if (--state->count == 0) {
       cv_.notify_all();
     }
   }
 
   bool wait() {
-    std::unique_lock lock(mx_);
-    cv_.wait(lock, [this] { return count_ == 0 || cancelled_; });
-    return count_ == 0;
+    auto state = state_.lock();
+    state.wait(cv_, [&] { return state->count == 0 || state->cancelled; });
+    return state->count == 0;
   }
 
   void cancel() {
-    {
-      std::lock_guard lock(mx_);
-      cancelled_ = true;
-    }
+    state_.lock()->cancelled = true;
     cv_.notify_all();
   }
 
  private:
-  std::mutex mx_;
+  struct state_type {
+    std::ptrdiff_t count;
+    bool cancelled{false};
+  };
+
+  synchronized<state_type> state_;
   std::condition_variable cv_;
-  std::ptrdiff_t count_;
-  bool cancelled_{false};
 };
 
 constexpr file_size_t kFilePrepPrefetchBytes = 64_MiB;

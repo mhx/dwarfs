@@ -29,7 +29,6 @@
 #include <functional>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -53,6 +52,7 @@
 #include <dwarfs/file_util.h>
 #include <dwarfs/portability/windows.h>
 #include <dwarfs/scope_exit.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/utility/detail/filesystem_writer.h>
 #include <dwarfs/utility/filesystem_extractor.h>
@@ -171,21 +171,20 @@ make_entry(std::string path, file_stat::ino_type inode,
 class read_barrier {
  public:
   void wait() {
-    std::unique_lock lock(mx_);
-    ++arrived_;
+    auto arrived = arrived_.lock();
+    ++*arrived;
     cv_.notify_all();
 
-    if (!cv_.wait_for(lock, std::chrono::seconds(10),
-                      [this] { return arrived_ == 2; })) {
+    if (!arrived.wait_for(cv_, std::chrono::seconds(10),
+                          [&] { return *arrived == 2; })) {
       DWARFS_THROW(dwarfs::runtime_error,
                    "timed out waiting for another writer");
     }
   }
 
  private:
-  std::mutex mx_;
+  synchronized<size_t> arrived_{0};
   std::condition_variable cv_;
-  size_t arrived_{0};
 };
 
 class native_disk_writer_test : public ::testing::TestWithParam<size_t> {

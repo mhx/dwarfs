@@ -30,9 +30,10 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <mutex>
 #include <unordered_map>
 #include <utility>
+
+#include <dwarfs/synchronized.h>
 
 namespace dwarfs::internal {
 
@@ -82,10 +83,13 @@ class activity_barrier {
   std::uint64_t enter_activity();
   void leave_activity(std::uint64_t epoch);
 
-  std::mutex mx_;
+  struct state_type {
+    std::uint64_t epoch{0};
+    std::unordered_map<std::uint64_t, std::size_t> active;
+  };
+
+  synchronized<state_type> state_{std::in_place};
   std::condition_variable cv_;
-  std::uint64_t epoch_ = 0;
-  std::unordered_map<std::uint64_t, std::size_t> active_;
 };
 
 } // namespace dwarfs::internal

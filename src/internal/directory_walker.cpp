@@ -33,9 +33,10 @@
 #include <expected>
 #include <iterator>
 #include <memory>
-#include <mutex>
 #include <thread>
 #include <vector>
+
+#include <dwarfs/synchronized.h>
 
 #include <dwarfs/internal/directory_walker.h>
 
@@ -126,27 +127,31 @@ void directory_walker::run_impl(std::filesystem::path const& root,
     std::error_code completion_error;
   };
 
-  std::mutex mx;
+  struct state_type {
+    std::deque<std::shared_ptr<task const>> jobs;
+    std::deque<std::vector<event>> results;
+    std::size_t queued_events{0};
+    bool stopping{false};
+    std::exception_ptr worker_error;
+  };
+
+  synchronized<state_type> state{std::in_place};
   std::condition_variable jobs_cv, results_cv, space_cv;
-  std::deque<std::shared_ptr<task const>> jobs;
   // Only the visitor thread accesses the backlog of deferred tasks.
   // Prefer recently discovered subtrees to keep a bias towards depth-first
   // traversal. Do not block the visitor on this stack, it must keep draining
   // results to avoid deadlocks.
   std::deque<task> deferred;
-  std::deque<std::vector<event>> results;
-  std::size_t queued_events{0};
   std::size_t inflight{0};
-  bool stopping{false};
-  std::exception_ptr worker_error;
   auto const max_inflight =
       options_.max_inflight_directories.value_or(2 * options_.num_workers);
   auto const batch_limit =
       std::min(options_.batch_size, options_.max_pending_entries);
 
-  auto dispatch = [&] {
+  auto dispatch = [&](state_type& st) {
     while (inflight < max_inflight && !deferred.empty()) {
-      jobs.push_back(std::make_shared<task const>(std::move(deferred.back())));
+      st.jobs.push_back(
+          std::make_shared<task const>(std::move(deferred.back())));
       deferred.pop_back();
       ++inflight;
       jobs_cv.notify_one();
@@ -158,16 +163,16 @@ void directory_walker::run_impl(std::filesystem::path const& root,
       return;
     }
 
-    std::unique_lock lock(mx);
+    auto st = state.lock();
 
-    space_cv.wait(lock, [&] {
-      return stopping ||
-             queued_events + batch.size() <= options_.max_pending_entries;
+    st.wait(space_cv, [&] {
+      return st->stopping ||
+             st->queued_events + batch.size() <= options_.max_pending_entries;
     });
 
-    if (!stopping) {
-      queued_events += batch.size();
-      results.push_back(std::move(batch));
+    if (!st->stopping) {
+      st->queued_events += batch.size();
+      st->results.push_back(std::move(batch));
       results_cv.notify_one();
     }
 
@@ -179,13 +184,13 @@ void directory_walker::run_impl(std::filesystem::path const& root,
       for (;;) {
         std::shared_ptr<task const> current;
         {
-          std::unique_lock lock(mx);
-          jobs_cv.wait(lock, [&] { return stopping || !jobs.empty(); });
-          if (stopping) {
+          auto st = state.lock();
+          st.wait(jobs_cv, [&] { return st->stopping || !st->jobs.empty(); });
+          if (st->stopping) {
             return;
           }
-          current = std::move(jobs.front());
-          jobs.pop_front();
+          current = std::move(st->jobs.front());
+          st->jobs.pop_front();
         }
 
         std::error_code directory_error;
@@ -226,11 +231,11 @@ void directory_walker::run_impl(std::filesystem::path const& root,
       }
     } catch (...) {
       {
-        std::lock_guard lock(mx);
-        if (!worker_error) {
-          worker_error = std::current_exception();
+        auto st = state.lock();
+        if (!st->worker_error) {
+          st->worker_error = std::current_exception();
         }
-        stopping = true;
+        st->stopping = true;
       }
 
       jobs_cv.notify_all();
@@ -242,10 +247,7 @@ void directory_walker::run_impl(std::filesystem::path const& root,
   std::vector<std::thread> workers;
 
   auto stop_and_join = [&] {
-    {
-      std::lock_guard lock(mx);
-      stopping = true;
-    }
+    state.lock()->stopping = true;
 
     jobs_cv.notify_all();
     space_cv.notify_all();
@@ -261,10 +263,7 @@ void directory_walker::run_impl(std::filesystem::path const& root,
   try {
     deferred.push_back({root, std::move(root_context)});
 
-    {
-      std::lock_guard lock(mx);
-      dispatch();
-    }
+    dispatch(*state.lock());
 
     workers.reserve(options_.num_workers);
 
@@ -276,16 +275,17 @@ void directory_walker::run_impl(std::filesystem::path const& root,
       std::vector<event> batch;
 
       {
-        std::unique_lock lock(mx);
-        results_cv.wait(lock, [&] { return worker_error || !results.empty(); });
+        auto st = state.lock();
+        st.wait(results_cv,
+                [&] { return st->worker_error || !st->results.empty(); });
 
-        if (worker_error) {
-          std::rethrow_exception(worker_error);
+        if (st->worker_error) {
+          std::rethrow_exception(st->worker_error);
         }
 
-        batch = std::move(results.front());
-        results.pop_front();
-        queued_events -= batch.size();
+        batch = std::move(st->results.front());
+        st->results.pop_front();
+        st->queued_events -= batch.size();
         space_cv.notify_all();
       }
 
@@ -301,10 +301,7 @@ void directory_walker::run_impl(std::filesystem::path const& root,
         }
       }
 
-      {
-        std::lock_guard lock(mx);
-        dispatch();
-      }
+      dispatch(*state.lock());
     }
   } catch (...) {
     stop_and_join();

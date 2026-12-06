@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <future>
 #include <latch>
 #include <memory>
@@ -30,6 +31,7 @@
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -323,4 +325,152 @@ TEST(synchronized_shared_test, store_and_load) {
 
   s.store(42);
   EXPECT_EQ(s.load(), 42);
+}
+
+template <typename LockedPtr, typename CV>
+concept can_wait = requires(LockedPtr& ptr, CV& cv) {
+  ptr.wait(cv);
+  ptr.wait(cv, [] { return true; });
+  ptr.wait_for(cv, 1ms);
+  ptr.wait_for(cv, 1ms, [] { return true; });
+  ptr.wait_until(cv, std::chrono::steady_clock::now());
+  ptr.wait_until(cv, std::chrono::steady_clock::now(), [] { return true; });
+};
+
+using mutex_sync_t = synchronized<int>;
+using no_mutex_sync_t = synchronized<int, dwarfs::no_mutex>;
+
+static_assert(
+    can_wait<mutex_sync_t::write_locked_ptr, std::condition_variable>);
+static_assert(can_wait<mutex_sync_t::read_locked_ptr, std::condition_variable>);
+static_assert(
+    can_wait<mutex_sync_t::write_locked_ptr, std::condition_variable_any>);
+static_assert(
+    can_wait<shared_sync_t::write_locked_ptr, std::condition_variable_any>);
+static_assert(
+    can_wait<shared_sync_t::read_locked_ptr, std::condition_variable_any>);
+static_assert(
+    !can_wait<shared_sync_t::write_locked_ptr, std::condition_variable>);
+static_assert(
+    !can_wait<shared_sync_t::read_locked_ptr, std::condition_variable>);
+static_assert(
+    !can_wait<no_mutex_sync_t::write_locked_ptr, std::condition_variable_any>);
+static_assert(
+    !can_wait<no_mutex_sync_t::read_locked_ptr, std::condition_variable_any>);
+static_assert(
+    !can_wait<no_mutex_sync_t::write_locked_ptr, std::condition_variable>);
+
+TEST(synchronized_test, wait_releases_and_reacquires_lock) {
+  synchronized<int> s(0);
+  std::condition_variable cv;
+  std::thread producer;
+
+  {
+    auto lk = s.lock();
+    producer = std::thread([&] {
+      s.store(42);
+      cv.notify_one();
+    });
+
+    lk.wait(cv, [&] { return *lk == 42; });
+    EXPECT_EQ(*lk, 42);
+    ++*lk;
+  }
+
+  producer.join();
+  EXPECT_EQ(s.load(), 43);
+}
+
+TEST(synchronized_test, wait_without_predicate) {
+  synchronized<int> s(0);
+  std::condition_variable cv;
+  std::thread producer;
+
+  {
+    auto lk = s.lock();
+    producer = std::thread([&] {
+      s.store(42);
+      cv.notify_one();
+    });
+
+    while (*lk == 0) {
+      lk.wait(cv);
+    }
+    EXPECT_EQ(*lk, 42);
+  }
+
+  producer.join();
+}
+
+TEST(synchronized_test, timed_waits_return_status_and_predicate_result) {
+  synchronized<int> s(0);
+  std::condition_variable cv;
+  auto lk = s.lock();
+  auto deadline = [] { return std::chrono::steady_clock::now() + 10ms; };
+
+  // Non-predicate waits can wake spuriously.
+  while (lk.wait_for(cv, 10ms) != std::cv_status::timeout) {
+  }
+  auto const until = deadline();
+  while (lk.wait_until(cv, until) != std::cv_status::timeout) {
+  }
+  EXPECT_FALSE(lk.wait_for(cv, 10ms, [&] { return *lk != 0; }));
+  EXPECT_FALSE(lk.wait_until(cv, deadline(), [&] { return *lk != 0; }));
+  EXPECT_TRUE(lk.wait_for(cv, 0ms, [&] { return *lk == 0; }));
+  EXPECT_TRUE(lk.wait_until(cv, deadline(), [&] { return *lk == 0; }));
+  EXPECT_EQ(*lk, 0);
+}
+
+TEST(synchronized_test, const_locked_ptr_can_wait) {
+  synchronized<int> s(0);
+  std::condition_variable cv;
+  std::thread producer;
+
+  {
+    auto lk = std::as_const(s).lock();
+    producer = std::thread([&] {
+      s.store(1);
+      cv.notify_one();
+    });
+    EXPECT_TRUE(lk.wait_for(cv, 5s, [&] { return *lk == 1; }));
+  }
+
+  producer.join();
+}
+
+TEST(synchronized_shared_test, read_locked_ptr_wait_allows_writer) {
+  shared_sync_t s(0);
+  std::condition_variable_any cv;
+  std::thread producer;
+
+  {
+    auto lk = s.rlock();
+    producer = std::thread([&] {
+      s.store(1);
+      cv.notify_one();
+    });
+    EXPECT_TRUE(lk.wait_until(cv, std::chrono::steady_clock::now() + 5s,
+                              [&] { return *lk == 1; }));
+  }
+
+  producer.join();
+}
+
+TEST(synchronized_shared_test, write_locked_ptr_wait_allows_writer) {
+  shared_sync_t s(0);
+  std::condition_variable_any cv;
+  std::thread producer;
+
+  {
+    auto lk = s.wlock();
+    producer = std::thread([&] {
+      s.store(1);
+      cv.notify_one();
+    });
+    EXPECT_TRUE(lk.wait_for(cv, 5s, [&] { return *lk == 1; }));
+    ++*lk;
+  }
+
+  producer.join();
+  EXPECT_EQ(s.load(), 2);
 }

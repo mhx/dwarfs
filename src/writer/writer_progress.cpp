@@ -48,22 +48,19 @@ writer_progress::writer_progress(update_function_type func,
 #ifdef _WIN32
       ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 #endif
-      std::unique_lock lock(running_mx_);
-      while (running_) {
+      auto running = running_.lock();
+      while (*running) {
         func(*this, false);
-        cond_.wait_for(lock, interval);
+        running.wait_for(cond_, interval);
       }
       func(*this, true);
     }) {
 }
 
 writer_progress::~writer_progress() noexcept {
-  if (running_) {
+  if (thread_.joinable()) {
     try {
-      {
-        std::lock_guard lock(running_mx_);
-        running_ = false;
-      }
+      running_.store(false);
       cond_.notify_all();
       thread_.join();
     } catch (...) {

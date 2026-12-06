@@ -35,15 +35,14 @@ namespace dwarfs::internal {
 auto activity_barrier::enter() -> token { return token{*this}; }
 
 auto activity_barrier::begin_new_epoch() -> std::uint64_t {
-  std::lock_guard lock(mx_);
-  return epoch_++;
+  return state_.lock()->epoch++;
 }
 
 void activity_barrier::wait_for_older_activity(std::uint64_t epoch) {
-  std::unique_lock lock(mx_);
+  auto state = state_.lock();
 
-  cv_.wait(lock, [&] {
-    return std::ranges::none_of(active_, [&](auto const& p) {
+  state.wait(cv_, [&] {
+    return std::ranges::none_of(state->active, [&](auto const& p) {
       auto const& [active_epoch, count] = p;
       return active_epoch <= epoch && count != 0;
     });
@@ -51,19 +50,20 @@ void activity_barrier::wait_for_older_activity(std::uint64_t epoch) {
 }
 
 auto activity_barrier::enter_activity() -> std::uint64_t {
-  std::lock_guard lock(mx_);
+  auto state = state_.lock();
 
-  auto const epoch = epoch_;
-  ++active_[epoch];
+  auto const epoch = state->epoch;
+  ++state->active[epoch];
 
   return epoch;
 }
 
 void activity_barrier::leave_activity(std::uint64_t epoch) {
-  std::lock_guard lock(mx_);
+  auto state = state_.lock();
 
-  if (auto it = active_.find(epoch); it != active_.end() && --it->second == 0) {
-    active_.erase(it);
+  if (auto it = state->active.find(epoch);
+      it != state->active.end() && --it->second == 0) {
+    state->active.erase(it);
     cv_.notify_all();
   }
 }

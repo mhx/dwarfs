@@ -30,31 +30,28 @@
 
 #include <condition_variable>
 #include <cstdint>
-#include <mutex>
+
+#include <dwarfs/synchronized.h>
 
 namespace dwarfs {
 
 class counting_semaphore {
  public:
   void post(int64_t n) {
-    {
-      std::lock_guard lock(mx_);
-      count_ += n;
-    }
+    *count_.lock() += n;
     cond_.notify_all();
   }
 
   int64_t wait(int64_t n) {
-    std::unique_lock lock(mx_);
-    cond_.wait(lock, [&] { return count_ >= n; });
-    count_ -= n;
+    auto count = count_.lock();
+    count.wait(cond_, [&] { return *count >= n; });
+    *count -= n;
     return n;
   }
 
  private:
-  std::mutex mx_;
+  synchronized<int64_t> count_{0};
   std::condition_variable cond_;
-  int64_t count_{0};
 };
 
 class scoped_lease {

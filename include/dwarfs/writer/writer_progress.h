@@ -27,8 +27,9 @@
 #include <condition_variable>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <thread>
+
+#include <dwarfs/synchronized.h>
 
 namespace dwarfs::writer {
 
@@ -59,8 +60,7 @@ class writer_progress {
 
  private:
   std::unique_ptr<internal::progress> prog_;
-  mutable std::mutex running_mx_;
-  bool running_{false};
+  synchronized<bool> running_{false};
   std::condition_variable cond_;
   std::thread thread_;
 };

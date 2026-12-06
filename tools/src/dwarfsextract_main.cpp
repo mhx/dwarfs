@@ -27,6 +27,7 @@
  */
 
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -54,6 +55,7 @@
 #include <dwarfs/reader/filesystem_options.h>
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/string.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/tool/iolayer.h>
 #include <dwarfs/tool/tool.h>
 #include <dwarfs/util.h>
@@ -88,11 +90,11 @@ class progress_thread {
   void stop() {
     try {
       {
-        std::lock_guard lock(running_mx_);
-        if (!running_) {
+        auto running = running_.lock();
+        if (!*running) {
           return;
         }
-        running_ = false;
+        *running = false;
       }
       cond_.notify_all();
       thread_.join();
@@ -104,16 +106,15 @@ class progress_thread {
 
  private:
   void run(std::chrono::nanoseconds interval, fn_type const& fn) {
-    std::unique_lock lock(running_mx_);
+    auto running = running_.lock();
     do {
       fn(false);
-      cond_.wait_for(lock, interval);
-    } while (running_);
+      running.wait_for(cond_, interval);
+    } while (*running);
     fn(true);
   }
 
-  mutable std::mutex running_mx_;
-  bool running_{true};
+  synchronized<bool> running_{true};
   std::condition_variable cond_;
   std::thread thread_;
 };
