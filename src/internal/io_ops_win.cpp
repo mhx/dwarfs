@@ -26,6 +26,11 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <span>
+
 #include <dwarfs/portability/windows.h>
 #include <winioctl.h>
 
@@ -103,93 +108,94 @@ win_pread(HANDLE h, void* buf, size_t n, uint64_t offset, std::error_code& ec) {
 }
 
 std::vector<file_extent_info>
-get_file_extents(HANDLE h, uint64_t size, std::error_code& ec) {
+get_file_extents(HANDLE h, file_size_t size, std::error_code& ec) {
   std::vector<file_extent_info> extents;
+  file_off_t last_end = 0;
 
   ec.clear();
 
-  if (size == 0) {
-    return extents;
-  }
-
-  std::vector<FILE_ALLOCATED_RANGE_BUFFER> ranges;
-  FILE_ALLOCATED_RANGE_BUFFER in{};
-  uint64_t next_start{0};
-
   constexpr size_t kMaxRangesPerCall{256};
+  std::array<FILE_ALLOCATED_RANGE_BUFFER, kMaxRangesPerCall> ranges;
 
-  while (next_start < size) {
-    in.FileOffset.QuadPart = static_cast<LONGLONG>(next_start);
-    in.Length.QuadPart = static_cast<LONGLONG>(size - next_start);
+  while (last_end < size) {
+    auto const start = last_end;
+    FILE_ALLOCATED_RANGE_BUFFER in{};
+    in.FileOffset.QuadPart = start;
+    in.Length.QuadPart = size - start;
 
-    size_t const old_count = ranges.size();
     DWORD bytes{0};
-
-    ranges.resize(old_count + kMaxRangesPerCall);
-
-    BOOL ok = ::DeviceIoControl(
-        h, FSCTL_QUERY_ALLOCATED_RANGES, &in, sizeof(in), &ranges[old_count],
-        static_cast<DWORD>(kMaxRangesPerCall *
-                           sizeof(FILE_ALLOCATED_RANGE_BUFFER)),
-        &bytes, nullptr);
-
-    size_t const count = bytes / sizeof(FILE_ALLOCATED_RANGE_BUFFER);
-    ranges.resize(old_count + count);
+    auto const ok = ::DeviceIoControl(
+        h, FSCTL_QUERY_ALLOCATED_RANGES, &in, sizeof(in), ranges.data(),
+        static_cast<DWORD>(sizeof(ranges)), &bytes, nullptr);
 
     if (!ok) {
       if (auto const err = ::GetLastError(); err != ERROR_MORE_DATA) {
         ec = std::error_code(err, std::system_category());
-        ranges.clear();
-        break;
+        return {};
       }
     }
 
-    if (count == 0) {
+    if (bytes > sizeof(ranges) || bytes % sizeof(ranges.front()) != 0) {
+      ec = make_error_code(std::errc::io_error);
+      return {};
+    }
+
+    for (auto const& r :
+         std::span{ranges}.first(bytes / sizeof(ranges.front()))) {
+      auto const offset = static_cast<file_off_t>(r.FileOffset.QuadPart);
+      auto const length = static_cast<file_size_t>(r.Length.QuadPart);
+
+      if (offset < 0 || length <= 0) {
+        ec = make_error_code(std::errc::io_error);
+        return {};
+      }
+
+      // NTFS may round the query to allocation boundaries.
+      if (offset >= size) {
+        break;
+      }
+
+      auto const end = offset + std::min(length, size - offset);
+
+      if (!extents.empty() && offset <= last_end) {
+        // Merge adjacent/overlapping allocated ranges, also across batches.
+        auto& range = extents.back().range;
+
+        if (offset < range.offset()) {
+          ec = make_error_code(std::errc::io_error);
+          return {};
+        }
+
+        if (end <= last_end) {
+          continue;
+        }
+
+        range = file_range{range.offset(), end - range.offset()};
+      } else {
+        if (offset > last_end) {
+          extents.emplace_back(extent_kind::hole,
+                               file_range{last_end, offset - last_end});
+        }
+        extents.emplace_back(extent_kind::data,
+                             file_range{offset, end - offset});
+      }
+
+      last_end = end;
+    }
+
+    // A successful query covers the entire requested range, even if it
+    // ends in a hole. Only ERROR_MORE_DATA requires another query.
+    if (ok) {
       break;
     }
 
-    next_start =
-        ranges.back().FileOffset.QuadPart + ranges.back().Length.QuadPart;
-  }
-
-  file_off_t last_end = 0;
-
-  if (!ranges.empty()) {
-    // coalesce adjacent ranges
-    for (size_t i = 1; i < ranges.size(); ++i) {
-      auto& prev = ranges[i - 1];
-      auto& curr = ranges[i];
-
-      if (prev.FileOffset.QuadPart + prev.Length.QuadPart ==
-          curr.FileOffset.QuadPart) {
-        prev.Length.QuadPart += curr.Length.QuadPart;
-        curr.Length.QuadPart = 0;
-      }
-    }
-
-    // remove empty ranges
-    ranges.erase(
-        std::remove_if(ranges.begin(), ranges.end(),
-                       [](auto const& r) { return r.Length.QuadPart == 0; }),
-        ranges.end());
-
-    // convert to file_extent_info and add holes
-    for (size_t i = 0; i < ranges.size(); ++i) {
-      auto const& r = ranges[i];
-      file_off_t const offset = static_cast<file_off_t>(r.FileOffset.QuadPart);
-      file_size_t const length = static_cast<file_size_t>(r.Length.QuadPart);
-
-      if (offset > last_end) {
-        extents.emplace_back(extent_kind::hole,
-                             file_range{last_end, offset - last_end});
-      }
-
-      extents.emplace_back(extent_kind::data, file_range{offset, length});
-      last_end = offset + length;
+    if (last_end == start) {
+      ec = make_error_code(std::errc::io_error);
+      return {};
     }
   }
 
-  if (std::cmp_less(last_end, size)) {
+  if (last_end < size) {
     extents.emplace_back(extent_kind::hole,
                          file_range{last_end, size - last_end});
   }
@@ -202,7 +208,7 @@ class io_ops_win : public io_ops {
   struct win_handle {
     HANDLE file{INVALID_HANDLE_VALUE};
     HANDLE mapping{nullptr};
-    uint64_t size{0};
+    file_size_t size{0};
   };
 
   std::any
@@ -227,7 +233,8 @@ class io_ops_win : public io_ops {
       return {};
     }
 
-    return win_handle{file, nullptr, static_cast<uint64_t>(size_li.QuadPart)};
+    return win_handle{file, nullptr,
+                      static_cast<file_size_t>(size_li.QuadPart)};
   }
 
   void close(std::any const& handle, std::error_code& ec) const override {
