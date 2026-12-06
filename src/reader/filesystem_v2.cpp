@@ -32,7 +32,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
-#include <mutex>
+#include <memory>
 #include <sstream>
 #include <unordered_map>
 #include <utility>
@@ -58,6 +58,7 @@
 #include <dwarfs/reader/filesystem_v2.h>
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/superblock_editor.h>
+#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/fs_section.h>
@@ -436,7 +437,8 @@ class filesystem_ final {
     return options_.block_cache.max_bytes / meta_.block_size();
   }
 
-  filesystem_info const* get_info(fsinfo_options const& opts) const;
+  std::shared_ptr<filesystem_info const>
+  get_info(fsinfo_options const& opts) const;
   void check_section(fs_section const& section) const;
   std::vector<std::future<block_range>>
   readv_ec(uint32_t inode, size_t size, file_off_t offset, size_t maxiov,
@@ -447,12 +449,15 @@ class filesystem_ final {
   file_view mm_;
   metadata_v2 meta_;
   inode_reader_v2 ir_;
-  mutable std::mutex mx_;
   std::optional<section_wrapper::section_data> meta_buffer_;
   std::optional<file_extents_iterable> header_;
-  mutable block_access_level fsinfo_block_access_level_{
-      block_access_level::no_access};
-  mutable std::unique_ptr<filesystem_info const> fsinfo_;
+
+  struct fsinfo_cache {
+    block_access_level block_access{block_access_level::no_access};
+    std::shared_ptr<filesystem_info const> info;
+  };
+
+  mutable synchronized<fsinfo_cache> fsinfo_{std::in_place};
   std::vector<fs_section> history_sections_;
   file_off_t const image_offset_;
   filesystem_options const options_;
@@ -486,11 +491,11 @@ void filesystem_<LoggerPolicy>::check_section(fs_section const& section) const {
 }
 
 template <typename LoggerPolicy>
-filesystem_info const*
+std::shared_ptr<filesystem_info const>
 filesystem_<LoggerPolicy>::get_info(fsinfo_options const& opts) const {
-  std::lock_guard lock(mx_);
+  auto cache = fsinfo_.lock();
 
-  if (!fsinfo_ || opts.block_access > fsinfo_block_access_level_) {
+  if (!cache->info || opts.block_access > cache->block_access) {
     auto parser = make_fs_parser();
     filesystem_info info;
 
@@ -533,11 +538,11 @@ filesystem_<LoggerPolicy>::get_info(fsinfo_options const& opts) const {
       }
     }
 
-    fsinfo_ = std::make_unique<filesystem_info>(info);
-    fsinfo_block_access_level_ = opts.block_access;
+    cache->info = std::make_shared<filesystem_info const>(std::move(info));
+    cache->block_access = opts.block_access;
   }
 
-  return fsinfo_.get();
+  return cache->info;
 }
 
 template <typename LoggerPolicy>
@@ -927,8 +932,10 @@ void filesystem_<LoggerPolicy>::dump(std::ostream& os,
     hist.dump(os);
   }
 
+  auto const fsinfo = get_info(opts);
+
   metadata_v2_utils(meta_).dump(
-      os, opts, get_info(opts), [&](std::string const& indent, uint32_t inode) {
+      os, opts, fsinfo.get(), [&](std::string const& indent, uint32_t inode) {
         std::error_code ec;
         auto chunks = meta_.get_chunks(inode, ec);
         if (!ec) {
@@ -1022,7 +1029,8 @@ filesystem_<LoggerPolicy>::info_as_json(fsinfo_options const& opts,
     }
   }
 
-  info.update(metadata_v2_utils(meta_).info_as_json(opts, get_info(opts)));
+  auto const fsinfo = get_info(opts);
+  info.update(metadata_v2_utils(meta_).info_as_json(opts, fsinfo.get()));
 
   return info;
 }
