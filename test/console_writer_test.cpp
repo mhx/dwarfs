@@ -38,9 +38,11 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <dwarfs/portability/jthread.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/console_writer.h>
 #include <dwarfs/writer/internal/progress.h>
+#include <dwarfs/writer/internal/progress_counter.h>
 #include <dwarfs/writer/internal/sampled_current.h>
 #include <dwarfs/writer/writer_progress.h>
 
@@ -147,6 +149,45 @@ std::vector<std::string> lines(std::string const& frame) {
 }
 
 } // namespace
+
+TEST(progress_counter, atomic_operations) {
+  dwarfs::writer::internal::progress_counter<size_t> counter{10};
+  EXPECT_EQ(10, counter++);
+  EXPECT_EQ(12, ++counter);
+  EXPECT_EQ(12, counter--);
+  EXPECT_EQ(10, --counter);
+  EXPECT_EQ(15, counter += 5);
+  EXPECT_EQ(12, counter -= 3);
+  EXPECT_EQ(7, counter = 7);
+  counter.store(42);
+  EXPECT_EQ(42, counter.load());
+  EXPECT_EQ(42, static_cast<size_t>(counter));
+}
+
+TEST(progress_counter, concurrent_updates) {
+  using counter_type = dwarfs::writer::internal::progress_counter<size_t>;
+  counter_type counter;
+  counter_type independent;
+  std::latch start{1};
+  std::vector<compat::jthread> threads;
+
+  for (size_t i = 0; i < 8; ++i) {
+    threads.emplace_back([&] {
+      start.wait();
+      for (size_t j = 0; j < 1003; ++j) {
+        ++counter;
+        counter += 2;
+        counter--;
+        independent += 2;
+      }
+    });
+  }
+
+  start.count_down();
+  threads.clear(); // join all producers
+  EXPECT_EQ(8 * 1003 * 2, counter.load());
+  EXPECT_EQ(8 * 1003 * 2, independent.load());
+}
 
 TEST(sampled_current, samples_on_demand) {
   dwarfs::writer::internal::sampled_current<std::string> current;

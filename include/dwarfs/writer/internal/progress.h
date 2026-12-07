@@ -38,6 +38,7 @@
 #include <dwarfs/terminal.h>
 #include <dwarfs/types.h>
 
+#include <dwarfs/writer/internal/progress_counter.h>
 #include <dwarfs/writer/internal/sampled_current.h>
 #include <dwarfs/writer/internal/speedometer.h>
 #include <dwarfs/writer/writer_progress.h>
@@ -129,33 +130,33 @@ class progress {
   }
 
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  std::atomic<size_t> files_found{0};
-  std::atomic<size_t> files_scanned{0};
-  std::atomic<size_t> dirs_found{0};
-  std::atomic<size_t> dirs_scanned{0};
-  std::atomic<size_t> symlinks_found{0};
-  std::atomic<size_t> symlinks_scanned{0};
-  std::atomic<size_t> specials_found{0};
-  std::atomic<size_t> duplicate_files{0};
-  std::atomic<size_t> hardlinks{0};
-  std::atomic<size_t> block_count{0};
-  std::atomic<size_t> chunk_count{0};
-  std::atomic<size_t> inodes_scanned{0};
-  std::atomic<size_t> inodes_written{0};
-  std::atomic<size_t> fragments_found{0};
-  std::atomic<size_t> fragments_written{0};
-  std::atomic<size_t> blocks_written{0};
-  std::atomic<size_t> errors{0};
-  std::atomic<uint64_t> original_size{0};
-  std::atomic<uint64_t> hardlink_size{0};
-  std::atomic<uint64_t> symlink_size{0};
-  std::atomic<uint64_t> saved_by_deduplication{0};
-  std::atomic<uint64_t> saved_by_segmentation{0};
-  std::atomic<uint64_t> filesystem_size{0};
-  std::atomic<uint64_t> compressed_size{0};
-  std::atomic<uint64_t> allocated_original_size{0};
-  std::atomic<uint64_t> allocated_hardlink_size{0};
-  std::atomic<uint64_t> allocated_saved_by_deduplication{0};
+  progress_counter<size_t> files_found{0};
+  progress_counter<size_t> files_scanned{0};
+  progress_counter<size_t> dirs_found{0};
+  progress_counter<size_t> dirs_scanned{0};
+  progress_counter<size_t> symlinks_found{0};
+  progress_counter<size_t> symlinks_scanned{0};
+  progress_counter<size_t> specials_found{0};
+  progress_counter<size_t> duplicate_files{0};
+  progress_counter<size_t> hardlinks{0};
+  progress_counter<size_t> block_count{0};
+  progress_counter<size_t> chunk_count{0};
+  progress_counter<size_t> inodes_scanned{0};
+  progress_counter<size_t> inodes_written{0};
+  progress_counter<size_t> fragments_found{0};
+  progress_counter<size_t> fragments_written{0};
+  progress_counter<size_t> blocks_written{0};
+  progress_counter<size_t> errors{0};
+  progress_counter<uint64_t> original_size{0};
+  progress_counter<uint64_t> hardlink_size{0};
+  progress_counter<uint64_t> symlink_size{0};
+  progress_counter<uint64_t> saved_by_deduplication{0};
+  progress_counter<uint64_t> saved_by_segmentation{0};
+  progress_counter<uint64_t> filesystem_size{0};
+  progress_counter<uint64_t> compressed_size{0};
+  progress_counter<uint64_t> allocated_original_size{0};
+  progress_counter<uint64_t> allocated_hardlink_size{0};
+  progress_counter<uint64_t> allocated_saved_by_deduplication{0};
   // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 
   struct scan_progress {
@@ -167,11 +168,11 @@ class progress {
                  size, 4 * chunk_size.load(std::memory_order_relaxed));
     }
 
-    std::atomic<size_t> scans{0};
-    std::atomic<uint64_t> bytes{0};
-    std::atomic<uint64_t> usec{0};
+    progress_counter<size_t> scans{0};
+    progress_counter<uint64_t> bytes{0};
+    progress_counter<uint64_t> usec{0};
     std::atomic<uint64_t> chunk_size{UINT64_C(1) << 20};
-    std::atomic<uint64_t> bytes_per_sec{0};
+    progress_counter<uint64_t> bytes_per_sec{0};
   };
 
   class scan_updater {

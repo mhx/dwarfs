@@ -97,7 +97,8 @@ void inode_scanner::scan(file_view const& mm, const_file_handle source,
         //       optimistically assume the default category and perform
         //       both the sequential scan and the default-category order
         //       scan in parallel
-        auto const chunk_size = prog.categorize.chunk_size.load();
+        auto const chunk_size =
+            prog.categorize.chunk_size.load(std::memory_order_relaxed);
         auto sp =
             make_progress_context(kCategorizeContext, mm, prog, 4 * chunk_size);
         progress::scan_updater supd(prog.categorize, mm.size());
@@ -111,7 +112,8 @@ void inode_scanner::scan(file_view const& mm, const_file_handle source,
       }
 
       if (fragments.size() > 1) {
-        auto const chunk_size = prog.similarity.chunk_size.load();
+        auto const chunk_size =
+            prog.similarity.chunk_size.load(std::memory_order_relaxed);
         auto sp = make_progress_context(kScanContext, mm, prog, 4 * chunk_size);
         progress::scan_updater supd(prog.similarity, mm.size());
         scan_fragments(mm, sp.get(), opts, chunk_size);
@@ -127,7 +129,8 @@ void inode_scanner::scan(file_view const& mm, const_file_handle source,
     if (fragments.empty()) {
       populate(size);
     }
-    auto const chunk_size = prog.similarity.chunk_size.load();
+    auto const chunk_size =
+        prog.similarity.chunk_size.load(std::memory_order_relaxed);
     auto sp = make_progress_context(kScanContext, mm, prog, 4 * chunk_size);
     progress::scan_updater supd(prog.similarity, size);
     scan_full(mm, sp.get(), opts, chunk_size);

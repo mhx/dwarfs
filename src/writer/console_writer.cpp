@@ -211,20 +211,22 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
           {fmt::format(" ({})", size_with_unit(allocated)), "", 40});
     }
 
-    auto const hashed_size = size_with_unit(p.hash.bytes);
+    auto const hashed_size = size_with_unit(p.hash.bytes.load());
 
     sizes.push_back({fmt::format(", hashed: {}", hashed_size),
                      fmt::format(", hash: {}", hashed_size), 80});
     sizes.push_back({fmt::format(" ({:L} files, {}/s)", p.hash.scans.load(),
-                                 size_with_unit(p.hash.bytes_per_sec)),
+                                 size_with_unit(p.hash.bytes_per_sec.load())),
                      "", 20});
     lines.push_back(line(std::move(sizes)));
 
-    auto const scan_rate = size_with_unit(p.similarity.bytes_per_sec);
-    auto const categorize_rate = size_with_unit(p.categorize.bytes_per_sec);
+    auto const scan_rate = size_with_unit(p.similarity.bytes_per_sec.load());
+    auto const categorize_rate =
+        size_with_unit(p.categorize.bytes_per_sec.load());
 
     lines.push_back(line({
-        {fmt::format("scanned: {}", size_with_unit(p.similarity.bytes)), ""},
+        {fmt::format("scanned: {}", size_with_unit(p.similarity.bytes.load())),
+         ""},
         {fmt::format(" ({:L} files, {}/s)", p.similarity.scans.load(),
                      scan_rate),
          fmt::format(" ({}/s)", scan_rate), 60},
@@ -236,7 +238,7 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
                            ? p.allocated_saved_by_deduplication.load()
                            : p.saved_by_deduplication.load();
     auto const dedup_size = size_with_unit(dedup);
-    auto const segment_size = size_with_unit(p.saved_by_segmentation);
+    auto const segment_size = size_with_unit(p.saved_by_segmentation.load());
 
     lines.push_back(line({
         {fmt::format("saved by deduplication: {}", dedup_size),
@@ -250,7 +252,8 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
   auto const blocks = fmt::format("{:L}", p.block_count.load());
 
   line_fields filesystem{
-      {fmt::format("filesystem: {}", size_with_unit(p.filesystem_size)), ""},
+      {fmt::format("filesystem: {}", size_with_unit(p.filesystem_size.load())),
+       ""},
       {fmt::format(" in {} blocks", blocks), fmt::format(", {} blocks", blocks),
        80}};
 
@@ -279,7 +282,7 @@ summary_lines(internal::progress const& p, console_writer::options const& opts,
 
   lines.push_back(line(std::move(filesystem)));
 
-  auto const compressed_size = size_with_unit(p.compressed_size);
+  auto const compressed_size = size_with_unit(p.compressed_size.load());
   line_fields compressed;
 
   if (opts.display == console_writer::NORMAL) {
@@ -524,7 +527,8 @@ void update_chunk_size(internal::progress::scan_progress& sp) {
     sp.chunk_size.store(
         std::min(UINT64_C(1) << 24,
                  std::max(internal::progress::scan_progress::kMinChunkSize,
-                          std::bit_ceil(bytes_per_second / 32))));
+                          std::bit_ceil(bytes_per_second / 32))),
+        std::memory_order_relaxed);
     sp.bytes_per_sec.store(bytes_per_second);
   }
 }
@@ -626,9 +630,9 @@ void console_writer::update(writer_progress& prog, bool last) {
   frac_ = std::clamp(std::max(frac, frac_), 0.0, 1.0);
 
   if (opts_.progress == SIMPLE) {
-    auto const message =
-        fmt::format(" ==> {0:.0f}% done, {1} blocks/{2} written", 100 * frac_,
-                    p.blocks_written.load(), size_with_unit(p.compressed_size));
+    auto const message = fmt::format(
+        " ==> {0:.0f}% done, {1} blocks/{2} written", 100 * frac_,
+        p.blocks_written.load(), size_with_unit(p.compressed_size.load()));
 
     std::lock_guard lock(log_mutex());
 

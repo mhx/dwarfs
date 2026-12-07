@@ -2147,14 +2147,14 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
   fsw.flush();
 
-  std::string orig_size = size_with_unit(prog.original_size);
+  std::string orig_size = size_with_unit(prog.original_size.load());
   std::string comp_pct =
       ratio_to_string(prog.compressed_size, prog.original_size);
 
   if (options_.metadata.enable_sparse_files &&
       prog.original_size != prog.allocated_original_size) {
-    orig_size += fmt::format(" ({} allocated)",
-                             size_with_unit(prog.allocated_original_size));
+    orig_size += fmt::format(
+        " ({} allocated)", size_with_unit(prog.allocated_original_size.load()));
     if (prog.allocated_original_size > 0) {
       comp_pct += " / " + ratio_to_string(prog.compressed_size,
                                           prog.allocated_original_size);
@@ -2162,7 +2162,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
   }
 
   LOG_INFO << "compressed " << orig_size << " to "
-           << size_with_unit(prog.compressed_size) << " (" << comp_pct << ")";
+           << size_with_unit(prog.compressed_size.load()) << " (" << comp_pct
+           << ")";
 }
 
 } // namespace internal
