@@ -67,7 +67,6 @@ add_library(
   src/varint.cpp
   src/xattr.cpp
 
-  src/internal/activity_barrier.cpp
   src/internal/compiled_glob.cpp
   src/internal/directory_walker.cpp
   src/internal/eager_read_file_view.cpp

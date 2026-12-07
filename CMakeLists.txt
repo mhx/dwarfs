@@ -719,7 +719,6 @@ if(WITH_TESTS)
     )
 
     add_executable(dwarfs_utility_unit_tests
-      test/activity_barrier_test.cpp
       test/bits_test.cpp
       test/byte_buffer_test.cpp
       test/checksum_test.cpp
