@@ -521,9 +521,10 @@ plain_summary(internal::progress const& p, console_writer::options const& opts,
 void update_chunk_size(internal::progress::scan_progress& sp) {
   if (auto const usec = sp.usec.load(); usec > 10'000) {
     auto const bytes_per_second = (sp.bytes.load() << 20) / usec;
-    sp.chunk_size.store(std::min(
-        UINT64_C(1) << 24,
-        std::max(UINT64_C(1) << 15, std::bit_ceil(bytes_per_second / 32))));
+    sp.chunk_size.store(
+        std::min(UINT64_C(1) << 24,
+                 std::max(internal::progress::scan_progress::kMinChunkSize,
+                          std::bit_ceil(bytes_per_second / 32))));
     sp.bytes_per_sec.store(bytes_per_second);
   }
 }

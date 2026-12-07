@@ -22,6 +22,8 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <latch>
 #include <locale>
 #include <memory>
 #include <optional>
@@ -29,8 +31,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -39,6 +41,7 @@
 #include <dwarfs/util.h>
 #include <dwarfs/writer/console_writer.h>
 #include <dwarfs/writer/internal/progress.h>
+#include <dwarfs/writer/internal/sampled_current.h>
 #include <dwarfs/writer/writer_progress.h>
 
 #include "test_helpers.h"
@@ -145,9 +148,121 @@ std::vector<std::string> lines(std::string const& frame) {
 
 } // namespace
 
+TEST(sampled_current, samples_on_demand) {
+  dwarfs::writer::internal::sampled_current<std::string> current;
+  size_t calls{0};
+
+  auto publish = [&](std::string value, bool important = false) {
+    return current.update(
+        [&] {
+          ++calls;
+          return value;
+        },
+        important);
+  };
+
+  // The first item is sampled without a request from the renderer.
+  EXPECT_TRUE(publish("first"));
+  EXPECT_FALSE(publish("skipped"));
+  EXPECT_EQ(1, calls);
+  EXPECT_EQ("first", current.get());
+
+  // A read requests one new sample.
+  EXPECT_TRUE(publish("next"));
+  EXPECT_FALSE(publish("also skipped"));
+
+  // A large item bypasses sampling.
+  EXPECT_TRUE(publish("important", true));
+  EXPECT_FALSE(publish("still skipped"));
+  EXPECT_EQ(3, calls);
+  EXPECT_EQ("important", current.get());
+
+  // An important item also consumes an outstanding request.
+  EXPECT_TRUE(publish("important again", true));
+  EXPECT_FALSE(publish("skipped after important"));
+  EXPECT_EQ("important again", current.get());
+
+  current.clear();
+  EXPECT_FALSE(current.get());
+  EXPECT_TRUE(publish("new phase"));
+  EXPECT_EQ("new phase", current.get());
+
+  // A phase reset also re-arms sampling without a read.
+  EXPECT_TRUE(publish("before reset"));
+  EXPECT_FALSE(publish("skipped"));
+  current.clear();
+  EXPECT_TRUE(publish("after reset"));
+  EXPECT_EQ("after reset", current.get());
+}
+
+TEST(sampled_current, owns_the_sampled_path) {
+  dwarfs::writer::internal::sampled_current<std::string> current;
+
+  {
+    std::string path(256, 'x');
+    EXPECT_TRUE(current.update([&] { return path; }));
+    path.assign("changed");
+  }
+
+  auto sample = current.get();
+  ASSERT_TRUE(sample);
+  EXPECT_EQ(std::string(256, 'x'), *sample);
+  current.clear();
+  EXPECT_FALSE(current.get());
+  EXPECT_EQ(std::string(256, 'x'), *sample);
+}
+
+TEST(sampled_current, only_one_producer_claims_each_request) {
+  dwarfs::writer::internal::sampled_current<std::string> current;
+
+  for (size_t round = 0; round < 10; ++round) {
+    std::atomic<size_t> calls{0};
+    std::latch start{1};
+    std::vector<std::thread> workers;
+
+    for (size_t i = 0; i < 8; ++i) {
+      workers.emplace_back([&, i] {
+        start.wait();
+        for (size_t j = 0; j < 100; ++j) {
+          current.update([&] {
+            ++calls;
+            return std::to_string(i);
+          });
+        }
+      });
+    }
+
+    start.count_down();
+    for (auto& worker : workers) {
+      worker.join();
+    }
+
+    EXPECT_EQ(1, calls.load());
+    EXPECT_TRUE(current.get());
+  }
+}
+
+TEST(sampled_current, absent_sample_can_replace_a_previous_path) {
+  dwarfs::writer::internal::sampled_current<std::string> current;
+  EXPECT_TRUE(current.update([] { return std::string("first"); }));
+  EXPECT_EQ("first", current.get());
+  EXPECT_TRUE(current.update([] { return std::nullopt; }));
+  EXPECT_FALSE(current.get());
+}
+
+TEST(sampled_current, adaptive_large_file_threshold) {
+  dwarfs::writer::internal::progress::scan_progress scan;
+  EXPECT_FALSE(scan.is_large_file(0));
+  EXPECT_FALSE(scan.is_large_file(4 * 1024 * 1024 - 1));
+  EXPECT_TRUE(scan.is_large_file(4 * 1024 * 1024));
+
+  scan.chunk_size = scan.kMinChunkSize;
+  EXPECT_FALSE(scan.is_large_file(128 * 1024 - 1));
+  EXPECT_TRUE(scan.is_large_file(128 * 1024));
+}
+
 TEST(writer_progress, detailed_tracking_options) {
-  using dwarfs::writer::internal::const_file_handle;
-  using dwarfs::writer::internal::const_inode_handle;
+  using operation = dwarfs::writer::internal::progress::current_operation;
 
   struct counting_context : active_context {
     explicit counting_context(size_t& constructions) { ++constructions; }
@@ -163,15 +278,36 @@ TEST(writer_progress, detailed_tracking_options) {
           .track_current = track_current, .track_contexts = track_contexts});
       auto& p = progress.get_internal();
 
-      EXPECT_TRUE(std::holds_alternative<std::monostate>(p.get_current()));
-      p.set_current(const_file_handle{});
-      EXPECT_EQ(track_current,
-                std::holds_alternative<const_file_handle>(p.get_current()));
-      p.set_current(const_inode_handle{});
-      EXPECT_EQ(track_current,
-                std::holds_alternative<const_inode_handle>(p.get_current()));
-      p.set_current(std::monostate{});
-      EXPECT_TRUE(std::holds_alternative<std::monostate>(p.get_current()));
+      EXPECT_FALSE(p.get_current());
+      size_t path_calls{0};
+      p.set_current(operation::scanning, [&] {
+        ++path_calls;
+        return std::string("/scanning");
+      });
+      auto current = p.get_current();
+      EXPECT_EQ(track_current, current.has_value());
+      if (current) {
+        EXPECT_EQ(operation::scanning, current->operation);
+        EXPECT_EQ("/scanning", current->path);
+      }
+
+      // Even an important item must not resolve its path when disabled.
+      p.set_current(
+          operation::writing,
+          [&] {
+            ++path_calls;
+            return std::string("/writing");
+          },
+          true);
+      current = p.get_current();
+      EXPECT_EQ(track_current, current.has_value());
+      if (current) {
+        EXPECT_EQ(operation::writing, current->operation);
+        EXPECT_EQ("/writing", current->path);
+      }
+      EXPECT_EQ(path_calls, track_current ? 2 : 0);
+      p.clear_current();
+      EXPECT_FALSE(p.get_current());
 
       size_t constructions{0};
       auto ctx = p.create_context<counting_context>(constructions);
@@ -191,9 +327,12 @@ TEST(writer_progress, detailed_tracking_options) {
 TEST(writer_progress, detailed_tracking_enabled_by_default) {
   writer_progress progress;
   auto& p = progress.get_internal();
-  using dwarfs::writer::internal::const_file_handle;
-  p.set_current(const_file_handle{});
-  EXPECT_TRUE(std::holds_alternative<const_file_handle>(p.get_current()));
+  using operation = dwarfs::writer::internal::progress::current_operation;
+  p.set_current(operation::scanning, [] { return std::string("/file"); });
+  auto current = p.get_current();
+  ASSERT_TRUE(current);
+  EXPECT_EQ(operation::scanning, current->operation);
+  EXPECT_EQ("/file", current->path);
   auto ctx = p.create_context<active_context>();
   ASSERT_TRUE(ctx);
   EXPECT_EQ(p.get_active_contexts().size(), 1);

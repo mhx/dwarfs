@@ -28,21 +28,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <dwarfs/synchronized.h>
 #include <dwarfs/terminal.h>
 #include <dwarfs/types.h>
 
-#include <dwarfs/internal/activity_barrier.h>
-#include <dwarfs/writer/internal/entry_handle.h>
-#include <dwarfs/writer/internal/inode_handle.h>
+#include <dwarfs/writer/internal/sampled_current.h>
 #include <dwarfs/writer/internal/speedometer.h>
 #include <dwarfs/writer/writer_progress.h>
 
@@ -81,11 +77,13 @@ class progress {
   explicit progress(writer_progress_options const& options = {});
   ~progress();
 
+  // A callback may still be invoked after it has been replaced.
+  // It must own any state it captures.
   void set_status_function(status_function_type status_fun);
-  void set_status_function_and_drain(status_function_type status_fun);
 
   std::string status(size_t max_len);
 
+  bool tracks_current() const noexcept { return options_.track_current; }
   bool tracks_contexts() const noexcept { return options_.track_contexts; }
 
   // Returns an empty pointer when detailed contexts are disabled.
@@ -101,17 +99,33 @@ class progress {
 
   std::vector<std::shared_ptr<context>> get_active_contexts() const;
 
-  using current_type =
-      std::variant<std::monostate, const_file_handle, const_inode_handle>;
+  enum class current_operation { scanning, writing };
 
-  void set_current(current_type value) {
-    if (options_.track_current) {
-      current_.store(std::move(value));
+  struct current_item {
+    current_operation operation;
+    std::string path;
+  };
+
+  static constexpr file_size_t kLargeFileSize = 1024 * 1024;
+
+  template <typename F>
+  void set_current(current_operation operation, F&& make_path,
+                   bool important = false) {
+    if (tracks_current()) {
+      current_.update(
+          [&] { return current_item{operation, std::forward<F>(make_path)()}; },
+          important);
     }
   }
 
-  current_type get_current() const {
-    return options_.track_current ? current_.load() : current_type{};
+  std::optional<current_item> get_current() const {
+    return tracks_current() ? current_.get() : std::nullopt;
+  }
+
+  void clear_current() {
+    if (tracks_current()) {
+      current_.clear();
+    }
   }
 
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
@@ -145,6 +159,14 @@ class progress {
   // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 
   struct scan_progress {
+    static constexpr uint64_t kMinChunkSize = UINT64_C(1) << 15;
+
+    bool is_large_file(file_size_t size) const noexcept {
+      return std::cmp_greater_equal(size, 4 * kMinChunkSize) &&
+             std::cmp_greater_equal(
+                 size, 4 * chunk_size.load(std::memory_order_relaxed));
+    }
+
     std::atomic<size_t> scans{0};
     std::atomic<uint64_t> bytes{0};
     std::atomic<uint64_t> usec{0};
@@ -184,9 +206,8 @@ class progress {
   void add_context(std::shared_ptr<context> const& ctx) const;
 
   writer_progress_options const options_;
-  dwarfs::synchronized<current_type> current_;
+  sampled_current<current_item> current_;
   dwarfs::synchronized<status_function_type> status_fun_;
-  dwarfs::internal::activity_barrier status_activity_;
   dwarfs::synchronized<std::vector<std::weak_ptr<context>>> mutable contexts_;
 };
 

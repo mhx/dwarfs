@@ -47,7 +47,6 @@
 #include <dwarfs/error_fmt.h>
 #include <dwarfs/logger.h>
 #include <dwarfs/malloc_byte_buffer.h>
-#include <dwarfs/synchronized.h>
 #include <dwarfs/util.h>
 #include <dwarfs/writer/segmenter.h>
 #include <dwarfs/writer/writer_progress.h>
@@ -59,6 +58,7 @@
 #include <dwarfs/writer/internal/chunkable.h>
 #include <dwarfs/writer/internal/cyclic_hash.h>
 #include <dwarfs/writer/internal/progress.h>
+#include <dwarfs/writer/internal/sampled_current.h>
 
 #ifndef DWARFS_ENABLE_SEGMENTER_HOT_PATH_LOGGING
 #define DWARFS_ENABLE_SEGMENTER_HOT_PATH_LOGGING 0
@@ -1336,24 +1336,32 @@ class segmenter_progress : public progress::context {
       , bytes_total_{total_size} {}
 
   status get_status() const override {
-    auto f = current_file.load();
     status st;
     st.color = termcolor::GREEN;
     st.context = context_;
-    if (f) {
-      st.path.emplace(f.path_as_string());
-    }
+    st.path = current_file_.get();
     st.processed.emplace(bytes_processed.load());
     st.total.emplace(bytes_total_);
     return st;
   }
 
+  void set_current_file(chunkable const& chkable, file_size_t size) {
+    current_file_.update(
+        [&]() -> std::optional<std::string> {
+          if (auto f = chkable.get_file()) {
+            return f.path_as_string();
+          }
+          return std::nullopt;
+        },
+        size >= progress::kLargeFileSize);
+  }
+
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  dwarfs::synchronized<const_file_handle> current_file;
   std::atomic<uint64_t> bytes_processed{0};
   // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 
  private:
+  sampled_current<std::string> current_file_;
   std::string const context_;
   uint64_t const bytes_total_;
 };
@@ -1815,11 +1823,11 @@ void segmenter_base::process_source(chunkable& chkable, Source const& source) {
 DWARFS_NOINLINE void
 segmenter_base::add_chunkable_impl(chunkable& chkable,
                                    bool can_use_sparse_extents) {
-  if (chkable.size() > 0) {
+  if (auto const size = chkable.size(); size > 0) {
     LOG_TRACE << cfg_.context << "adding " << chkable.description();
 
     if (pctx_) {
-      pctx_->current_file.store(chkable.get_file());
+      pctx_->set_current_file(chkable, size);
     }
 
     if (can_use_sparse_extents && cfg_.enable_sparse_files) {

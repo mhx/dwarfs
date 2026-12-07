@@ -451,10 +451,16 @@ void file_scanner_<LoggerPolicy>::scan(file_handle p, bool track_hardlinks) {
   prog_.original_size += size_info.total;
   prog_.allocated_original_size += size_info.allocated;
 
+  if (prog_.tracks_current()) {
+    prog_.set_current(
+        progress::current_operation::scanning,
+        [&] { return p.path_as_string(); },
+        !opts_.hash_files && prog_.similarity.is_large_file(size_info.total));
+  }
+
   if (opts_.hash_files) {
     scan_dedupe(p, size_info);
   } else {
-    prog_.set_current(p);
     add_file(p);
     scan_inode(p, add_inode(p, __LINE__), true);
   }
@@ -866,7 +872,11 @@ void file_scanner_<LoggerPolicy>::hash_file(file_handle p,
     }
   }
 
-  prog_.set_current(p);
+  if (prog_.tracks_current()) {
+    prog_.set_current(
+        progress::current_operation::scanning,
+        [&] { return p.path_as_string(); }, prog_.hash.is_large_file(size));
+  }
   p.scan(mm, prog_, opts_.hash_files);
 }
 

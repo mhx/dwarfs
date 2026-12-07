@@ -404,26 +404,23 @@ class save_shared_files_visitor : public visitor_base {
 };
 
 std::string status_string(progress const& p, size_t width) {
-  auto cp = p.get_current();
-  std::string label, path;
+  auto current = p.get_current();
 
-  cp | match{
-           [&label, &path](const_file_handle const& fh) {
-             label = "scanning: ";
-             path = fh.path_as_string();
-           },
-           [&label, &path](const_inode_handle const& ih) {
-             label = "writing: ";
-             path = ih.any().path_as_string();
-           },
-           [](std::monostate) {},
-       };
+  if (!current) {
+    return {};
+  }
+
+  std::string label =
+      current->operation == progress::current_operation::scanning ? "scanning: "
+                                                                  : "writing: ";
+
+  auto& path = current->path;
 
   if (!path.empty()) {
     utf8_sanitize(path);
     shorten_path_string(
         path, static_cast<char>(std::filesystem::path::preferred_separator),
-        width - label.size());
+        width > label.size() ? width - label.size() : 0);
   }
 
   return label + path;
@@ -1580,6 +1577,7 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
     }
   }
 
+  prog.clear_current();
   prog.set_status_function(status_string);
 
   auto tree = std::make_optional<entry_storage>(options_.metadata);
@@ -1704,9 +1702,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
   wait_for_scanning_jobs.reset();
 
-  // stop progress briefly to avoid race while freezing entry storage
-  prog.set_current(std::monostate{});
-  prog.set_status_function_and_drain(
+  prog.clear_current();
+  prog.set_status_function(
       [](progress const&, size_t) { return "freezing entries"; });
 
   if (options_.remove_empty_dirs) {
@@ -1852,6 +1849,7 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
   LOG_INFO << "building blocks...";
 
+  prog.clear_current();
   prog.set_status_function(status_string);
 
   // TODO:
@@ -1959,7 +1957,11 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
           auto f = ino.any();
 
           if (auto size = f.size(); size > 0 && !f.is_invalid()) {
-            prog.set_current(ino);
+            prog.set_current(
+                progress::current_operation::writing,
+                [&] { return f.path_as_string(); },
+                mm && !options_.hollow_filesystem &&
+                    size >= progress::kLargeFileSize);
 
             auto for_each_fragment = [&](auto&& func) {
               file_off_t offset{0};
@@ -2016,8 +2018,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
   wait_for_background_jobs.reset();
 
-  prog.set_current(std::monostate{});
-  prog.set_status_function_and_drain(
+  prog.clear_current();
+  prog.set_status_function(
       [](progress const&, size_t) { return std::string(); });
 
   mdb.set_block_size(segmenter_factory_.get_block_size());
