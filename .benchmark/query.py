@@ -145,14 +145,24 @@ def walltime_chart(db_path, arch, binary_type, version, exclude, normalize, base
         },
     }
 
+    # Release-equivalent configurations for development builds (with a commit).
+    dev_release_configs = {
+        "standalone": {"clang-minsize-musl-libressl-lto"},
+        "universal": {"clang-minsize-musl-libressl-lto"},
+        "fuse-extract": {"clang-minsize-musl-minimal-libressl-lto"},
+    }
+
     exclude_re = re.compile(exclude) if exclude else None
 
-    def include_config(qconfig, qversion):
-        s = release_configs_by_version.get(qversion, release_configs_old).get(
-            binary_type
-        )
-        # print(f"include_config: {qconfig} {qversion} {s}")
-        return qconfig in s
+    def include_config(qconfig, qversion, qcommit):
+        if qcommit:
+            # An explicit version+commit entry overrides the development defaults.
+            configs = release_configs_by_version.get(
+                f"{qversion}+{qcommit}", dev_release_configs
+            )
+        else:
+            configs = release_configs_by_version.get(qversion, release_configs_old)
+        return qconfig in configs.get(binary_type, set())
 
     commit = None
     if version is not None and "+" in version:
@@ -170,7 +180,7 @@ def walltime_chart(db_path, arch, binary_type, version, exclude, normalize, base
         if exclude_re and exclude_re.search(doc["name"]):
             return False
         if version is None:
-            if not include_config(doc["config"], doc["version"]):
+            if not include_config(doc["config"], doc["version"], doc["commit"]):
                 return False
         else:
             if doc["version"] != version:
