@@ -461,7 +461,7 @@ if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
   _staticprefix="/opt/static-libs/$COMPILER/$_TARGET"
   if [[ "$BUILD_TYPE" == *-minimal-* ]] || [[ "$BUILD_TYPE" == *-small-* ]]; then
     _jemallocprefix="/opt/static-libs/$COMPILER-jemalloc-minimal/$_TARGET"
-    CMAKE_ARGS="${CMAKE_ARGS} -DJEMALLOC_HAS_STATS=OFF"
+    CMAKE_ARGS="${CMAKE_ARGS} -DJEMALLOC_HAS_STATS=OFF -DOPTIMIZE_FOR_SIZE=ON"
   else
     _jemallocprefix="/opt/static-libs/$COMPILER-jemalloc-full/$_TARGET"
     CMAKE_ARGS="${CMAKE_ARGS} -DJEMALLOC_HAS_STATS=ON"

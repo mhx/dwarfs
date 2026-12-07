@@ -398,6 +398,15 @@ endif()
 
 if(STATIC_BUILD_DO_NOT_USE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_definitions(dwarfs_extractor PRIVATE DWARFS_LEGACY_LINUX_KERNEL)
+
+  if(NOT OPTIMIZE_FOR_SIZE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # In the size-optimized release build, overall performance benefits
+    # significantly from aggressive entry_storage optimizations.
+    set_property(
+      SOURCE src/writer/internal/entry_storage.cpp
+      APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:MinSizeRel>:-O2>"
+    )
+  endif()
 endif()
 
 target_include_directories(dwarfs_common SYSTEM PRIVATE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/fsst>)

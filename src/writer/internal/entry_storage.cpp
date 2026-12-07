@@ -34,6 +34,8 @@
 #include <parallel_hashmap/phmap.h>
 
 #include <dwarfs/config.h>
+
+#include <dwarfs/compiler.h>
 #include <dwarfs/container/chunked_append_only_vector.h>
 #include <dwarfs/container/compact_packed_int_vector.h>
 #include <dwarfs/container/dense_value_index.h>
@@ -105,14 +107,14 @@ class memory_usage_dumper {
     bool is_tuple_field;
   };
 
-  void add(std::string_view label, std::size_t bytes,
-           std::optional<std::size_t> count = std::nullopt,
-           std::optional<std::size_t> capacity = std::nullopt) {
+  DWARFS_COLD void add(std::string_view label, std::size_t bytes,
+                       std::optional<std::size_t> count = std::nullopt,
+                       std::optional<std::size_t> capacity = std::nullopt) {
     sizes_.push_back({label, bytes, count, capacity, false});
   }
 
   template <typename T>
-  void add(std::string_view label, T const& vec) {
+  DWARFS_COLD void add(std::string_view label, T const& vec) {
     std::size_t const count = vec.size();
     std::size_t size_in_bytes = 0;
     std::optional<std::size_t> capacity_in_bytes;
@@ -144,15 +146,15 @@ class memory_usage_dumper {
   }
 
   template <typename T>
-  void add(std::string_view label, std::optional<T> const& vec) {
+  DWARFS_COLD void add(std::string_view label, std::optional<T> const& vec) {
     if (vec.has_value()) {
       add(label, *vec);
     }
   }
 
   template <typename T>
-  void add(std::string_view label,
-           container::chunked_append_only_vector<T> const& vec) {
+  DWARFS_COLD void add(std::string_view label,
+                       container::chunked_append_only_vector<T> const& vec) {
     static constexpr bool kIsInlineType = requires { vec[0].is_inline(); };
 
     auto size_in_bytes = sizeof(vec[0]) * vec.size();
@@ -171,7 +173,7 @@ class memory_usage_dumper {
   }
 
   template <typename TupleType>
-  void add_tuple_field_sizes(
+  DWARFS_COLD void add_tuple_field_sizes(
       segtor<TupleType> const& data,
       std::array<std::string_view, std::tuple_size_v<TupleType>> const&
           field_labels) {
@@ -184,8 +186,8 @@ class memory_usage_dumper {
     }
   }
 
-  void dump(std::ostream& os, std::string_view name,
-            std::optional<std::size_t> count = std::nullopt) const {
+  DWARFS_COLD void dump(std::ostream& os, std::string_view name,
+                        std::optional<std::size_t> count = std::nullopt) const {
     auto const total_bytes =
         std::accumulate(sizes_.begin(), sizes_.end(), 0ULL,
                         [](std::size_t acc, auto const& si) {
@@ -304,6 +306,10 @@ using flat_pinned_byte_span_index = container::basic_dense_value_index<
 
 struct shared_entry_data {
  public:
+  DWARFS_COLD shared_entry_data() = default;
+  DWARFS_COLD shared_entry_data(shared_entry_data&&) = default;
+  DWARFS_COLD ~shared_entry_data() = default;
+
   void drop_indices() {
     utf8_path_index_.reset();
 #ifdef DWARFS_HANDLE_NATIVE_PATHS
@@ -394,7 +400,7 @@ struct shared_entry_data {
 
   void add_dir_entry(dir_id parent, entry_type type, std::uint64_t entry_ix);
 
-  void dump(std::ostream& os) const;
+  DWARFS_COLD void dump(std::ostream& os) const;
 
   auto get_utf8_root_path_component() const -> std::string {
     std::string result;
@@ -762,10 +768,10 @@ class packed_entry_data {
     path_name_storage_tuple path_storage;
   };
 
-  explicit packed_entry_data(entry_type t)
+  DWARFS_COLD explicit packed_entry_data(entry_type t)
       : this_type_{t} {}
 
-  packed_entry_data(entry_type t, metadata_options const& options)
+  DWARFS_COLD packed_entry_data(entry_type t, metadata_options const& options)
       : this_type_{t}
       , keep_uid_{!options.uid.has_value()}
       , keep_gid_{!options.gid.has_value()}
@@ -781,6 +787,9 @@ class packed_entry_data {
       DWARFS_THROW(runtime_error, "invalid maximum inode timestamp");
     }
   }
+
+  DWARFS_COLD packed_entry_data(packed_entry_data&&) = default;
+  DWARFS_COLD ~packed_entry_data() = default;
 
   static constexpr std::size_t kNlinkMinusOneField = 0;
   static constexpr std::size_t kModeIndexField = 1;
@@ -831,7 +840,7 @@ class packed_entry_data {
     return {type, path_storage_index_.size()};
   }
 
-  void dump(std::ostream& os, std::string_view name) const;
+  DWARFS_COLD void dump(std::ostream& os, std::string_view name) const;
 
   void validate_stat(file_stat const& st) const;
 
@@ -1313,6 +1322,10 @@ class packed_inode_data {
       std::tuple<std::uint64_t, std::optional<std::uint64_t>,
                  similarity_hash_type, std::uint64_t>;
 
+  DWARFS_COLD packed_inode_data() = default;
+  DWARFS_COLD packed_inode_data(packed_inode_data&&) = default;
+  DWARFS_COLD ~packed_inode_data() = default;
+
   inode_id create() {
     auto const id = inode_num_.size();
     files_for_inode_.emplace_back();
@@ -1542,7 +1555,7 @@ class packed_inode_data {
     return nullptr;
   }
 
-  void dump_similarity(
+  DWARFS_COLD void dump_similarity(
       inode_id id, std::ostream& os,
       std::function<std::string(fragment_category)> const& catlabel) const {
     auto const info = similarity_info_.at(id.index());
@@ -1600,7 +1613,7 @@ class packed_inode_data {
     nilsimsa_hash_data_.clear();
   }
 
-  void dump(std::ostream& os) const;
+  DWARFS_COLD void dump(std::ostream& os) const;
 
  private:
   [[nodiscard]] std::optional<std::size_t>
@@ -2532,8 +2545,8 @@ class entry_storage_ final : public entry_storage::entry_impl {
     }
   }
 
-  void dump(std::ostream& os) const override;
-  void dump_events(std::ostream& os) const override;
+  DWARFS_COLD void dump(std::ostream& os) const override;
+  DWARFS_COLD void dump_events(std::ostream& os) const override;
 
  private:
   template <typename KeyFn>
@@ -3021,7 +3034,7 @@ class inode_storage_ final : public entry_storage::inode_impl {
     return inodes_.get_nilsimsa_hash(id, cat);
   }
 
-  void
+  DWARFS_COLD void
   dump_inode_similarity(inode_id id, std::ostream& os,
                         std::function<std::string(fragment_category)> const&
                             catlabel) const override {
@@ -3047,8 +3060,8 @@ class inode_storage_ final : public entry_storage::inode_impl {
     }
   }
 
-  void dump(std::ostream& os) const override;
-  void dump_events(std::ostream& os) const override;
+  DWARFS_COLD void dump(std::ostream& os) const override;
+  DWARFS_COLD void dump_events(std::ostream& os) const override;
 
  private:
   packed_inode_data inodes_;
