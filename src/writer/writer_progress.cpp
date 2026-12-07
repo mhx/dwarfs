@@ -37,11 +37,19 @@ namespace dwarfs::writer {
 using namespace dwarfs::internal;
 
 writer_progress::writer_progress()
-    : prog_{std::make_unique<internal::progress>()} {}
+    : writer_progress(writer_progress_options{}) {}
+
+writer_progress::writer_progress(writer_progress_options const& options)
+    : prog_{std::make_unique<internal::progress>(options)} {}
 
 writer_progress::writer_progress(update_function_type func,
                                  std::chrono::microseconds interval)
-    : prog_{std::make_unique<internal::progress>()}
+    : writer_progress(std::move(func), interval, writer_progress_options{}) {}
+
+writer_progress::writer_progress(update_function_type func,
+                                 std::chrono::microseconds interval,
+                                 writer_progress_options const& options)
+    : prog_{std::make_unique<internal::progress>(options)}
     , running_(true)
     , thread_([this, interval, func = std::move(func)] mutable {
       set_thread_name("progress");

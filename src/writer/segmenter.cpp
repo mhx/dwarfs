@@ -1818,14 +1818,18 @@ segmenter_base::add_chunkable_impl(chunkable& chkable,
   if (chkable.size() > 0) {
     LOG_TRACE << cfg_.context << "adding " << chkable.description();
 
-    pctx_->current_file.store(chkable.get_file());
+    if (pctx_) {
+      pctx_->current_file.store(chkable.get_file());
+    }
 
     if (can_use_sparse_extents && cfg_.enable_sparse_files) {
       for (auto const& ext : chkable.extents()) {
         if (ext.kind() == extent_kind::hole) {
           auto const size_in_bytes = ext.size();
           chkable.add_hole(size_in_bytes);
-          pctx_->bytes_processed += size_in_bytes;
+          if (pctx_) {
+            pctx_->bytes_processed += size_in_bytes;
+          }
         } else {
           process_source(chkable, ext);
         }
@@ -1865,9 +1869,9 @@ void segmenter_<LoggerPolicy, SegmentingPolicy>::process_data(
     // no point dealing with hashing, just write it out
     add_data(chkable, data, 0, size_in_frames);
     finish_chunk(chkable);
-    auto const size_in_bytes = data.size_in_bytes();
-    prog_.total_bytes_read += size_in_bytes;
-    pctx_->bytes_processed += size_in_bytes;
+    if (pctx_) {
+      pctx_->bytes_processed += data.size_in_bytes();
+    }
   } else {
     segment_and_add_data(chkable, data, size_in_frames);
   }
@@ -2102,21 +2106,12 @@ segmenter_<LoggerPolicy, SegmentingPolicy>::segment_and_add_data(
 
   match_vector matches;
 
-  // // TODO: we have multiple segmenter threads, so this doesn't fly anymore
-  // auto total_bytes_read_before = prog_.total_bytes_read.load();
-  // prog_.current_offset.store(
-  //     frames_to_bytes(offset_in_frames)); // TODO: what do we do with this?
-  // prog_.current_size.store(frames_to_bytes(size_in_frames)); // TODO
-
-  // TODO: how can we reasonably update the top progress bar with
-  //       multiple concurrent segmenters?
-
   auto update_progress = [this, last_offset = static_cast<file_off_t>(0)](
                              file_off_t offset) mutable {
-    auto bytes = frames_to_bytes(offset - last_offset);
-    prog_.total_bytes_read += bytes;
-    pctx_->bytes_processed += bytes;
-    last_offset = offset;
+    if (pctx_) {
+      pctx_->bytes_processed += frames_to_bytes(offset - last_offset);
+      last_offset = offset;
+    }
   };
 
   auto add_frames = [&](file_size_t num,

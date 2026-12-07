@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -143,6 +144,87 @@ std::vector<std::string> lines(std::string const& frame) {
 }
 
 } // namespace
+
+TEST(writer_progress, detailed_tracking_options) {
+  using dwarfs::writer::internal::const_file_handle;
+  using dwarfs::writer::internal::const_inode_handle;
+
+  struct counting_context : active_context {
+    explicit counting_context(size_t& constructions) { ++constructions; }
+  };
+
+  for (bool track_current : {false, true}) {
+    SCOPED_TRACE(track_current);
+
+    for (bool track_contexts : {false, true}) {
+      SCOPED_TRACE(track_contexts);
+
+      writer_progress progress(writer_progress_options{
+          .track_current = track_current, .track_contexts = track_contexts});
+      auto& p = progress.get_internal();
+
+      EXPECT_TRUE(std::holds_alternative<std::monostate>(p.get_current()));
+      p.set_current(const_file_handle{});
+      EXPECT_EQ(track_current,
+                std::holds_alternative<const_file_handle>(p.get_current()));
+      p.set_current(const_inode_handle{});
+      EXPECT_EQ(track_current,
+                std::holds_alternative<const_inode_handle>(p.get_current()));
+      p.set_current(std::monostate{});
+      EXPECT_TRUE(std::holds_alternative<std::monostate>(p.get_current()));
+
+      size_t constructions{0};
+      auto ctx = p.create_context<counting_context>(constructions);
+      EXPECT_EQ(static_cast<bool>(ctx), track_contexts);
+      EXPECT_EQ(constructions, track_contexts ? 1 : 0);
+      EXPECT_EQ(p.get_active_contexts().size(), track_contexts ? 1 : 0);
+
+      // Summary counters are independent of detailed tracking.
+      p.files_scanned += 42;
+      ++p.errors;
+      EXPECT_EQ(p.files_scanned.load(), 42);
+      EXPECT_EQ(progress.errors(), 1);
+    }
+  }
+}
+
+TEST(writer_progress, detailed_tracking_enabled_by_default) {
+  writer_progress progress;
+  auto& p = progress.get_internal();
+  using dwarfs::writer::internal::const_file_handle;
+  p.set_current(const_file_handle{});
+  EXPECT_TRUE(std::holds_alternative<const_file_handle>(p.get_current()));
+  auto ctx = p.create_context<active_context>();
+  ASSERT_TRUE(ctx);
+  EXPECT_EQ(p.get_active_contexts().size(), 1);
+}
+
+TEST(console_writer, quiet_modes_keep_final_summary) {
+  test_iolayer plain;
+  auto const& plain_io = plain.get();
+  writer_progress reference;
+  populate(reference);
+  console_writer plain_writer(plain_io.term, plain.err_stream(), *plain_io.os,
+                              {.progress = console_writer::NONE},
+                              {.threshold = logger::INFO});
+  plain_writer.update(reference, true);
+  auto const summary = plain.err();
+  ASSERT_FALSE(summary.empty());
+
+  for (auto const mode : {console_writer::NONE, console_writer::SIMPLE}) {
+    SCOPED_TRACE(mode);
+
+    test_iolayer t;
+    auto const& io = t.get();
+    writer_progress progress(writer_progress_options{.track_current = false,
+                                                     .track_contexts = false});
+    populate(progress);
+    console_writer cw(io.term, t.err_stream(), *io.os, {.progress = mode},
+                      {.threshold = logger::INFO});
+    cw.update(progress, true);
+    EXPECT_TRUE(t.err().ends_with(summary)) << t.err();
+  }
+}
 
 TEST(console_writer, fits_all_modes_and_widths) {
   for (auto const mode : {console_writer::NORMAL, console_writer::REWRITE}) {

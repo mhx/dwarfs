@@ -39,13 +39,23 @@ class progress;
 
 } // namespace internal
 
+struct writer_progress_options {
+  // Track the top-level current file or inode.
+  bool track_current{true};
+  // Track detailed contexts, including their paths and counters.
+  bool track_contexts{true};
+};
+
 class writer_progress {
  public:
   using update_function_type = std::function<void(writer_progress&, bool)>;
 
   writer_progress();
+  explicit writer_progress(writer_progress_options const& options);
   writer_progress(update_function_type func,
                   std::chrono::microseconds interval);
+  writer_progress(update_function_type func, std::chrono::microseconds interval,
+                  writer_progress_options const& options);
 
   writer_progress(writer_progress const&) = delete;
   writer_progress& operator=(writer_progress const&) = delete;

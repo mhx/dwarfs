@@ -404,7 +404,7 @@ class save_shared_files_visitor : public visitor_base {
 };
 
 std::string status_string(progress const& p, size_t width) {
-  auto cp = p.current.load();
+  auto cp = p.get_current();
   std::string label, path;
 
   cp | match{
@@ -1705,7 +1705,7 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
   wait_for_scanning_jobs.reset();
 
   // stop progress briefly to avoid race while freezing entry storage
-  prog.current.store(std::monostate{});
+  prog.set_current(std::monostate{});
   prog.set_status_function_and_drain(
       [](progress const&, size_t) { return "freezing entries"; });
 
@@ -1959,7 +1959,7 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
           auto f = ino.any();
 
           if (auto size = f.size(); size > 0 && !f.is_invalid()) {
-            prog.current.store(ino);
+            prog.set_current(ino);
 
             auto for_each_fragment = [&](auto&& func) {
               file_off_t offset{0};
@@ -2016,7 +2016,7 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
   wait_for_background_jobs.reset();
 
-  prog.current.store(std::monostate{});
+  prog.set_current(std::monostate{});
   prog.set_status_function_and_drain(
       [](progress const&, size_t) { return std::string(); });
 

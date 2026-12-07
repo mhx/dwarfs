@@ -138,7 +138,7 @@ std::shared_ptr<scanner_progress>
 inode_scanner::make_progress_context(std::string_view context,
                                      file_view const& mm, progress& prog,
                                      size_t min_size) const {
-  if (mm) {
+  if (prog.tracks_contexts() && mm) {
     if (auto size = mm.size(); std::cmp_greater_equal(size, min_size)) {
       return prog.create_context<scanner_progress>(
           context, path_to_utf8_string_sanitized(mm.path()), size);

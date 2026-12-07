@@ -32,6 +32,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -43,6 +44,7 @@
 #include <dwarfs/writer/internal/entry_handle.h>
 #include <dwarfs/writer/internal/inode_handle.h>
 #include <dwarfs/writer/internal/speedometer.h>
+#include <dwarfs/writer/writer_progress.h>
 
 namespace dwarfs::writer {
 
@@ -76,7 +78,7 @@ class progress {
   using status_function_type =
       std::function<std::string(progress const&, size_t)>;
 
-  progress();
+  explicit progress(writer_progress_options const& options = {});
   ~progress();
 
   void set_status_function(status_function_type status_fun);
@@ -84,10 +86,16 @@ class progress {
 
   std::string status(size_t max_len);
 
+  bool tracks_contexts() const noexcept { return options_.track_contexts; }
+
+  // Returns an empty pointer when detailed contexts are disabled.
   template <typename T, typename... Args>
   std::shared_ptr<T> create_context(Args&&... args) const {
-    auto ctx = std::make_shared<T>(std::forward<Args>(args)...);
-    add_context(ctx);
+    std::shared_ptr<T> ctx;
+    if (tracks_contexts()) {
+      ctx = std::make_shared<T>(std::forward<Args>(args)...);
+      add_context(ctx);
+    }
     return ctx;
   }
 
@@ -96,11 +104,17 @@ class progress {
   using current_type =
       std::variant<std::monostate, const_file_handle, const_inode_handle>;
 
+  void set_current(current_type value) {
+    if (options_.track_current) {
+      current_.store(std::move(value));
+    }
+  }
+
+  current_type get_current() const {
+    return options_.track_current ? current_.load() : current_type{};
+  }
+
   // NOLINTBEGIN(cppcoreguidelines-non-private-member-variables-in-classes)
-  dwarfs::synchronized<current_type> current;
-  std::atomic<uint64_t> total_bytes_read{0};
-  std::atomic<file_size_t> current_size{0};
-  std::atomic<file_off_t> current_offset{0};
   std::atomic<size_t> files_found{0};
   std::atomic<size_t> files_scanned{0};
   std::atomic<size_t> dirs_found{0};
@@ -169,6 +183,8 @@ class progress {
  private:
   void add_context(std::shared_ptr<context> const& ctx) const;
 
+  writer_progress_options const options_;
+  dwarfs::synchronized<current_type> current_;
   dwarfs::synchronized<status_function_type> status_fun_;
   dwarfs::internal::activity_barrier status_activity_;
   dwarfs::synchronized<std::vector<std::weak_ptr<context>>> mutable contexts_;

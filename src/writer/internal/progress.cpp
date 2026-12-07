@@ -30,7 +30,9 @@
 
 namespace dwarfs::writer::internal {
 
-progress::progress() = default;
+progress::progress(writer_progress_options const& options)
+    : options_{options} {}
+
 progress::~progress() = default;
 
 void progress::add_context(std::shared_ptr<context> const& ctx) const {
@@ -40,6 +42,10 @@ void progress::add_context(std::shared_ptr<context> const& ctx) const {
 auto progress::get_active_contexts() const
     -> std::vector<std::shared_ptr<context>> {
   std::vector<std::shared_ptr<context>> rv;
+
+  if (!tracks_contexts()) {
+    return rv;
+  }
 
   rv.reserve(16);
 

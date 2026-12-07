@@ -253,7 +253,7 @@ void basic_file_handle<Mut>::scan(file_view const& mm, internal::progress& prog,
       std::shared_ptr<scanner_progress> pctx;
       auto const chunk_size = prog.hash.chunk_size.load();
 
-      if (std::cmp_greater_equal(s, 4 * chunk_size)) {
+      if (prog.tracks_contexts() && std::cmp_greater_equal(s, 4 * chunk_size)) {
         pctx = prog.create_context<scanner_progress>(
             termcolor::MAGENTA, kHashContext, this->path_as_string(), s);
       }

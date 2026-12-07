@@ -454,7 +454,7 @@ void file_scanner_<LoggerPolicy>::scan(file_handle p, bool track_hardlinks) {
   if (opts_.hash_files) {
     scan_dedupe(p, size_info);
   } else {
-    prog_.current.store(p);
+    prog_.set_current(p);
     add_file(p);
     scan_inode(p, add_inode(p, __LINE__), true);
   }
@@ -866,7 +866,7 @@ void file_scanner_<LoggerPolicy>::hash_file(file_handle p,
     }
   }
 
-  prog_.current.store(p);
+  prog_.set_current(p);
   p.scan(mm, prog_, opts_.hash_files);
 }
 

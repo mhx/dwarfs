@@ -298,8 +298,10 @@ class raw_fsblock : public fsblock::impl {
         boost::chrono::duration<double> const duration =
             boost::chrono::thread_clock::now() - start;
 
-        pctx_->bytes_in += data_.size();
-        pctx_->bytes_out += tmp.size();
+        if (pctx_) {
+          pctx_->bytes_in += data_.size();
+          pctx_->bytes_out += tmp.size();
+        }
 
         {
           std::lock_guard lock(mx_);
@@ -571,8 +573,10 @@ class rewritten_fsblock : public fsblock::impl {
       boost::chrono::duration<double> const duration =
           boost::chrono::thread_clock::now() - start;
 
-      pctx_->bytes_in += orig_size;
-      pctx_->bytes_out += block.size();
+      if (pctx_) {
+        pctx_->bytes_in += orig_size;
+        pctx_->bytes_out += block.size();
+      }
 
       {
         std::lock_guard queue_lock(queue_mx_);
@@ -912,7 +916,7 @@ filesystem_writer_<LoggerPolicy>::compressor_for_category(
 template <typename LoggerPolicy>
 std::shared_ptr<compression_progress>
 filesystem_writer_<LoggerPolicy>::ensure_progress_context_nolock() {
-  if (!pctx_) {
+  if (prog_.tracks_contexts() && !pctx_) {
     pctx_ = prog_.create_context<compression_progress>();
   }
   return pctx_;
@@ -926,7 +930,7 @@ void filesystem_writer_<LoggerPolicy>::write_block_impl(
 
   std::shared_ptr<compression_progress> pctx;
 
-  {
+  if (prog_.tracks_contexts()) {
     std::lock_guard lock(mx_);
 
     pctx = ensure_progress_context_nolock();

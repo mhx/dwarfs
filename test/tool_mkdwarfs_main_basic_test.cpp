@@ -1993,6 +1993,47 @@ TEST(mkdwarfs_test, low_memory_limit) {
   }
 }
 
+TEST(mkdwarfs_test, quiet_progress_modes_build_and_rewrite) {
+  for (auto const* mode :
+       {"--no-progress", "--progress=none", "--progress=simple"}) {
+    SCOPED_TRACE(mode);
+    auto t = mkdwarfs_tester::create_empty();
+    t.add_root_dir();
+    std::string const data(128 * 1024, 'x');
+    t.os->add_file("/file", data);
+    t.os->add_file("/duplicate", data);
+
+    ASSERT_EQ(0, t.run({"-i", "/", "-o", "test.dwarfs", "-l4", mode,
+                        "--log-level=info"}))
+        << t.err();
+    EXPECT_THAT(t.err(), ::testing::HasSubstr("compressed filesystem:"));
+
+    auto image = t.fa->get_file("test.dwarfs");
+    ASSERT_TRUE(image);
+
+    for (auto const* recompress : {"--recompress=all", "--recompress=none"}) {
+      SCOPED_TRACE(recompress);
+
+      auto rewrite = mkdwarfs_tester::create_with_image(*image, "test.dwarfs");
+      ASSERT_EQ(0, rewrite.run({"-i", "test.dwarfs", "-o", "-", recompress,
+                                "-l4", mode, "--log-level=info"}))
+          << rewrite.err();
+      EXPECT_THAT(rewrite.err(),
+                  ::testing::HasSubstr("compressed filesystem:"));
+      auto fs = rewrite.fs_from_stdout();
+
+      for (auto const* path : {"/file", "/duplicate"}) {
+        auto entry = fs.find(path);
+        ASSERT_TRUE(entry);
+        std::string buffer(data.size(), '\0');
+        ASSERT_EQ(buffer.size(), fs.read(entry->inode().inode_num(),
+                                         buffer.data(), buffer.size()));
+        EXPECT_EQ(data, buffer);
+      }
+    }
+  }
+}
+
 TEST(mkdwarfs_test, block_number_out_of_range) {
   mkdwarfs_tester t;
   EXPECT_EQ(0, t.run({"-i", "/", "-o", "-", "-l4"})) << t.err();

@@ -1982,7 +1982,16 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                             std::numeric_limits<size_t>::max(),
                             compress_niceness);
 
-  writer::writer_progress prog(std::move(updater), interval);
+  bool const live_progress = cwopts.progress == writer::console_writer::ASCII ||
+                             cwopts.progress == writer::console_writer::UNICODE;
+
+  writer::writer_progress prog(
+      std::move(updater), interval,
+      {
+          .track_current =
+              live_progress && cwopts.display == writer::console_writer::NORMAL,
+          .track_contexts = live_progress,
+      });
 
   // No more streaming to iol.err after this point as this would
   // cause a race with the progress thread.
