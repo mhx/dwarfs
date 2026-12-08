@@ -32,7 +32,6 @@
 #include <chrono>
 #include <exception>
 #include <future>
-#include <iterator>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
@@ -55,7 +54,6 @@
 
 #include <dwarfs/internal/fs_section.h>
 #include <dwarfs/internal/lru_cache.h>
-#include <dwarfs/internal/value_stream_quantile_estimator.h>
 #include <dwarfs/internal/worker_group.h>
 #include <dwarfs/reader/internal/block_cache.h>
 #include <dwarfs/reader/internal/block_cache_byte_buffer_factory.h>
@@ -150,8 +148,6 @@ class lru_sequential_access_detector : public sequential_access_detector {
 
 class block_request {
  public:
-  block_request() = default;
-
   block_request(size_t begin, size_t end, std::promise<block_range>&& promise)
       : begin_(begin)
       , end_(end)
@@ -188,23 +184,10 @@ class block_request_set {
 
   ~block_request_set() { assert(queue_.empty()); }
 
-  size_t range_end() const { return range_end_; }
-
   void add(size_t begin, size_t end, std::promise<block_range>&& promise) {
-    range_end_ = std::max(end, range_end_);
-
     queue_.emplace_back(begin, end, std::move(promise));
     // NOLINTNEXTLINE(modernize-use-ranges)
     std::push_heap(queue_.begin(), queue_.end());
-  }
-
-  void merge(block_request_set& other) {
-    queue_.reserve(queue_.size() + other.queue_.size());
-    std::ranges::move(other.queue_, std::back_inserter(queue_));
-    other.queue_.clear();
-    // NOLINTNEXTLINE(modernize-use-ranges)
-    std::make_heap(queue_.begin(), queue_.end());
-    range_end_ = std::max(range_end_, other.range_end_);
   }
 
   block_request get() {
@@ -223,7 +206,6 @@ class block_request_set {
 
  private:
   std::vector<block_request> queue_;
-  size_t range_end_{0};
   std::shared_ptr<cached_block> block_;
   size_t const block_no_;
 };
@@ -328,7 +310,6 @@ class block_cache_ final : public block_cache::impl {
     LOG_VERBOSE << "blocks evicted: " << blocks_evicted_.load();
     LOG_VERBOSE << "blocks reinserted: " << blocks_reinserted_.load();
     LOG_VERBOSE << "blocks tidied: " << blocks_tidied_.load();
-    LOG_VERBOSE << "request sets merged: " << sets_merged_.load();
     LOG_VERBOSE << "total requests: " << range_requests_.load();
     LOG_VERBOSE << "sequential prefetches: " << sequential_prefetches_.load();
     LOG_VERBOSE << "active hits (fast): " << active_hits_fast_.load();
@@ -346,14 +327,6 @@ class block_cache_ final : public block_cache::impl {
     LOG_VERBOSE << "slow hit rate: " << fmt::format("{:.3f}", slow_hit_rate)
                 << "%";
     LOG_VERBOSE << "miss rate: " << fmt::format("{:.3f}", miss_rate) << "%";
-
-    LOG_VERBOSE << "expired active requests: " << active_expired_.load();
-
-    auto pct = [&](double p) { return active_set_size_.quantile(p / 100.0); };
-
-    LOG_VERBOSE << "active set size p50: " << pct(50) << ", p75: " << pct(75)
-                << ", p90: " << pct(90) << ", p95: " << pct(95)
-                << ", p99: " << pct(99);
   }
 
   size_t block_count() const override { return block_.size(); }
@@ -473,82 +446,24 @@ class block_cache_ final : public block_cache::impl {
 
     auto const range_end = offset + size;
 
-    // See if the block is currently active (about-to-be decompressed)
-    auto ia = active_.find(block_no);
+    // Each active block has exactly one request set and one worker job.
+    if (auto ia = active_.find(block_no); ia != active_.end()) {
+      LOG_TRACE << "block " << block_no << " found in active set";
 
-    std::shared_ptr<block_request_set> brs;
+      auto const& brs = ia->second;
+      auto block = brs->block();
 
-    if (ia != active_.end()) {
-      LOG_TRACE << "active sets found for block " << block_no;
-
-      bool add_to_set = false;
-
-      // Try to find a suitable request set to hook on to
-      auto end =
-          std::remove_if(ia->second.begin(), ia->second.end(),
-                         [&brs, range_end, &add_to_set](
-                             std::weak_ptr<block_request_set> const& wp) {
-                           if (auto rs = wp.lock()) {
-                             bool can_add_to_set = range_end <= rs->range_end();
-
-                             if (!brs || (can_add_to_set && !add_to_set)) {
-                               brs = std::move(rs);
-                               add_to_set = can_add_to_set;
-                             }
-                             return false;
-                           }
-                           return true;
-                         });
-
-      if (end != ia->second.end()) {
-        active_expired_.fetch_add(std::distance(end, ia->second.end()),
-                                  std::memory_order_relaxed);
-
-        // Remove all expired weak pointers
-        ia->second.erase(end, ia->second.end());
+      if (range_end <= block->range_end()) {
+        // We're done.
+        promise.set_value(block_range(std::move(block), offset, size));
+        active_hits_fast_.fetch_add(1, std::memory_order_relaxed);
+      } else {
+        // Extend the existing set.
+        brs->add(offset, range_end, std::move(promise));
+        active_hits_slow_.fetch_add(1, std::memory_order_relaxed);
       }
 
-      if (ia->second.empty()) {
-        // No request sets left at all? M'kay.
-        assert(!brs);
-        active_.erase(ia);
-      } else if (brs) {
-        // That's the one
-        // Check if by any chance the block has already
-        // been decompressed far enough to fulfill the
-        // promise immediately, otherwise add a new
-        // request to the request set.
-
-        LOG_TRACE << "block " << block_no << " found in active set";
-
-        auto block = brs->block();
-
-        if (range_end <= block->range_end()) {
-          // We can immediately satisfy the promise
-          promise.set_value(block_range(std::move(block), offset, size));
-          active_hits_fast_.fetch_add(1, std::memory_order_relaxed);
-        } else {
-          if (!add_to_set) {
-            // Make a new set for the same block
-            brs =
-                std::make_shared<block_request_set>(std::move(block), block_no);
-          }
-
-          // Promise will be fulfilled asynchronously
-          brs->add(offset, range_end, std::move(promise));
-          active_hits_slow_.fetch_add(1, std::memory_order_relaxed);
-
-          if (!add_to_set) {
-            ia->second.emplace_back(brs);
-            active_set_size_.add(ia->second.size());
-            enqueue_job(std::move(brs));
-          }
-        }
-
-        return future;
-      }
-
-      LOG_TRACE << "block " << block_no << " not found in active set";
+      return future;
     }
 
     // If this block was previously evicted, but isn't yet expired,
@@ -570,17 +485,9 @@ class block_cache_ final : public block_cache::impl {
         promise.set_value(block_range(std::move(block), offset, size));
         cache_hits_fast_.fetch_add(1, std::memory_order_relaxed);
       } else {
-        // Make a new set for the block
-        brs = std::make_shared<block_request_set>(std::move(block), block_no);
-
-        // Promise will be fulfilled asynchronously
-        brs->add(offset, range_end, std::move(promise));
         cache_hits_slow_.fetch_add(1, std::memory_order_relaxed);
-
-        auto& active = active_[block_no];
-        active.emplace_back(brs);
-        active_set_size_.add(active.size());
-        enqueue_job(std::move(brs));
+        start_request_set(block_no, std::move(block), offset, range_end,
+                          std::move(promise));
       }
 
       return future;
@@ -651,6 +558,8 @@ class block_cache_ final : public block_cache::impl {
 
   void create_cached_block(size_t block_no, std::promise<block_range>&& promise,
                            size_t offset, size_t range_end) const {
+    std::shared_ptr<cached_block> block;
+
     try {
       auto const& section = DWARFS_NOTHROW(block_.at(block_no));
 
@@ -658,7 +567,7 @@ class block_cache_ final : public block_cache::impl {
           LOG_GET_LOGGER, section, section.segment(mm_), buffer_factory_,
           options_.disable_block_integrity_check);
 
-      std::shared_ptr<cached_block> block{
+      block = std::shared_ptr<cached_block>{
           unique.release(),
           [stats = std::weak_ptr<block_decompression_stats>{block_stats_},
            deleter = std::move(unique.get_deleter())](auto* p) {
@@ -669,20 +578,42 @@ class block_cache_ final : public block_cache::impl {
           }};
 
       blocks_created_.fetch_add(1, std::memory_order_relaxed);
-
-      // Make a new set for the block
-      auto brs =
-          std::make_shared<block_request_set>(std::move(block), block_no);
-
-      // Promise will be fulfilled asynchronously
-      brs->add(offset, range_end, std::move(promise));
-
-      auto& active = active_[block_no];
-      active.emplace_back(brs);
-      active_set_size_.add(active.size());
-      enqueue_job(std::move(brs));
     } catch (...) {
       promise.set_exception(std::current_exception());
+      return;
+    }
+
+    start_request_set(block_no, std::move(block), offset, range_end,
+                      std::move(promise));
+  }
+
+  // Must be called with mx_ held.
+  void start_request_set(size_t block_no, std::shared_ptr<cached_block> block,
+                         size_t offset, size_t range_end,
+                         std::promise<block_range>&& promise) const {
+    std::shared_ptr<block_request_set> brs;
+
+    try {
+      brs = std::make_shared<block_request_set>(std::move(block), block_no);
+      brs->add(offset, range_end, std::move(promise));
+
+      auto [it, inserted] = active_.emplace(block_no, brs);
+      DWARFS_CHECK(inserted, "block already active");
+
+      try {
+        enqueue_job(brs);
+      } catch (...) {
+        active_.erase(it);
+        throw;
+      }
+    } catch (...) {
+      // Depending on where submission failed, the promise is either still
+      // with the caller or it has been transferred to the request set.
+      if (brs && !brs->empty()) {
+        brs->get().error(std::current_exception());
+      } else {
+        promise.set_exception(std::current_exception());
+      }
     }
   }
 
@@ -704,61 +635,43 @@ class block_cache_ final : public block_cache::impl {
 
     std::shared_lock lock(mx_wg_);
 
-    // Lambda needs to be mutable so we can actually move out of it
-    wg_.add_job(
-        [this, brs = std::move(brs)] mutable { process_job(std::move(brs)); });
+    if (!wg_.add_job([this, brs = std::move(brs)] { process_job(*brs); })) {
+      DWARFS_THROW(runtime_error, "block cache worker group is stopped");
+    }
   }
 
-  void process_job(std::shared_ptr<block_request_set> brs) const {
+  void process_job(block_request_set& brs) const {
     PERFMON_CLS_SCOPED_SECTION(process)
 
-    auto block_no = brs->block_no();
+    auto block_no = brs.block_no();
     PERFMON_SET_CONTEXT(block_no)
 
     LOG_TRACE << "processing block " << block_no;
 
-    // Check if another worker is already processing this block
-    {
-      auto decompressing = decompressing_.lock();
-
-      auto di = decompressing->find(block_no);
-
-      if (di != decompressing->end()) {
-        std::lock_guard lock(mx_);
-
-        if (auto other = di->second.lock()) {
-          LOG_TRACE << "merging sets for block " << block_no;
-          other->merge(*brs);
-          sets_merged_.fetch_add(1, std::memory_order_relaxed);
-          brs.reset();
-          return;
-        }
-      }
-
-      (*decompressing)[block_no] = brs;
-    }
-
-    auto block = brs->block();
+    auto block = brs.block();
 
     for (;;) {
-      block_request req;
-      bool is_last_req = false;
+      std::unique_lock lock(mx_);
 
-      // Fetch the next request, if any
-      {
-        std::lock_guard lock(mx_);
-
-        if (brs->empty()) {
-          // This is absolutely crucial! At this point, we can no longer
-          // allow other code to add to this request set, so we need to
-          // expire all weak pointer from within this critial section.
-          brs.reset();
-          break;
+      if (brs.empty()) {
+        // Publish the completed block and remove the request set.
+        if (tidy_config_.strategy == cache_tidy_strategy::EXPIRY_TIME) {
+          block->touch();
         }
 
-        req = brs->get();
-        is_last_req = brs->empty();
+        LOG_DEBUG << "inserting block " << block_no << " into cache";
+
+        cache_.set(block_no, std::move(block));
+        evicted_blocks_.erase(block_no);
+        active_.erase(block_no);
+        return;
       }
+
+      auto req = brs.get();
+      bool const is_last_req = brs.empty();
+
+      // Leave the set active and allow readers to extend it.
+      lock.unlock();
 
       // Process this request!
 
@@ -794,21 +707,6 @@ class block_cache_ final : public block_cache::impl {
       } catch (...) {
         req.error(std::current_exception());
       }
-    }
-
-    // Finally, put the block into the cache; it might already be
-    // in there, in which case we just promote it to the front of
-    // the LRU queue.
-    {
-      std::lock_guard lock(mx_);
-
-      if (tidy_config_.strategy == cache_tidy_strategy::EXPIRY_TIME) {
-        block->touch();
-      }
-
-      LOG_DEBUG << "inserting block " << block_no << " into cache";
-
-      cache_.set(block_no, std::move(block));
     }
   }
 
@@ -861,17 +759,12 @@ class block_cache_ final : public block_cache::impl {
   mutable std::mutex mx_;
   mutable lru_type cache_;
   mutable fast_map_type<size_t, std::weak_ptr<cached_block>> evicted_blocks_;
-  mutable fast_map_type<size_t, std::vector<std::weak_ptr<block_request_set>>>
-      active_;
+  mutable fast_map_type<size_t, std::shared_ptr<block_request_set>> active_;
   periodic_executor tidy_runner_;
-
-  mutable synchronized<fast_map_type<size_t, std::weak_ptr<block_request_set>>>
-      decompressing_;
 
   mutable std::atomic<size_t> blocks_created_{0};
   mutable std::atomic<size_t> blocks_evicted_{0};
   mutable std::atomic<size_t> blocks_reinserted_{0};
-  mutable std::atomic<size_t> sets_merged_{0};
   mutable std::atomic<size_t> range_requests_{0};
   mutable std::atomic<size_t> active_hits_fast_{0};
   mutable std::atomic<size_t> active_hits_slow_{0};
@@ -880,10 +773,7 @@ class block_cache_ final : public block_cache::impl {
   std::shared_ptr<block_decompression_stats> block_stats_{
       std::make_shared<block_decompression_stats>()};
   mutable std::atomic<size_t> blocks_tidied_{0};
-  mutable std::atomic<size_t> active_expired_{0};
   mutable std::atomic<size_t> sequential_prefetches_{0};
-  mutable value_stream_quantile_estimator active_set_size_{0.5, 0.75, 0.9, 0.95,
-                                                           0.99};
 
   mutable std::shared_mutex mx_wg_;
   mutable worker_group wg_;
