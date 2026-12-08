@@ -15,6 +15,8 @@ import datetime
 import tempfile
 import shutil
 import glob
+import re
+from dataclasses import dataclass
 
 from packaging.version import Version
 
@@ -117,9 +119,7 @@ def mkdwarfs_benchmark(env, inp, args, **kwargs):
         f"-i {env.data(inp)} -o {image} {args} --force --no-progress --log-level=error",
         **kwargs,
     )
-    res["image_size"] = os.path.getsize(image)
-    os.remove(image)
-    env.sample(res)
+    env.sample(res, image=image)
 
 
 @benchmark
@@ -184,8 +184,7 @@ def extract_perl_zstd(env):
     res = env.dwarfsextract(
         f"-i {env.data('perl-install-small-v0.7.5.dwarfs')} -o {output}"
     )
-    shutil.rmtree(output)
-    env.sample(res)
+    env.sample(res, cleanup=output)
 
 
 @benchmark
@@ -196,8 +195,7 @@ def extract_perl_zstd_gnutar(env):
     res = env.dwarfsextract(
         f"-i {env.data('perl-install-small-v0.7.5.dwarfs')} -f gnutar -o {output}"
     )
-    os.remove(output)
-    env.sample(res)
+    env.sample(res, cleanup=output)
 
 
 @benchmark
@@ -218,8 +216,7 @@ def extract_fits(env):
     output = env.tmp("output")
     os.makedirs(output, exist_ok=True)
     res = env.dwarfsextract(f"-i {env.data('2024-02-07.dwarfs')} -o {output}")
-    shutil.rmtree(output)
-    env.sample(res)
+    env.sample(res, cleanup=output)
 
 
 @benchmark
@@ -229,8 +226,7 @@ def extract_fits(env):
 def extract_fits_gnutar(env):
     output = env.tmp("output.tar")
     res = env.dwarfsextract(f"-i {env.data('2024-02-07.dwarfs')} -f gnutar -o {output}")
-    os.remove(output)
-    env.sample(res)
+    env.sample(res, cleanup=output)
 
 
 @benchmark
@@ -241,8 +237,7 @@ def extract_pcmaudio(env):
     output = env.tmp("output")
     os.makedirs(output, exist_ok=True)
     res = env.dwarfsextract(f"-i {env.data('pcmaudio.dwarfs')} -o {output}")
-    shutil.rmtree(output)
-    env.sample(res)
+    env.sample(res, cleanup=output)
 
 
 @benchmark
@@ -252,8 +247,7 @@ def extract_pcmaudio(env):
 def extract_pcmaudio_gnutar(env):
     output = env.tmp("output.tar")
     res = env.dwarfsextract(f"-i {env.data('pcmaudio.dwarfs')} -f gnutar -o {output}")
-    os.remove(output)
-    env.sample(res)
+    env.sample(res, cleanup=output)
 
 
 @benchmark
@@ -409,12 +403,19 @@ def mount_and_cat_files_foreground(env):
     )
 
 
+@dataclass
+class HyperfineCommand:
+    command: str
+    kwargs: dict
+
+
 class BenchmarkEnvironment(object):
-    def __init__(self, config, data_dir, output_dir, name):
+    def __init__(self, config, data_dir, output_dir, name, batch=None):
         self.config = config
         self.data_dir = data_dir
         self.output = output_dir
         self.name = name
+        self.batch = batch
 
     def tmp(self, name):
         return os.path.join(self.config.tmpdir, name)
@@ -435,10 +436,32 @@ class BenchmarkEnvironment(object):
         return self.hyperfine(self.config.binary("dwarfsextract"), *args, **kwargs)
 
     def hyperfine(self, *cmd, **kwargs):
-        res = self.config.hyperfine(" ".join(cmd), self.name, **kwargs)
+        command = " ".join(cmd)
+        if self.batch is not None:
+            return HyperfineCommand(command, kwargs)
+        res = self.config.hyperfine(command, self.name, **kwargs)
         return res["results"][0]
 
-    def sample(self, result):
+    def sample(self, result, image=None, cleanup=None):
+        if isinstance(result, HyperfineCommand):
+            self.batch.append((self, result, image, cleanup))
+            return
+
+        if image is not None:
+            result["image_size"] = os.path.getsize(image)
+            os.remove(image)
+        if cleanup is not None:
+            if os.path.isdir(cleanup):
+                shutil.rmtree(cleanup)
+            else:
+                os.remove(cleanup)
+
+        if self.output is None:
+            for key in ("binary_size", "image_size"):
+                if key in result:
+                    print(f"{self.name}: {self.config.label}: {key}={result[key]} bytes")
+            return
+
         compiler = None
         if "gcc" in self.config.tags:
             compiler = "gcc"
@@ -459,13 +482,17 @@ class BenchmarkEnvironment(object):
             "cpus": self.config.cpus,
             "hostname": platform.node(),
             "config": self.config.full_config,
-            "version": str(self.config.version),
+            "version": (
+                str(self.config.version) if self.config.version is not None else None
+            ),
             "commit": self.config.commit,
             "commit_time": self.config.commit_time.timestamp(),
             "time": datetime.datetime.now().timestamp(),
             "tags": list(self.config.tags),
         }
         obj.update(result)
+        if isinstance(self.config, ExplicitBinaryConfig):
+            obj["source_binary"] = self.config.label
         version = self.config.version
         if self.config.commit:
             version = f"{version}-{self.config.commit}"
@@ -477,6 +504,30 @@ class BenchmarkEnvironment(object):
         )
         with open(sample_file, "w") as f:
             json.dump(obj, f, indent=4)
+
+
+def run_hyperfine(commands, tmpdir, cpus, **kwargs):
+    """Run one or more named commands with the usual benchmark settings."""
+    cmd = []
+    if cpus:
+        cmd.extend(["taskset", "--cpu-list", cpus])
+    cmd.append("hyperfine")
+    # cmd.append("--show-output")
+    cmd.extend(["--warmup", kwargs.get("warmup", "2")])
+    min_runs = kwargs.get("min_runs")
+    if min_runs is not None:
+        cmd.extend(["--min-runs", str(min_runs)])
+    output = os.path.join(tmpdir, "__hyperfine.json")
+    cmd.extend(["--export-json", output])
+    for name, command in commands:
+        cmd.extend(["--command-name", name, command])
+    logging.debug(f"Running command: {' '.join(cmd)}")
+    subprocess.run(cmd, check=True)
+    # parse the JSON output and remove the JSON file
+    with open(output, "r") as f:
+        data = json.load(f)
+    os.remove(output)
+    return data
 
 
 class Config(object):
@@ -547,26 +598,9 @@ class Config(object):
 
     def hyperfine(self, command, benchmark_name, **kwargs):
         """Run a command using hyperfine."""
-        cmd = []
-        if self.cpus:
-            cmd.extend(["taskset", "--cpu-list", self.cpus])
-        cmd.append("hyperfine")
-        # cmd.append("--show-output")
-        cmd.extend(["--warmup", kwargs.get("warmup", "2")])
-        min_runs = kwargs.get("min_runs")
-        if min_runs is not None:
-            cmd.extend(["--min-runs", str(min_runs)])
-        output = os.path.join(self.tmpdir, "__hyperfine.json")
-        cmd.extend(["--export-json", output])
-        cmd.extend(["--command-name", benchmark_name])
-        cmd.append(command)
-        logging.debug(f"Running command: {' '.join(cmd)}")
-        subprocess.run(cmd, check=True)
-        # parse the JSON output and remove the JSON file
-        with open(output, "r") as f:
-            data = json.load(f)
-        os.remove(output)
-        return data
+        return run_hyperfine(
+            [(benchmark_name, command)], self.tmpdir, self.cpus, **kwargs
+        )
 
     def binary(self, name):
         """Get the path to a binary."""
@@ -649,6 +683,156 @@ class FuseExtractConfig(Config):
             os.symlink(os.path.join(self.tmpdir, self.filename), binary)
 
 
+class ExplicitBinaryConfig(Config):
+    """An individual executable supplied on the command line."""
+
+    tool_types = {
+        "dwarfs-universal": (
+            "universal", ("mkdwarfs", "dwarfs", "dwarfsck", "dwarfsextract")
+        ),
+        "dwarfs-fuse-extract": ("fuse-extract", ("dwarfs", "dwarfsextract")),
+        "dwarfsextract": ("standalone", ("dwarfsextract",)),
+        "dwarfsck": ("standalone", ("dwarfsck",)),
+        "mkdwarfs": ("standalone", ("mkdwarfs",)),
+        "dwarfs": ("standalone", ("dwarfs",)),
+    }
+
+    def __init__(self, path):
+        self.label = path
+        self.path = os.path.abspath(path)
+        self.directory, self.filename = os.path.split(self.path)
+        if not os.path.isfile(self.path) or not os.access(self.path, os.X_OK):
+            raise ValueError(f"Not an executable file: {path}")
+
+        for prefix, (kind, tools) in self.tool_types.items():
+            if self.filename.startswith(prefix):
+                self.prefix, self.kind, self.tools = prefix, kind, tools
+                break
+        else:
+            raise ValueError(f"Cannot determine DwarFS binary type: {path}")
+
+        # Arbitrary filenames are allowed. Preserve metadata when the name
+        # follows the distribution naming convention, otherwise probe the tool.
+        self.version = None
+        self.commit = None
+        self.is_release = False
+        self.full_config = self.filename
+        self.tags = set(re.split(r"[-_.]", self.filename))
+        if (
+            self.filename.startswith(self.prefix + "-")
+            and f"-Linux-{platform.machine()}" in self.filename
+        ):
+            try:
+                Config.__init__(self, self.directory, self.filename, self.prefix + "-")
+            except (AssertionError, ValueError):
+                # A renamed local build may resemble a distribution filename.
+                self.version = None
+                self.commit = None
+                self.is_release = False
+                self.full_config = self.filename
+                self.tags = set(re.split(r"[-_.]", self.filename))
+
+    def config_type(self):
+        return self.kind
+
+    def at_least_version(self, version):
+        return self.version is not None and super().at_least_version(version)
+
+    def prepare(self):
+        # Each binary has its own scratch directory and canonical tool names.
+        # Multicall executables dispatch based on argv[0].
+        target = os.path.join(self.tmpdir, "binary")
+        shutil.copy2(self.path, target)
+        self.binaries = {}
+        for tool in self.tools:
+            link = os.path.join(self.tmpdir, tool)
+            os.symlink(target, link)
+            self.binaries[tool] = link
+
+        if self.version is None:
+            self.probe_version()
+
+    def probe_version(self):
+        binary = self.binary(self.tools[0])
+        for option in ("--version", "--help"):
+            try:
+                proc = subprocess.run(
+                    [binary, option],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            # Inspect the banner rather than versions of dependencies in help.
+            for line in proc.stdout.splitlines()[:8]:
+                if not (
+                    re.search(r"\b(?:dwarfs(?:ck|extract)?|mkdwarfs)\b", line, re.I)
+                    or re.match(r"^\s*v?\d+\.\d+\.\d+", line)
+                ):
+                    continue
+                match = re.search(
+                    r"\bv?(\d+\.\d+\.\d+)(?:-\d+-g([0-9a-f]+)|[+@]([0-9a-f]+))?",
+                    line,
+                    re.I,
+                )
+                if match:
+                    self.version = Version(match.group(1))
+                    self.commit = match.group(2) or match.group(3)
+                    return
+        logging.warning(
+            f"Could not determine version of {self.label}; skipping version-gated benchmarks."
+        )
+
+
+def run_explicit_benchmarks(configs, args, commit_time):
+    """Group commands by benchmark, not by binary."""
+    with tempfile.TemporaryDirectory(dir=args.tmp_dir) as temp_root:
+        for i, config in enumerate(configs):
+            config.set_cpus(args.cpus)
+            config.commit_time = commit_time
+            config.set_tmpdir(os.path.join(temp_root, str(i)))
+            os.makedirs(config.tmpdir)
+            config.prepare()
+            logging.info(
+                f"Processing: {config.label} ({config.version or 'unknown version'})"
+            )
+
+        for benchmark_func in benchmark_registry:
+            # A comparison is meaningful only if every selected binary can run it.
+            if not configs or not all(
+                should_run(benchmark_func, config, args) for config in configs
+            ):
+                continue
+
+            batch = []
+            for config in configs:
+                benchmark_func(
+                    BenchmarkEnvironment(
+                        config, args.data_dir, args.output_dir, benchmark_func.__name__, batch
+                    )
+                )
+            if not batch:
+                continue
+
+            kwargs = batch[0][1].kwargs
+            if any(item[1].kwargs != kwargs for item in batch):
+                raise ValueError("Cannot combine commands with different Hyperfine settings")
+            logging.info(f"Comparing {benchmark_func.__name__}")
+            data = run_hyperfine(
+                [(env.config.label, command.command) for env, command, _, _ in batch],
+                temp_root,
+                args.cpus,
+                **kwargs,
+            )
+            if len(data["results"]) != len(batch):
+                raise RuntimeError("Unexpected number of Hyperfine results")
+            for (env, _, image, cleanup), result in zip(batch, data["results"]):
+                env.sample(result, image=image, cleanup=cleanup)
+
+
 def find_configurations(input_dir):
     configs = []
 
@@ -686,6 +870,53 @@ def find_configurations(input_dir):
     return configs
 
 
+def should_run(benchmark_func, config, args):
+    if args.only and benchmark_func.__name__ not in args.only:
+        logging.debug(f"Skipping {benchmark_func.__name__} (not selected)")
+        return False
+
+    # Check if the function has required version or binary
+    if hasattr(benchmark_func, "required_version"):
+        if not config.at_least_version(benchmark_func.required_version):
+            logging.info(
+                f"Skipping {benchmark_func.__name__} for {config.filename} due to version requirement {benchmark_func.required_version}."
+            )
+            return False
+
+    if hasattr(benchmark_func, "required_binary"):
+        if not config.has_binary(benchmark_func.required_binary):
+            logging.info(
+                f"Skipping {benchmark_func.__name__} for {config.filename} due to missing {benchmark_func.required_binary}."
+            )
+            return False
+
+    if hasattr(benchmark_func, "required_files"):
+        if not all(
+            os.path.exists(os.path.join(args.data_dir, f))
+            for f in benchmark_func.required_files
+        ):
+            logging.info(
+                f"Skipping {benchmark_func.__name__} for {config.filename} due to missing {benchmark_func.required_files}."
+            )
+            return False
+
+    if hasattr(benchmark_func, "required_tag"):
+        if benchmark_func.required_tag not in config.tags:
+            logging.info(
+                f"Skipping {benchmark_func.__name__} for {config.filename} due to missing tag {benchmark_func.required_tag}."
+            )
+            return False
+
+    if hasattr(benchmark_func, "excluded_tag"):
+        if benchmark_func.excluded_tag in config.tags:
+            logging.info(
+                f"Skipping {benchmark_func.__name__} for {config.filename} due to excluded tag {benchmark_func.excluded_tag}."
+            )
+            return False
+
+    return True
+
+
 def main():
     defaults = {
         "gandalf": {
@@ -715,7 +946,8 @@ def main():
         help="Temporary directory for benchmarks. Defaults to XDG_RUNTIME_DIR.",
     )
     parser.add_argument(
-        "--output-dir", help="Directory to store benchmark JSON samples."
+        "--output-dir",
+        help="Directory to store benchmark JSON samples (optional with explicit binaries).",
     )
     parser.add_argument(
         "--cpus",
@@ -754,6 +986,11 @@ def main():
         default=[],
         help="Run only the specified configurations (can be used multiple times).",
     )
+    parser.add_argument(
+        "binaries",
+        nargs="*",
+        help="Explicit executables of the same DwarFS binary type.",
+    )
     args = parser.parse_args()
 
     # Set up logging with colored output
@@ -770,11 +1007,14 @@ def main():
             print(f"    {benchmark_func.__name__}")
         sys.exit(0)
 
-    if args.input_dir is None:
-        parser.error("The --input-dir argument is required.")
+    if args.binaries and args.input_dir is not None:
+        parser.error("Specify either --input-dir or explicit binaries, not both.")
 
-    if args.output_dir is None:
-        parser.error("The --output-dir argument is required.")
+    if not args.binaries and args.input_dir is None:
+        parser.error("Specify --input-dir or one or more explicit binaries.")
+
+    if not args.binaries and args.output_dir is None:
+        parser.error("The --output-dir argument is required with --input-dir.")
 
     commit_time = (
         datetime.datetime.now()
@@ -789,11 +1029,24 @@ def main():
             if getattr(args, key) is None:
                 setattr(args, key, value)
 
-    configs = find_configurations(args.input_dir)
-    benchmarks = set(args.only)
+    if args.output_dir is not None:
+        os.makedirs(args.output_dir, exist_ok=True)
 
-    # additional_tags = parse_extra_tags(args.tag)
-    os.makedirs(args.output_dir, exist_ok=True)
+    if args.binaries:
+        try:
+            configs = [ExplicitBinaryConfig(path) for path in args.binaries]
+            if len({config.prefix for config in configs}) != 1:
+                raise ValueError("All explicit binaries must have the same DwarFS binary type.")
+            if len({config.path for config in configs}) != len(configs):
+                raise ValueError("Duplicate explicit binary paths.")
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.config:
+            configs = [config for config in configs if config.full_config in args.config]
+        run_explicit_benchmarks(configs, args, commit_time)
+        return
+
+    configs = find_configurations(args.input_dir)
 
     for config in configs:
         if args.config and config.full_config not in args.config:
@@ -810,48 +1063,8 @@ def main():
             config.prepare()
 
             for benchmark_func in benchmark_registry:
-                if benchmarks and benchmark_func.__name__ not in benchmarks:
-                    logging.debug(f"Skipping {benchmark_func.__name__} (not selected)")
+                if not should_run(benchmark_func, config, args):
                     continue
-
-                # Check if the function has required version or binary
-                if hasattr(benchmark_func, "required_version"):
-                    if not config.at_least_version(benchmark_func.required_version):
-                        logging.info(
-                            f"Skipping {benchmark_func.__name__} for {config.filename} due to version requirement {benchmark_func.required_version}."
-                        )
-                        continue
-
-                if hasattr(benchmark_func, "required_binary"):
-                    if not config.has_binary(benchmark_func.required_binary):
-                        logging.info(
-                            f"Skipping {benchmark_func.__name__} for {config.filename} due to missing {benchmark_func.required_binary}."
-                        )
-                        continue
-
-                if hasattr(benchmark_func, "required_files"):
-                    if not all(
-                        os.path.exists(os.path.join(args.data_dir, f))
-                        for f in benchmark_func.required_files
-                    ):
-                        logging.info(
-                            f"Skipping {benchmark_func.__name__} for {config.filename} due to missing {benchmark_func.required_files}."
-                        )
-                        continue
-
-                if hasattr(benchmark_func, "required_tag"):
-                    if benchmark_func.required_tag not in config.tags:
-                        logging.info(
-                            f"Skipping {benchmark_func.__name__} for {config.filename} due to missing tag {benchmark_func.required_tag}."
-                        )
-                        continue
-
-                if hasattr(benchmark_func, "excluded_tag"):
-                    if benchmark_func.excluded_tag in config.tags:
-                        logging.info(
-                            f"Skipping {benchmark_func.__name__} for {config.filename} due to excluded tag {benchmark_func.excluded_tag}."
-                        )
-                        continue
 
                 # Call the benchmark function
                 benchmark_func(
