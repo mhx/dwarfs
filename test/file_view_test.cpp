@@ -957,10 +957,8 @@ TEST(mmap_file_view, memory_ops_ref_segment) {
 
   ::testing::Mock::VerifyAndClearExpectations(&mock_ops);
 
-  EXPECT_CALL(mock_ops,
-              advise(static_cast<std::byte*>(mapped_base) + kExpectedMapBase,
-                     kExpectedAdviseLength, io_advice::dontneed, _))
-      .Times(1);
+  // Dropping a reference to a shared mapping must not advise away pages.
+  EXPECT_CALL(mock_ops, advise(_, _, _, _)).Times(0);
 
   seg.reset();
 
