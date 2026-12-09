@@ -1,2 +1,4 @@
 race:^std::__future_base::_Result<*>::_M_destroy()
 race:libunwind
+# False positive from uninstrumented libstdc++ exception reference counting.
+race:^dwarfs::exception_str[abi:cxx11](std::__exception_ptr::exception_ptr const&)$
