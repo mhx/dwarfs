@@ -80,7 +80,7 @@ class contextual_option {
     }
   }
 
-  value_type get(context_argument_type const& arg) const {
+  value_type const& get(context_argument_type const& arg) const {
     if constexpr (std::is_same_v<context_type, context_argument_type>) {
       return get_impl(arg);
     } else {
@@ -90,7 +90,7 @@ class contextual_option {
 
   std::optional<value_type> get_optional() const { return default_; }
 
-  value_type get() const { return default_.value(); }
+  value_type const& get() const { return default_.value(); }
 
   template <typename T>
   bool any_is(T&& pred) const {
@@ -116,7 +116,7 @@ class contextual_option {
     return default_;
   }
 
-  value_type get_impl(context_type const& ctx) const {
+  value_type const& get_impl(context_type const& ctx) const {
     if (auto it = contextual_.find(ctx); it != contextual_.end()) {
       return it->second;
     }
