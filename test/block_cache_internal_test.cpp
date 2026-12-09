@@ -30,6 +30,8 @@
 #include <cstring>
 #include <future>
 #include <latch>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -245,6 +247,74 @@ TEST_P(initialization_mode_test, concurrent_block_initialization_failure) {
                              retry.size()),
             std::string(block_size, 'b'));
   EXPECT_EQ(os.allocations.load(std::memory_order_relaxed), 4);
+}
+
+TEST_P(initialization_mode_test, worker_submission_failure) {
+  constexpr size_t block_size{4096};
+  constexpr auto timeout = std::chrono::seconds(10);
+
+  auto mm =
+      test::make_mock_file_view(make_uncompressed_test_image(1, block_size),
+                                {.support_raw_bytes = false});
+  test::os_access_mock os;
+  test::test_logger lgr;
+  reader::internal::block_cache cache(
+      lgr, os, mm,
+      {.max_bytes = block_size,
+       // Workers are initialized lazily, so we can simulate a submission
+       // failure by setting an invalid number of workers.
+       .num_workers = std::numeric_limits<size_t>::max(),
+       .block_init_mode = GetParam()},
+      nullptr);
+
+  cache.insert(internal::fs_section(mm, 0, mm.size(), 2));
+  cache.set_block_size(block_size);
+
+  for (int i = 0; i < 2; ++i) {
+    auto failed = cache.get(0, 0, 16);
+    ASSERT_EQ(failed.wait_for(std::chrono::seconds::zero()),
+              std::future_status::ready);
+    EXPECT_THROW(static_cast<void>(failed.get()), std::length_error);
+  }
+
+  cache.set_num_workers(1);
+  auto retry = cache.get(0, 0, block_size);
+  ASSERT_EQ(retry.wait_for(timeout), std::future_status::ready);
+  auto range = retry.get();
+  EXPECT_EQ(std::string_view(reinterpret_cast<char const*>(range.data()),
+                             range.size()),
+            std::string(block_size, 'a'));
+}
+
+TEST_P(initialization_mode_test, prefetch_worker_submission_failure) {
+  constexpr size_t block_size{4096};
+  constexpr size_t section_size = sizeof(section_header_v2) + block_size;
+
+  auto mm = test::make_mock_file_view(
+      make_uncompressed_test_image(2, block_size), {.support_raw_bytes = true});
+  test::os_access_mock os;
+  test::test_logger lgr;
+  reader::internal::block_cache cache(
+      lgr, os, mm,
+      {.max_bytes = 2 * block_size,
+       // Workers are initialized lazily, so we can simulate a submission
+       // failure by setting an invalid number of workers.
+       .num_workers = std::numeric_limits<size_t>::max(),
+       .sequential_access_detector_threshold = 1,
+       .block_init_mode = GetParam()},
+      nullptr);
+
+  cache.insert(internal::fs_section(mm, 0, mm.size(), 2));
+  cache.insert(internal::fs_section(mm, section_size, mm.size(), 2));
+  cache.set_block_size(block_size);
+
+  // The foreground read bypasses the worker group. The speculative read
+  // of the next block fails to start the worker group, but must not affect
+  // the foreground read.
+  auto range = cache.get(0, 0, 16).get();
+  EXPECT_EQ(range.data(),
+            mm.raw_bytes<uint8_t>().data() + sizeof(section_header_v2));
+  EXPECT_EQ(range.size(), 16);
 }
 
 INSTANTIATE_TEST_SUITE_P(block_cache, initialization_mode_test,

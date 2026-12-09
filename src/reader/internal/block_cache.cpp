@@ -421,22 +421,7 @@ class block_cache_ final : public block_cache::impl {
 
     seq_access_detector_->touch(block_no);
 
-    scope_exit do_prefetch{[&] {
-      if (auto next = seq_access_detector_->prefetch()) {
-        std::unique_lock lock(mx_);
-
-        try_reinsert_evicted_block(*next);
-
-        if (cache_.find(*next, false) == cache_.end() &&
-            active_.find(*next) == active_.end()) {
-          sequential_prefetches_.fetch_add(1, std::memory_order_relaxed);
-          LOG_TRACE << "prefetching block " << *next;
-          start_request_set(lock, *next, {}, 0,
-                            std::numeric_limits<size_t>::max(),
-                            std::promise<block_range>{});
-        }
-      }
-    }};
+    scope_exit do_prefetch{[this] { try_prefetch(); }};
 
     range_requests_.fetch_add(1, std::memory_order_relaxed);
 
@@ -548,6 +533,27 @@ class block_cache_ final : public block_cache::impl {
   }
 
  private:
+  void try_prefetch() const noexcept {
+    try {
+      if (auto next = seq_access_detector_->prefetch()) {
+        std::unique_lock lock(mx_);
+
+        try_reinsert_evicted_block(*next);
+
+        if (cache_.find(*next, false) == cache_.end() &&
+            active_.find(*next) == active_.end()) {
+          sequential_prefetches_.fetch_add(1, std::memory_order_relaxed);
+          LOG_TRACE << "prefetching block " << *next;
+          start_request_set(lock, *next, {}, 0,
+                            std::numeric_limits<size_t>::max(),
+                            std::promise<block_range>{});
+        }
+      }
+    } catch (...) {
+      // Prefetching is best-effort.
+    }
+  }
+
   // Requires mx_.
   std::chrono::steady_clock::time_point tidy_clock_now() const {
     return manual_tidy_clock_ ? manual_tidy_clock_()
@@ -705,10 +711,14 @@ class block_cache_ final : public block_cache::impl {
 
   void enqueue_job(std::shared_ptr<block_request_set> brs,
                    std::shared_ptr<cached_block> block) const {
-    // lazy initialization of worker group
-    std::call_once(wg_init_flag_, [this] { init_worker_group(); });
-
     std::shared_lock lock(mx_wg_);
+
+    // The exclusive lock in init_worker_group() serializes initialization.
+    if (!wg_) {
+      lock.unlock();
+      init_worker_group();
+      lock.lock();
+    }
 
     if (!wg_.add_job(
             [this, brs = std::move(brs), block = std::move(block)]() mutable {
@@ -875,7 +885,6 @@ class block_cache_ final : public block_cache::impl {
 
   mutable std::shared_mutex mx_wg_;
   mutable worker_group wg_;
-  mutable std::once_flag wg_init_flag_;
   std::vector<fs_section> block_;
   file_view mm_;
   byte_buffer_factory buffer_factory_;
