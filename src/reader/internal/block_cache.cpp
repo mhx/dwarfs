@@ -666,10 +666,11 @@ class block_cache_ final : public block_cache::impl {
     }
 
     try {
+      // The active entry reserves this block. Other readers can join the
+      // request set while we initialize the block or submit the job.
+      lock.unlock();
+
       if (!block && options_.block_init_mode == block_cache_init_mode::CALLER) {
-        // The active entry reserves this block. Other readers can join the
-        // request set while we initialize it outside of the cache lock.
-        lock.unlock();
         block = create_cached_block(block_no);
       }
 
