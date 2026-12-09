@@ -2208,32 +2208,42 @@ TEST(section_index_regression, github183) {
 
   auto mm = test::make_mock_file_view(fsimage2);
 
-  reader::filesystem_v2 fs;
+  for (auto const init_mode : {
+           reader::block_cache_init_mode::CALLER,
+           reader::block_cache_init_mode::WORKER,
+       }) {
+    SCOPED_TRACE(init_mode == reader::block_cache_init_mode::CALLER ? "CALLER"
+                                                                    : "WORKER");
 
-  ASSERT_NO_THROW(fs = reader::filesystem_v2(lgr, *input, mm));
-  EXPECT_NO_THROW(fs.walk([](auto) {}));
+    reader::filesystem_v2 fs;
 
-  auto dev = fs.find("/foo.pl");
-  ASSERT_TRUE(dev);
-  auto iv = dev->inode();
+    ASSERT_NO_THROW(
+        fs = reader::filesystem_v2(
+            lgr, *input, mm, {.block_cache = {.block_init_mode = init_mode}}));
+    EXPECT_NO_THROW(fs.walk([](auto) {}));
 
-  auto st = fs.getattr(iv);
+    auto dev = fs.find("/foo.pl");
+    ASSERT_TRUE(dev);
+    auto iv = dev->inode();
 
-  int inode{-1};
+    auto st = fs.getattr(iv);
 
-  EXPECT_NO_THROW(inode = fs.open(iv));
+    int inode{-1};
 
-  std::error_code ec;
-  std::vector<char> buf(st.size());
-  auto rv = fs.read(inode, &buf[0], st.size(), ec);
+    EXPECT_NO_THROW(inode = fs.open(iv));
 
-  EXPECT_TRUE(ec);
-  EXPECT_EQ(rv, 0);
-  EXPECT_EQ(ec.value(), EIO);
+    std::error_code ec;
+    std::vector<char> buf(st.size());
+    auto rv = fs.read(inode, &buf[0], st.size(), ec);
 
-  std::stringstream idss;
-  EXPECT_THROW(reader::filesystem_v2::identify(lgr, *input, mm, idss, 3),
-               dwarfs::runtime_error);
+    EXPECT_TRUE(ec);
+    EXPECT_EQ(rv, 0);
+    EXPECT_EQ(ec.value(), EIO);
+
+    std::stringstream idss;
+    EXPECT_THROW(reader::filesystem_v2::identify(lgr, *input, mm, idss, 3),
+                 dwarfs::runtime_error);
+  }
 }
 
 TEST(filesystem, find_by_path) {

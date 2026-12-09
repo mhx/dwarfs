@@ -218,6 +218,10 @@ constexpr std::array const cache_options{
     block_cache_options{.max_bytes = 512 * 1024,
                         .num_workers = 4,
                         .disable_block_integrity_check = true},
+    block_cache_options{.max_bytes = 256 * 1024,
+                        .num_workers = 4,
+                        .block_init_mode =
+                            reader::block_cache_init_mode::WORKER},
 };
 
 } // namespace

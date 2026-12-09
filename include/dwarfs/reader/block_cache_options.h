@@ -38,6 +38,18 @@ enum class block_cache_allocation_mode {
   MMAP,
 };
 
+/**
+ * Select which thread initializes new blocks in the block cache.
+ *
+ * In general, initializing new blocks from the calling thread is faster in
+ * FUSE-like scenarios. Most other workloads benefit from initializing blocks
+ * in a worker thread.
+ */
+enum class block_cache_init_mode {
+  CALLER, // The calling thread initializes new blocks.
+  WORKER, // A worker thread initializes new blocks.
+};
+
 struct block_cache_options {
   size_t max_bytes{static_cast<size_t>(512) << 20};
   size_t num_workers{0};
@@ -46,6 +58,7 @@ struct block_cache_options {
   size_t sequential_access_detector_threshold{0};
   block_cache_allocation_mode allocation_mode{
       block_cache_allocation_mode::MALLOC};
+  block_cache_init_mode block_init_mode{block_cache_init_mode::CALLER};
 };
 
 std::ostream& operator<<(std::ostream& os, block_cache_options const& opts);

@@ -2164,7 +2164,10 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
         reader::filesystem_v2 fs(
             lgr, *iol.os, output,
             reader::filesystem_options{
-                .image_offset = reader::filesystem_options::IMAGE_OFFSET_AUTO});
+                .image_offset = reader::filesystem_options::IMAGE_OFFSET_AUTO,
+                .block_cache = {
+                    .block_init_mode = reader::block_cache_init_mode::WORKER,
+                }});
 
         reader::filesystem_digests_config const cfg{
             .compute_tree_digest = need_tree,

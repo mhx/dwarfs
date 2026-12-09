@@ -200,7 +200,16 @@ class block_request_set {
 
   bool empty() const { return queue_.empty(); }
 
-  std::shared_ptr<cached_block> block() const { return block_; }
+  std::vector<block_request> take_requests() {
+    return std::exchange(queue_, {});
+  }
+
+  std::shared_ptr<cached_block> const& block() const { return block_; }
+
+  void set_block(std::shared_ptr<cached_block> block) {
+    assert(!block_ && block);
+    block_ = std::move(block);
+  }
 
   size_t block_no() const { return block_no_; }
 
@@ -388,7 +397,7 @@ class block_cache_ final : public block_cache::impl {
 
     scope_exit do_prefetch{[&] {
       if (auto next = seq_access_detector_->prefetch()) {
-        std::lock_guard lock(mx_);
+        std::unique_lock lock(mx_);
 
         try_reinsert_evicted_block(*next);
 
@@ -396,8 +405,9 @@ class block_cache_ final : public block_cache::impl {
             active_.find(*next) == active_.end()) {
           sequential_prefetches_.fetch_add(1, std::memory_order_relaxed);
           LOG_TRACE << "prefetching block " << *next;
-          create_cached_block(*next, std::promise<block_range>{}, 0,
-                              std::numeric_limits<size_t>::max());
+          start_request_set(lock, *next, {}, 0,
+                            std::numeric_limits<size_t>::max(),
+                            std::promise<block_range>{});
         }
       }
     }};
@@ -441,21 +451,20 @@ class block_cache_ final : public block_cache::impl {
       return future;
     }
 
-    // That is a mighty long lock, let's see how it works...
-    std::lock_guard lock(mx_);
+    std::unique_lock lock(mx_);
 
     auto const range_end = offset + size;
 
-    // Each active block has exactly one request set and one worker job.
+    // Each active block has exactly one request set and at most one worker job.
     if (auto ia = active_.find(block_no); ia != active_.end()) {
       LOG_TRACE << "block " << block_no << " found in active set";
 
       auto const& brs = ia->second;
-      auto block = brs->block();
+      auto const& block = brs->block();
 
-      if (range_end <= block->range_end()) {
+      if (block && range_end <= block->range_end()) {
         // We're done.
-        promise.set_value(block_range(std::move(block), offset, size));
+        promise.set_value(block_range(block, offset, size));
         active_hits_fast_.fetch_add(1, std::memory_order_relaxed);
       } else {
         // Extend the existing set.
@@ -486,7 +495,7 @@ class block_cache_ final : public block_cache::impl {
         cache_hits_fast_.fetch_add(1, std::memory_order_relaxed);
       } else {
         cache_hits_slow_.fetch_add(1, std::memory_order_relaxed);
-        start_request_set(block_no, std::move(block), offset, range_end,
+        start_request_set(lock, block_no, std::move(block), offset, range_end,
                           std::move(promise));
       }
 
@@ -499,7 +508,8 @@ class block_cache_ final : public block_cache::impl {
 
     cleanup_evicted_blocks();
 
-    create_cached_block(block_no, std::move(promise), offset, range_end);
+    start_request_set(lock, block_no, {}, offset, range_end,
+                      std::move(promise));
 
     return future;
   }
@@ -556,64 +566,82 @@ class block_cache_ final : public block_cache::impl {
     return std::make_unique<lru_sequential_access_detector>(threshold);
   }
 
-  void create_cached_block(size_t block_no, std::promise<block_range>&& promise,
-                           size_t offset, size_t range_end) const {
-    std::shared_ptr<cached_block> block;
+  std::shared_ptr<cached_block> create_cached_block(size_t block_no) const {
+    auto const& section = DWARFS_NOTHROW(block_.at(block_no));
 
-    try {
-      auto const& section = DWARFS_NOTHROW(block_.at(block_no));
+    auto unique = cached_block::create(LOG_GET_LOGGER, section,
+                                       section.segment(mm_), buffer_factory_,
+                                       options_.disable_block_integrity_check);
 
-      auto unique = cached_block::create(
-          LOG_GET_LOGGER, section, section.segment(mm_), buffer_factory_,
-          options_.disable_block_integrity_check);
+    std::shared_ptr<cached_block> block{
+        unique.release(),
+        [stats = std::weak_ptr<block_decompression_stats>{block_stats_},
+         deleter = std::move(unique.get_deleter())](auto* p) {
+          if (auto locked = stats.lock()) {
+            locked->update(*p);
+          }
+          deleter(p);
+        }};
 
-      block = std::shared_ptr<cached_block>{
-          unique.release(),
-          [stats = std::weak_ptr<block_decompression_stats>{block_stats_},
-           deleter = std::move(unique.get_deleter())](auto* p) {
-            if (auto locked = stats.lock()) {
-              locked->update(*p);
-            }
-            deleter(p);
-          }};
-
-      blocks_created_.fetch_add(1, std::memory_order_relaxed);
-    } catch (...) {
-      promise.set_exception(std::current_exception());
-      return;
-    }
-
-    start_request_set(block_no, std::move(block), offset, range_end,
-                      std::move(promise));
+    blocks_created_.fetch_add(1, std::memory_order_relaxed);
+    return block;
   }
 
-  // Must be called with mx_ held.
-  void start_request_set(size_t block_no, std::shared_ptr<cached_block> block,
-                         size_t offset, size_t range_end,
+  // Must be called while holding mx_, but may release the lock before
+  // returning.
+  void start_request_set(std::unique_lock<std::mutex>& lock, size_t block_no,
+                         std::shared_ptr<cached_block> block, size_t offset,
+                         size_t range_end,
                          std::promise<block_range>&& promise) const {
+    assert(lock.owns_lock());
+
     std::shared_ptr<block_request_set> brs;
 
     try {
-      brs = std::make_shared<block_request_set>(std::move(block), block_no);
+      brs = std::make_shared<block_request_set>(block, block_no);
       brs->add(offset, range_end, std::move(promise));
 
-      auto [it, inserted] = active_.emplace(block_no, brs);
+      auto const inserted = active_.emplace(block_no, brs).second;
       DWARFS_CHECK(inserted, "block already active");
-
-      try {
-        enqueue_job(brs);
-      } catch (...) {
-        active_.erase(it);
-        throw;
-      }
     } catch (...) {
-      // Depending on where submission failed, the promise is either still
-      // with the caller or it has been transferred to the request set.
+      // No other request can have joined this set yet.
       if (brs && !brs->empty()) {
         brs->get().error(std::current_exception());
       } else {
         promise.set_exception(std::current_exception());
       }
+      return;
+    }
+
+    try {
+      if (!block && options_.block_init_mode == block_cache_init_mode::CALLER) {
+        // The active entry reserves this block. Other readers can join the
+        // request set while we initialize it outside of the cache lock.
+        lock.unlock();
+        block = create_cached_block(block_no);
+      }
+
+      enqueue_job(brs, std::move(block));
+    } catch (...) {
+      fail_request_set(lock, *brs, std::current_exception());
+    }
+  }
+
+  // Initialization or submission failed. Remove the active entry before
+  // notifying every joined request.
+  void
+  fail_request_set(std::unique_lock<std::mutex>& lock, block_request_set& brs,
+                   std::exception_ptr const& error) const {
+    if (!lock.owns_lock()) {
+      lock.lock();
+    }
+
+    auto requests = brs.take_requests();
+    active_.erase(brs.block_no());
+    lock.unlock();
+
+    for (auto& req : requests) {
+      req.error(error);
     }
   }
 
@@ -629,18 +657,23 @@ class block_cache_ final : public block_cache::impl {
     }
   }
 
-  void enqueue_job(std::shared_ptr<block_request_set> brs) const {
+  void enqueue_job(std::shared_ptr<block_request_set> brs,
+                   std::shared_ptr<cached_block> block) const {
     // lazy initialization of worker group
     std::call_once(wg_init_flag_, [this] { init_worker_group(); });
 
     std::shared_lock lock(mx_wg_);
 
-    if (!wg_.add_job([this, brs = std::move(brs)] { process_job(*brs); })) {
+    if (!wg_.add_job(
+            [this, brs = std::move(brs), block = std::move(block)]() mutable {
+              process_job(*brs, std::move(block));
+            })) {
       DWARFS_THROW(runtime_error, "block cache worker group is stopped");
     }
   }
 
-  void process_job(block_request_set& brs) const {
+  void process_job(block_request_set& brs,
+                   std::shared_ptr<cached_block> block) const {
     PERFMON_CLS_SCOPED_SECTION(process)
 
     auto block_no = brs.block_no();
@@ -648,11 +681,24 @@ class block_cache_ final : public block_cache::impl {
 
     LOG_TRACE << "processing block " << block_no;
 
-    auto block = brs.block();
+    // A new request in WORKER mode must create the block first.
+    if (!block) {
+      try {
+        block = create_cached_block(block_no);
+      } catch (...) {
+        std::unique_lock lock(mx_);
+        fail_request_set(lock, brs, std::current_exception());
+        return;
+      }
+    }
+
+    std::unique_lock lock(mx_);
+
+    if (!brs.block()) {
+      brs.set_block(block);
+    }
 
     for (;;) {
-      std::unique_lock lock(mx_);
-
       if (brs.empty()) {
         // Publish the completed block and remove the request set.
         if (tidy_config_.strategy == cache_tidy_strategy::EXPIRY_TIME) {
@@ -667,46 +713,50 @@ class block_cache_ final : public block_cache::impl {
         return;
       }
 
-      auto req = brs.get();
-      bool const is_last_req = brs.empty();
+      {
+        auto req = brs.get();
+        bool const is_last_req = brs.empty();
 
-      // Leave the set active and allow readers to extend it.
-      lock.unlock();
+        // Leave the set active and allow readers to extend it.
+        lock.unlock();
 
-      // Process this request!
+        // Process this request!
 
-      size_t range_end = req.end();
-      auto max_end = block->uncompressed_size();
+        size_t range_end = req.end();
+        auto max_end = block->uncompressed_size();
 
-      if (range_end == std::numeric_limits<size_t>::max()) {
-        range_end = max_end;
-      }
-
-      if (is_last_req) {
-        double ratio =
-            static_cast<double>(range_end) / static_cast<double>(max_end);
-        if (ratio > options_.decompress_ratio) {
-          LOG_TRACE << "block " << block_no << " over ratio: " << ratio << " > "
-                    << options_.decompress_ratio;
+        if (range_end == std::numeric_limits<size_t>::max()) {
           range_end = max_end;
         }
-      }
 
-      try {
-        if (range_end > block->range_end()) {
-          PERFMON_CLS_SCOPED_SECTION(decompress)
-          PERFMON_SET_CONTEXT(range_end)
-
-          LOG_TRACE << "decompressing block " << block_no << " until position "
-                    << range_end;
-
-          block->decompress_until(range_end);
+        if (is_last_req) {
+          double ratio =
+              static_cast<double>(range_end) / static_cast<double>(max_end);
+          if (ratio > options_.decompress_ratio) {
+            LOG_TRACE << "block " << block_no << " over ratio: " << ratio
+                      << " > " << options_.decompress_ratio;
+            range_end = max_end;
+          }
         }
 
-        req.fulfill(block);
-      } catch (...) {
-        req.error(std::current_exception());
+        try {
+          if (range_end > block->range_end()) {
+            PERFMON_CLS_SCOPED_SECTION(decompress)
+            PERFMON_SET_CONTEXT(range_end)
+
+            LOG_TRACE << "decompressing block " << block_no
+                      << " until position " << range_end;
+
+            block->decompress_until(range_end);
+          }
+
+          req.fulfill(block);
+        } catch (...) {
+          req.error(std::current_exception());
+        }
       }
+
+      lock.lock();
     }
   }
 

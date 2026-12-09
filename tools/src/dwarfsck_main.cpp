@@ -417,6 +417,7 @@ int dwarfsck_impl::run() {
     fsopts_.image_offset = reader::parse_image_offset(opts_.image_offset);
     fsopts_.block_cache.max_bytes = parse_size_with_unit(opts_.cache_size_str);
     fsopts_.block_cache.num_workers = opts_.num_workers;
+    fsopts_.block_cache.block_init_mode = reader::block_cache_init_mode::WORKER;
 
     auto input_path = iol_.os->canonical(opts_.input);
     auto mm = iol_.os->open_file(input_path);

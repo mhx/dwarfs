@@ -698,6 +698,7 @@ if(WITH_TESTS)
   if(WITH_LIBDWARFS AND NOT ONLY_TOOLS_TEST)
     add_executable(dwarfs_unit_tests
       test/align_advise_range_test.cpp
+      test/block_cache_internal_test.cpp
       test/block_merger_test.cpp
       test/block_range_test.cpp
       test/chmod_transformer_test.cpp
