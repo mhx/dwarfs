@@ -54,8 +54,10 @@ constexpr std::array<uint8_t, 256> const TT53{
      0xF1, 0xCD, 0xE4, 0x6A, 0xE7, 0xA9, 0xFD, 0xC4, 0x37, 0xC8, 0xD2, 0xF6,
      0xDF, 0x58, 0x72, 0x4E}};
 
-constexpr uint8_t tran3(uint8_t a, uint8_t b, uint8_t c, uint8_t n) {
-  return ((TT53[(a + n) & 0xFF] ^ TT53[b] * (n + n + 1)) + TT53[c ^ TT53[n]]);
+template <uint8_t N>
+constexpr uint8_t
+tran3(std::array<uint8_t, 256> const& tt, uint8_t a, uint8_t b, uint8_t c) {
+  return ((tt[(a + N) & 0xFF] ^ tt[b] * (N + N + 1)) + tt[c ^ TT53[N]]);
 }
 
 } // namespace
@@ -112,18 +114,18 @@ class nilsimsa::impl {
       uint8_t w0 = data[i];
 
       if (size_ + i > 1) {
-        ++acc_[tran3(w0, w1, w2, 0)];
+        ++acc_[tran3<0>(tt53_, w0, w1, w2)];
 
         if (size_ + i > 2) {
-          ++acc_[tran3(w0, w1, w3, 1)];
-          ++acc_[tran3(w0, w2, w3, 2)];
+          ++acc_[tran3<1>(tt53_, w0, w1, w3)];
+          ++acc_[tran3<2>(tt53_, w0, w2, w3)];
 
           if (size_ + i > 3) {
-            ++acc_[tran3(w0, w1, w4, 3)];
-            ++acc_[tran3(w0, w2, w4, 4)];
-            ++acc_[tran3(w0, w3, w4, 5)];
-            ++acc_[tran3(w4, w1, w0, 6)];
-            ++acc_[tran3(w4, w3, w0, 7)];
+            ++acc_[tran3<3>(tt53_, w0, w1, w4)];
+            ++acc_[tran3<4>(tt53_, w0, w2, w4)];
+            ++acc_[tran3<5>(tt53_, w0, w3, w4)];
+            ++acc_[tran3<6>(tt53_, w4, w1, w0)];
+            ++acc_[tran3<7>(tt53_, w4, w3, w0)];
           }
         }
       }
@@ -151,14 +153,14 @@ class nilsimsa::impl {
     for (size_t i = 0; i < size; ++i) {
       uint8_t w0 = data[i];
 
-      ++acc_[tran3(w4, w3, w0, 7)];
-      ++acc_[tran3(w4, w1, w0, 6)];
-      ++acc_[tran3(w0, w3, w4, 5)];
-      ++acc_[tran3(w0, w2, w4, 4)];
-      ++acc_[tran3(w0, w1, w4, 3)];
-      ++acc_[tran3(w0, w2, w3, 2)];
-      ++acc_[tran3(w0, w1, w3, 1)];
-      ++acc_[tran3(w0, w1, w2, 0)];
+      ++acc_[tran3<7>(tt53_, w4, w3, w0)];
+      ++acc_[tran3<6>(tt53_, w4, w1, w0)];
+      ++acc_[tran3<5>(tt53_, w0, w3, w4)];
+      ++acc_[tran3<4>(tt53_, w0, w2, w4)];
+      ++acc_[tran3<3>(tt53_, w0, w1, w4)];
+      ++acc_[tran3<2>(tt53_, w0, w2, w3)];
+      ++acc_[tran3<1>(tt53_, w0, w1, w3)];
+      ++acc_[tran3<0>(tt53_, w0, w1, w2)];
 
       w4 = w3;
       w3 = w2;
@@ -174,7 +176,16 @@ class nilsimsa::impl {
     size_ += size;
   }
 
+  // Keep a private copy of the table directly next to the counters. The two
+  // can then never share address bits 0..11, which avoids false store-to-load
+  // dependencies when their pages also share additional physical address bits.
+  // What happens on e.g. Raptor Lake is that the CPU thinks that TT53 loads
+  // depend on acc_ stores if they overlap in page offset *and* also match in
+  // physical address bits 12..15. Keeping the two array right next to each
+  // other rules out the page offset overlap and fixes the 4x slowdown caused
+  // by the resulting serialization of hashing loop.
   std::array<size_t, 256> acc_{};
+  std::array<uint8_t, 256> tt53_{TT53};
   std::array<uint8_t, 4> w_{};
   size_t size_{0};
 };
