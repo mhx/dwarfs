@@ -21,14 +21,22 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <future>
 #include <latch>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
+
+#if !(defined(_WIN32) || defined(__APPLE__))
+#include <unistd.h>
+#endif
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -40,6 +48,8 @@
 
 #include <dwarfs/internal/fs_section.h>
 #include <dwarfs/reader/internal/block_cache.h>
+#include <dwarfs/reader/internal/block_cache_byte_buffer_factory.h>
+#include <dwarfs/reader/internal/cached_block.h>
 
 #include "mmap_mock.h"
 #include "test_helpers.h"
@@ -328,3 +338,69 @@ TEST(block_cache, time_based_tidying_tracks_cache_hits) {
   read(1);
   EXPECT_EQ(allocations(), 5);
 }
+
+#if !(defined(_WIN32) || defined(__APPLE__))
+TEST(block_cache, residency_check_uses_published_range) {
+  using reader::block_cache_allocation_mode;
+  using reader::internal::block_cache_byte_buffer_factory;
+  using reader::internal::cached_block;
+
+  auto const page_size = ::sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size, 0);
+  auto const page = static_cast<size_t>(page_size);
+  // NONE decompresses incrementally in BUFSIZ-sized chunks.
+  auto const block_size = 3 * std::max(page, static_cast<size_t>(BUFSIZ));
+
+  auto mm =
+      test::make_mock_file_view(make_uncompressed_test_image(1, block_size),
+                                {.support_raw_bytes = false});
+  test::os_access_mock os;
+  test::test_logger lgr;
+  internal::fs_section section(mm, 0, mm.size(), 2);
+
+  for (auto mode : {block_cache_allocation_mode::MALLOC,
+                    block_cache_allocation_mode::MMAP}) {
+    SCOPED_TRACE(mode == block_cache_allocation_mode::MALLOC ? "MALLOC"
+                                                             : "MMAP");
+    auto factory = block_cache_byte_buffer_factory::create(os, mode);
+    auto block =
+        cached_block::create(lgr, section, section.segment(mm), factory, true);
+
+    std::vector<uint8_t> tmp;
+    ASSERT_EQ(block->range_end(), 0);
+    EXPECT_FALSE(block->any_pages_swapped_out(tmp));
+    EXPECT_TRUE(tmp.empty());
+
+    auto const offset = reinterpret_cast<uintptr_t>(block->data()) % page;
+    auto pages = [&](size_t size) { return 1 + (offset + size - 1) / page; };
+
+    block->decompress_until(1);
+    auto const partial_size = block->range_end();
+    ASSERT_GT(partial_size, 0);
+    ASSERT_LT(partial_size, block_size);
+
+    // Don't make assumptions about resident pages.
+    static_cast<void>(block->any_pages_swapped_out(tmp));
+    EXPECT_EQ(tmp.size(), pages(partial_size));
+
+    // Exercise the residency check concurrently with decompression for TSan.
+    std::latch start{2};
+    compat::jthread worker;
+    auto done = test::run_async(worker, [&] {
+      start.arrive_and_wait();
+      block->decompress_until(block_size);
+    });
+
+    start.arrive_and_wait();
+    static_cast<void>(block->any_pages_swapped_out(tmp));
+    EXPECT_GE(tmp.size(), pages(partial_size));
+    EXPECT_LE(tmp.size(), pages(block_size));
+    done.get();
+    worker.join();
+
+    ASSERT_EQ(block->range_end(), block_size);
+    static_cast<void>(block->any_pages_swapped_out(tmp));
+    EXPECT_EQ(tmp.size(), pages(block_size));
+  }
+}
+#endif

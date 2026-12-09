@@ -28,6 +28,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <limits>
 
 #ifndef _WIN32
 #include <sys/mman.h>
@@ -128,6 +130,7 @@ class cached_block_ final : public cached_block {
 
   bool any_pages_swapped_out(std::vector<uint8_t>& tmp
                              [[maybe_unused]]) const override {
+    // TODO: should be possible to do this on Windows and macOS as well
 #if !(defined(_WIN32) || defined(__APPLE__))
     auto make_vec_arg = [](uint8_t* vec) {
 #ifdef __FreeBSD__
@@ -137,11 +140,27 @@ class cached_block_ final : public cached_block {
 #endif
     };
 
-    // TODO: should be possible to do this on Windows and macOS as well
-    auto page_size = ::sysconf(_SC_PAGESIZE);
-    tmp.resize((data_.size() + page_size - 1) / page_size);
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-    if (::mincore(const_cast<uint8_t*>(data_.data()), data_.size(),
+    auto const size = range_end();
+    static auto const page_size = ::sysconf(_SC_PAGESIZE);
+
+    if (size == 0 || page_size <= 0) {
+      return false;
+    }
+
+    // The buffer location is frozen, but malloc-backed buffers don't have to
+    // be page-aligned. Include any partially covered first and last pages.
+    auto const page = static_cast<size_t>(page_size);
+    auto const addr = reinterpret_cast<uintptr_t>(data_.data());
+    auto const offset = addr % page;
+
+    if (size > std::numeric_limits<size_t>::max() - offset) {
+      return false;
+    }
+
+    auto const length = offset + size;
+    tmp.resize(1 + (length - 1) / page);
+
+    if (::mincore(reinterpret_cast<void*>(addr - offset), length,
                   make_vec_arg(tmp.data())) == 0) {
       // i&1 == 1 means resident in memory
       return std::ranges::any_of(tmp, [](auto i) { return (i & 1) == 0; });

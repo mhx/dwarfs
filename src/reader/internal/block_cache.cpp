@@ -804,7 +804,9 @@ class block_cache_ final : public block_cache::impl {
     auto it = cache_.begin();
 
     while (it != cache_.end()) {
-      if (predicate(*it->second)) {
+      // A partially decompressed block may still be cached while a worker
+      // extends it, so leave active blocks alone.
+      if (active_.find(it->first) == active_.end() && predicate(*it->second)) {
         LOG_TRACE << "tidying block " << it->first;
         it = cache_.erase(
             it, [this](size_t block_no, std::shared_ptr<cached_block>&& block) {
