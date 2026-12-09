@@ -25,6 +25,10 @@
 - (fix) Document memory behaviour for inputs with millions of files. Fixes
   GitHub issue #226.
 
+- (fix) Avoid quadratic copying with explicit fragment ordering. Thanks to
+  @vobloeb for reporting this issue and providing a fix. Fixes GitHub issue
+  #397.
+
 - (feature) `mkdwarfs` can now accept multiple source paths on the command
   line. Sources can contribute directory contents or named entries, and their
   contents are merged into a single file system. This makes it possible to
@@ -159,6 +163,18 @@
   be up to 50% faster. On Windows, the new disk writer can be more than
   three times faster than 7-Zip. At the same time, the new disk writer is
   signficantly smaller.
+
+- (perf) Fixed an extremely interesting (likely Intel-specific) performance
+  regression in the nilsimsa hash computation. A page offset overlap between
+  two data structures along with a match in some higher physical address bits
+  could lead to a persistent more than 4x slowdown in nilsimsa hash computation
+  speed. There was roughly a 3% chance of this happening for a nilsimsa hashing
+  instance on Raptor Lake and similar architectures. The CPU would falsely
+  detect store-to-load dependencies and serialize the execution of the hashing
+  loop. While this is barely noticeable with lots of small files, it can have
+  a dramatic impact when hashing multi-gigabyte files, which would sometimes
+  take more than four times as long to hash as they should. This was fixed by
+  ensuring the data structures don't overlap in page offset.
 
 - (build) The static release builds now use libc++ instead of libstdc++,
   as it was *much* easier to build the former with LTO enabled. This allows
