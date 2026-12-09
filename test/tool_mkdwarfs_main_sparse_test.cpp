@@ -36,6 +36,7 @@
 #include <dwarfs/file_util.h>
 #include <dwarfs/reader/detail/file_reader.h>
 #include <dwarfs/reader/fsinfo_options.h>
+#include <dwarfs/reader/iovec_read_buf.h>
 #include <dwarfs/vfs_stat.h>
 
 #include "test_tool_main_checks.h"
@@ -361,6 +362,111 @@ TEST(mkdwarfs_test, build_with_sparse_files) {
         HasSubstr(
             "cannot disable sparse files when the input filesystem uses them"));
   }
+}
+
+TEST(mkdwarfs_test, sparse_readv_maxiov) {
+  constexpr size_t hole_data_size = 4_KiB;
+  constexpr size_t data_size = 4_KiB;
+  constexpr size_t hole_size = 5 * hole_data_size + 17;
+  constexpr size_t file_size = 2 * data_size + hole_size;
+
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  test_file_data sparse;
+  sparse.add_data(std::string(data_size, 'a'));
+  sparse.add_hole(hole_size);
+  sparse.add_data(std::string(data_size, 'b'));
+  t.os->add_file("/sparse", sparse);
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "test.dwarfs", "-l3"})) << t.err();
+  auto opts = default_fs_opts;
+  opts.inode_reader.hole_data_size = hole_data_size;
+  auto fs = t.fs_from_file("test.dwarfs", opts);
+
+  auto file = fs.find("/sparse");
+  ASSERT_TRUE(file);
+  auto const iv = file->inode();
+  auto const inode = iv.inode_num();
+  ASSERT_EQ(fs.getattr(iv).allocated_size(), 2 * data_size);
+
+  auto const expected = std::string(data_size, 'a') +
+                        std::string(hole_size, '\0') +
+                        std::string(data_size, 'b');
+
+  struct read_case {
+    size_t offset;
+    size_t size;
+    size_t maxiov;
+    size_t expected_size;
+  };
+
+  std::array const cases{
+      // Zero I/O vectors won't read anything.
+      read_case{0, file_size, 0, 0},
+      read_case{data_size, hole_size, 0, 0},
+      // One I/O vector will only read part of the hole.
+      read_case{data_size, hole_size, 1, hole_data_size},
+      // Two I/O vectors will read a larger part of the hole.
+      read_case{data_size + 3, hole_size - 3, 2, 2 * hole_data_size},
+      // First vector contains data, second contains hole.
+      read_case{data_size - 1, hole_size + 1, 2, 1 + hole_data_size},
+      // This request is small enough to fit in two vectors.
+      read_case{data_size, hole_data_size + 13, 2, hole_data_size + 13},
+      // Resume near the end of the hole and continue into data.
+      read_case{data_size + hole_size - 1, 2, 2, 2},
+  };
+
+  for (auto const& c : cases) {
+    SCOPED_TRACE(fmt::format("offset={}, size={}, maxiov={}", c.offset, c.size,
+                             c.maxiov));
+
+    auto const prefix = expected.substr(c.offset, c.expected_size);
+
+    std::error_code ec;
+    reader::iovec_read_buf buf;
+    EXPECT_EQ(fs.readv(inode, buf, c.size, c.offset, c.maxiov, ec),
+              c.expected_size);
+    EXPECT_FALSE(ec);
+    EXPECT_LE(buf.buf.size(), c.maxiov);
+    EXPECT_EQ(buf.ranges.size(), buf.buf.size());
+
+    std::string iov_data;
+    for (auto const& iov : buf.buf) {
+      iov_data.append(static_cast<char const*>(iov.iov_base), iov.iov_len);
+    }
+    EXPECT_EQ(iov_data, prefix);
+
+    auto ranges = fs.readv(inode, c.size, c.offset, c.maxiov, ec);
+    EXPECT_FALSE(ec);
+    EXPECT_LE(ranges.size(), c.maxiov);
+
+    std::string future_data;
+    for (auto& f : ranges) {
+      auto const br = f.get();
+      future_data.append(reinterpret_cast<char const*>(br.data()), br.size());
+    }
+    EXPECT_EQ(future_data, prefix);
+  }
+
+  // A sequence of short reads must still return the entire file.
+  std::string result;
+
+  while (result.size() < file_size) {
+    reader::iovec_read_buf buf;
+    auto const nread =
+        fs.readv(inode, buf, file_size - result.size(), result.size(), 2);
+    ASSERT_GT(nread, 0);
+    ASSERT_LE(nread, file_size - result.size());
+    ASSERT_LE(buf.buf.size(), 2);
+    auto const old_size = result.size();
+    for (auto const& iov : buf.buf) {
+      result.append(static_cast<char const*>(iov.iov_base), iov.iov_len);
+    }
+    ASSERT_EQ(result.size() - old_size, nread);
+  }
+
+  EXPECT_EQ(result, expected);
+  EXPECT_EQ(fs.read_string(inode), expected);
 }
 
 TEST(mkdwarfs_test, huge_sparse_file) {

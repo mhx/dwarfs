@@ -301,7 +301,7 @@ inode_reader_<LoggerPolicy>::read_internal(uint32_t inode, size_t const size,
 
   // request ranges from block cache
 
-  if (size == 0 || chunks.empty()) {
+  if (size == 0 || maxiov == 0 || chunks.empty()) {
     ec.clear();
     return ranges;
   }
@@ -389,7 +389,7 @@ inode_reader_<LoggerPolicy>::read_internal(uint32_t inode, size_t const size,
     } else {
       auto const& hole_span = get_hole_data().template const_span<uint8_t>();
 
-      while (copysize > 0) {
+      while (copysize > 0 && ranges.size() < maxiov) {
         auto const hole_range_size =
             std::min<size_t>(copysize, hole_span.size());
 
