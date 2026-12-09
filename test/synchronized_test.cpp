@@ -39,6 +39,8 @@
 
 #include <dwarfs/synchronized.h>
 
+#include "test_helpers.h"
+
 using namespace std::chrono_literals;
 using dwarfs::synchronized;
 
@@ -128,6 +130,7 @@ TYPED_TEST(synchronized_scalar_test, moving_locked_ptr_transfers_ownership) {
   auto check_moves = [](auto lock) {
     sync_type first(42), second(7);
     std::future<int> second_value;
+    dwarfs::compat::jthread second_thread;
 
     {
       auto src = lock(first);
@@ -144,7 +147,7 @@ TYPED_TEST(synchronized_scalar_test, moving_locked_ptr_transfers_ownership) {
 
       // Move assignment must release the lock previously held by dst.
       second_value =
-          std::async(std::launch::async, [&] { return second.load(); });
+          dwarfs::test::run_async(second_thread, [&] { return second.load(); });
       EXPECT_EQ(second_value.wait_for(2s), std::future_status::ready);
     }
 

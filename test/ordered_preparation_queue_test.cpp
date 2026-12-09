@@ -36,6 +36,7 @@
 
 #include <dwarfs/internal/ordered_preparation_queue.h>
 #include <dwarfs/internal/worker_group.h>
+#include <dwarfs/scope_exit.h>
 
 #include "test_helpers.h"
 #include "test_logger.h"
@@ -201,19 +202,24 @@ TEST(ordered_preparation_queue_test, destruction_waits_for_outstanding_jobs) {
   std::promise<void> submitted;
   auto submitted_future = submitted.get_future();
 
-  auto owner = std::async(std::launch::async, [&] {
-    internal::ordered_preparation_queue<int> queue(workers, 1);
-    queue.submit([&completed, gate] {
-      gate.wait();
-      completed.store(true);
-      return 1;
+  std::future<void> owner;
+  compat::jthread owner_thread;
+  {
+    // Release the queued job before joining the owner, even on failure.
+    scope_exit unblock{[&] { release.set_value(); }};
+    owner = test::run_async(owner_thread, [&] {
+      internal::ordered_preparation_queue<int> queue(workers, 1);
+      queue.submit([&completed, gate] {
+        gate.wait();
+        completed.store(true);
+        return 1;
+      });
+      submitted.set_value();
     });
-    submitted.set_value();
-  });
 
-  ASSERT_EQ(submitted_future.wait_for(5s), std::future_status::ready);
-  EXPECT_EQ(owner.wait_for(50ms), std::future_status::timeout);
-  release.set_value();
+    ASSERT_EQ(submitted_future.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(owner.wait_for(50ms), std::future_status::timeout);
+  }
   EXPECT_EQ(owner.wait_for(5s), std::future_status::ready);
   owner.get();
   EXPECT_TRUE(completed.load());

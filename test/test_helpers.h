@@ -27,6 +27,7 @@
 #include <exception>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -38,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -46,6 +48,7 @@
 #include <dwarfs/file_stat.h>
 #include <dwarfs/file_view.h>
 #include <dwarfs/os_access.h>
+#include <dwarfs/portability/jthread.h>
 #include <dwarfs/terminal.h>
 #include <dwarfs/tool/iolayer.h>
 #include <dwarfs/types.h>
@@ -418,6 +421,15 @@ class test_iolayer {
   std::unique_ptr<tool::iolayer> iol_;
   std::shared_ptr<terminal const> real_term_;
 };
+
+// Avoid std::async (https://github.com/microsoft/STL/issues/6583)
+template <typename F>
+auto run_async(compat::jthread& thread, F&& fn) {
+  std::packaged_task task(std::forward<F>(fn));
+  auto future = task.get_future();
+  thread = compat::jthread(std::move(task));
+  return future;
+}
 
 extern std::map<std::string, simplestat> statmap;
 
