@@ -28,6 +28,8 @@
 #include <dwarfs/os_access.h>
 #include <dwarfs/util.h>
 
+#include <dwarfs/internal/sequential_scan_advisor.h>
+
 #include <dwarfs/writer/internal/entry_handle.h>
 #include <dwarfs/writer/internal/entry_storage.h>
 #include <dwarfs/writer/internal/global_entry_data.h>
@@ -261,6 +263,8 @@ void basic_file_handle<Mut>::scan(file_view const& mm, internal::progress& prog,
 
       assert(mm);
 
+      dwarfs::internal::sequential_scan_advisor scan(mm);
+
       for (auto const& ext : mm.extents()) {
         // TODO; See if we need to handle hole extents differently.
         //       I guess not, since we can just make holes generate
@@ -268,6 +272,7 @@ void basic_file_handle<Mut>::scan(file_view const& mm, internal::progress& prog,
         for (auto const& seg : ext.segments(chunk_size)) {
           auto data = seg.span();
           cs.update(data);
+          scan.consumed(seg);
           if (pctx) {
             pctx->advance(data.size());
           }

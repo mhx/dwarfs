@@ -40,6 +40,8 @@
 #include <dwarfs/writer/categorizer.h>
 #include <dwarfs/writer/compression_metadata_requirements.h>
 
+#include <dwarfs/internal/sequential_scan_advisor.h>
+
 #include <dwarfs/writer/internal/byte_progress.h>
 
 namespace dwarfs::writer {
@@ -160,6 +162,12 @@ void categorizer_job_<LoggerPolicy>::categorize_sequential(
     }
   };
 
+  std::optional<dwarfs::internal::sequential_scan_advisor> scan;
+
+  if (!seq_jobs_.empty()) {
+    scan.emplace(mm, mm.range());
+  }
+
   for (auto const& ext : mm.extents()) {
     if (ext.kind() == extent_kind::hole) {
       for (auto&& [_, job] : seq_jobs_) {
@@ -170,6 +178,9 @@ void categorizer_job_<LoggerPolicy>::categorize_sequential(
       for (auto const& seg : ext.segments(chunk_size)) {
         for (auto&& [_, job] : seq_jobs_) {
           job->add_data(seg);
+        }
+        if (scan) {
+          scan->consumed(seg);
         }
         advance(seg.size());
       }

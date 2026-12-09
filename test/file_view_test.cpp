@@ -43,6 +43,7 @@
 #include <dwarfs/internal/mappable_file.h>
 #include <dwarfs/internal/mmap_file_view.h>
 #include <dwarfs/internal/read_file_view.h>
+#include <dwarfs/internal/sequential_scan_advisor.h>
 
 #include "mmap_mock.h"
 
@@ -980,6 +981,107 @@ TEST(mmap_file_view, memory_ops_ref_segment) {
   fv.reset();
 
   ::testing::Mock::VerifyAndClearExpectations(&mock_ops);
+}
+
+TEST(sequential_scan_advisor, small_scan) {
+  fake_mm_ops_lowlevel fake(4096);
+  NiceMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  fake.add_file(path, 64_MiB - 1);
+  auto fv = internal::create_mmap_file_view(ops, path);
+
+  EXPECT_CALL(mock_ops, advise(_, _, _, _)).Times(0);
+
+  internal::sequential_scan_advisor scan(fv);
+  scan.consumed(fv.segment_at(0, 16_MiB));
+  scan.consumed(fv.size());
+}
+
+TEST(sequential_scan_advisor, windowed_mapping) {
+  fake_mm_ops_lowlevel fake(4096);
+  NiceMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  fake.add_file(path, 64_MiB);
+  auto fv =
+      internal::create_mmap_file_view(ops, path, {.max_eager_map_size = 1_MiB});
+  ASSERT_FALSE(fv.supports_raw_bytes());
+
+  EXPECT_CALL(mock_ops, advise(_, _, _, _)).Times(0);
+
+  internal::sequential_scan_advisor scan(fv);
+  scan.consumed(fv.segment_at(0, 16_MiB));
+  scan.consumed(fv.size());
+}
+
+TEST(sequential_scan_advisor, whole_mapping) {
+  static constexpr size_t kFileSize{64_MiB};
+  fake_mm_ops_lowlevel fake(4096);
+  NiceMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  fake.add_file(path, kFileSize);
+  auto fv = internal::create_mmap_file_view(ops, path);
+  auto* base = const_cast<std::byte*>(fv.raw_bytes().data());
+
+  ::testing::InSequence seq;
+  EXPECT_CALL(mock_ops, advise(base, kFileSize, io_advice::sequential, _));
+  EXPECT_CALL(mock_ops, advise(base, 16_MiB, io_advice::dontneed, _));
+  EXPECT_CALL(mock_ops, advise(base + 16_MiB, 16_MiB, io_advice::dontneed, _));
+  EXPECT_CALL(mock_ops, advise(base + 32_MiB, 32_MiB, io_advice::dontneed, _));
+
+  internal::sequential_scan_advisor scan(fv);
+  scan.consumed(8_MiB);
+  scan.consumed(fv.segment_at(8_MiB, 8_MiB));
+  scan.consumed(16_MiB); // no duplicate release
+  scan.consumed(32_MiB);
+  scan.consumed(64_MiB); // one call even if multiple batches have elapsed
+}
+
+TEST(sequential_scan_advisor, unaligned_range) {
+  static constexpr size_t kGran{4096};
+  static constexpr file_off_t kOffset{12345};
+  static constexpr file_size_t kSize{64_MiB};
+  fake_mm_ops_lowlevel fake(kGran);
+  NiceMock<mm_ops_lowlevel_mock> mock_ops;
+  mock_ops.delegate_to(&fake);
+  fake_mm_ops_adapter ops{mock_ops};
+
+  fs::path const path{"/tmp/testfile"};
+  fake.add_file(path, 96_MiB);
+  auto fv = internal::create_mmap_file_view(ops, path);
+  auto* base = const_cast<std::byte*>(fv.raw_bytes().data());
+
+  auto const first_page = align_down(kOffset, kGran);
+  auto const first_full_page = first_page + kGran;
+
+  // A small range of a large mapping should not get any advice.
+  EXPECT_CALL(mock_ops, advise(_, _, _, _)).Times(0);
+  {
+    internal::sequential_scan_advisor scan(fv, {kOffset, 32_MiB});
+    scan.consumed(kOffset + 32_MiB);
+  }
+  ::testing::Mock::VerifyAndClearExpectations(&mock_ops);
+
+  ::testing::InSequence seq;
+  EXPECT_CALL(mock_ops, advise(base + first_page, kSize + kOffset - first_page,
+                               io_advice::sequential, _));
+  EXPECT_CALL(mock_ops, advise(base + first_full_page, 16_MiB - first_full_page,
+                               io_advice::dontneed, _));
+  EXPECT_CALL(mock_ops, advise(base + 16_MiB, 16_MiB, io_advice::dontneed, _));
+
+  internal::sequential_scan_advisor scan(fv, {kOffset, kSize});
+  scan.consumed(fv.segment_at(kOffset, 16_MiB));
+  scan.consumed(kOffset + 32_MiB);
+  scan.consumed(kOffset + 33_MiB);
+  // Early termination: the remaining range must not be discarded.
 }
 
 TEST(mappable_file, virtual_alloc_free) {

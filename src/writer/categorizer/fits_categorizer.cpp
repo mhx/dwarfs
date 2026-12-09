@@ -50,6 +50,7 @@
 
 #include <dwarfs/internal/flat_dense_value_index.h>
 #include <dwarfs/internal/memory.h>
+#include <dwarfs/internal/sequential_scan_advisor.h>
 
 #include "endian_formatter.h"
 
@@ -102,7 +103,7 @@ template <std::unsigned_integral T>
 T merge_sample_bits(std::span<uint8_t const> data);
 
 template <std::unsigned_integral T>
-unsigned get_unused_lsb_count(file_extents_iterable const& extents);
+unsigned get_unused_lsb_count(file_view const& mm, file_range range);
 
 template <typename T>
 T fold_left_bit_or(std::span<uint8_t const> data) {
@@ -163,16 +164,18 @@ uint16_t merge_sample_bits<uint16_t>(std::span<uint8_t const> imagedata) {
 }
 
 template <>
-unsigned get_unused_lsb_count<uint16_t>(file_extents_iterable const& extents) {
+unsigned get_unused_lsb_count<uint16_t>(file_view const& mm, file_range range) {
   uint16_t b16{0};
+  dwarfs::internal::sequential_scan_advisor scan(mm, range);
 
-  for (auto const& ext : extents) {
+  for (auto const& ext : mm.extents(range)) {
     if (ext.kind() == extent_kind::data) {
       for (auto const& seg : ext.segments()) {
         b16 |= merge_sample_bits<uint16_t>(seg.span<uint8_t>());
         if (b16 & 1) {
           return 0; // short-circuit: LSB is used
         }
+        scan.consumed(seg);
       }
     }
   }
@@ -247,8 +250,7 @@ std::optional<fits_info> parse_fits(file_view const& mm) {
           range.subrange(fi.header.size(), xdim * ydim * sizeof(uint16_t));
       fi.footer = mm.range().subrange(fi.header.size() + fi.imagedata.size());
       fi.pixel_bits = static_cast<unsigned>(pixel_bits);
-      fi.unused_lsb_count =
-          get_unused_lsb_count<uint16_t>(mm.extents(fi.imagedata));
+      fi.unused_lsb_count = get_unused_lsb_count<uint16_t>(mm, fi.imagedata);
       return fi;
     }
 

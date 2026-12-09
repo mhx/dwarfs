@@ -29,6 +29,8 @@
 #include <dwarfs/writer/categorizer.h>
 #include <dwarfs/writer/inode_options.h>
 
+#include <dwarfs/internal/sequential_scan_advisor.h>
+
 #include <dwarfs/writer/internal/detail/inode_scanner.h>
 #include <dwarfs/writer/internal/entry_storage.h>
 #include <dwarfs/writer/internal/scanner_progress.h>
@@ -162,6 +164,8 @@ void inode_scanner::scan_range(
     }
   };
 
+  dwarfs::internal::sequential_scan_advisor advisor(mm, {offset, size});
+
   for (auto const& ext : mm.extents({offset, size})) {
     if (ext.kind() == extent_kind::hole && mode == scan_mode::skip_holes) {
       advance(ext.size());
@@ -170,6 +174,7 @@ void inode_scanner::scan_range(
 
     for (auto const& seg : ext.segments(chunk_size)) {
       scan(seg.span<uint8_t>());
+      advisor.consumed(seg);
       advance(seg.size());
     }
   }

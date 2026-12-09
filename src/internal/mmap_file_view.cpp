@@ -122,7 +122,11 @@ class mmap_file_view final
         range.offset() > size() - range.size()) {
       ec = make_error_code(std::errc::invalid_argument);
     } else if (mapping_.has_value() && !range.empty()) {
-      mapping_->advise(adv, range.offset(), range.size(), ec);
+      mapping_->advise(adv, range.offset(), range.size(),
+                       adv == io_advice::dontneed
+                           ? io_advice_range::exclude_partial
+                           : io_advice_range::include_partial,
+                       ec);
     }
   }
 
