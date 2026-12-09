@@ -50,30 +50,11 @@ class bench_chunkable : public dwarfs::writer::internal::chunkable {
     return {};
   }
 
-  dwarfs::file_size_t size() const override { return mm_.size(); }
-
   std::string description() const override { return std::string(); }
 
-  dwarfs::file_extents_iterable extents() const override {
-    return mm_.extents();
-  }
+  dwarfs::file_view const& view() const override { return mm_; }
 
-  dwarfs::file_segments_iterable segments() const override {
-    return mm_.segments(mm_.range());
-  }
-
-  bool supports_raw_bytes() const noexcept override {
-    return mm_.supports_raw_bytes();
-  }
-
-  std::span<std::byte const> raw_bytes() const override {
-    return mm_.raw_bytes();
-  }
-
-  void
-  release_until(dwarfs::file_off_t offset, std::error_code& ec) const override {
-    mm_.release_until(offset, ec);
-  }
+  dwarfs::file_range range() const override { return mm_.range(); }
 
   void
   add_chunk(size_t /*block*/, size_t /*offset*/, size_t /*size*/) override {}

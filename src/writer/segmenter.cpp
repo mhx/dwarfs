@@ -53,6 +53,7 @@
 
 #include <dwarfs/internal/associative_vector_types.h>
 #include <dwarfs/internal/malloc_buffer.h>
+#include <dwarfs/internal/sequential_scan_advisor.h>
 #include <dwarfs/internal/value_stream_quantile_estimator.h>
 #include <dwarfs/writer/internal/block_manager.h>
 #include <dwarfs/writer/internal/chunkable.h>
@@ -719,26 +720,11 @@ class segment_queue {
   std::unique_ptr<queue_data> data_;
 };
 
-template <typename Source>
-void release_raw_source_until(void const* source, file_off_t offset_in_bytes) {
-  std::error_code ec;
-  static_cast<Source const*>(source)->release_until(offset_in_bytes, ec);
-}
-
 struct raw_span_source {
-  void const* source;
   std::span<uint8_t const> bytes;
-  void (*release_until)(void const*, file_off_t);
+  dwarfs::internal::sequential_scan_advisor& scan;
+  file_off_t offset; // absolute file offset of bytes.front()
 };
-
-template <typename Source>
-raw_span_source make_raw_span_source(Source const& source) {
-  assert(source.supports_raw_bytes());
-  auto const span = source.raw_bytes();
-  return {&source,
-          {reinterpret_cast<uint8_t const*>(span.data()), span.size()},
-          &release_raw_source_until<Source>};
-}
 
 // return the common prefix length of two contiguous byte ranges
 DWARFS_NOINLINE size_t common_prefix_length(uint8_t const* lhs,
@@ -824,9 +810,9 @@ class granular_span_adapter : private GranularityPolicy {
   DWARFS_FORCE_INLINE explicit granular_span_adapter(
       raw_span_source const& source, PolicyArgs&&... args)
       : GranularityPolicy(std::forward<PolicyArgs>(args)...)
-      , source_{source.source}
       , raw_bytes_{source.bytes}
-      , release_until_{source.release_until} {}
+      , scan_{source.scan}
+      , offset_{source.offset} {}
 
   DWARFS_FORCE_INLINE file_size_t size() const {
     return this->bytes_to_frames(raw_bytes_.size());
@@ -884,7 +870,7 @@ class granular_span_adapter : private GranularityPolicy {
   }
 
   void release_until(file_off_t offset_in_bytes) {
-    release_until_(source_, offset_in_bytes);
+    scan_.consumed(offset_ + offset_in_bytes);
   }
 
  private:
@@ -911,9 +897,9 @@ class granular_span_adapter : private GranularityPolicy {
     return this->bytes_to_frames(match_length);
   }
 
-  void const* source_;
   std::span<value_type const> raw_bytes_;
-  void (*release_until_)(void const*, file_off_t);
+  dwarfs::internal::sequential_scan_advisor& scan_;
+  file_off_t offset_;
 };
 
 template <typename GranularityPolicy>
@@ -1510,8 +1496,7 @@ class segmenter_base : public segmenter::impl {
   // NOLINTEND(cppcoreguidelines-non-private-member-variables-in-classes)
 
  private:
-  template <typename Source>
-  void process_source(chunkable& chkable, Source const& source);
+  void process_source(chunkable& chkable, file_range range);
   virtual void
   process_raw_source(chunkable& chkable, raw_span_source const& source) = 0;
   virtual void
@@ -1811,19 +1796,25 @@ void segment_match::verify_and_extend(GranularityPolicy const& granularity,
   // size_ defaults to 0 unless we have a real match and set it above.
 }
 
-template <typename Source>
-void segmenter_base::process_source(chunkable& chkable, Source const& source) {
-  if (source.supports_raw_bytes()) {
-    process_raw_source(chkable, make_raw_span_source(source));
+void segmenter_base::process_source(chunkable& chkable, file_range range) {
+  auto const& view = chkable.view();
+
+  if (view.supports_raw_bytes()) {
+    dwarfs::internal::sequential_scan_advisor scan(view, range);
+    process_raw_source(chkable,
+                       {view.raw_bytes<uint8_t>(range.offset(), range.size()),
+                        scan, range.offset()});
   } else {
-    process_segment_source(chkable, source.segments(), source.size());
+    process_segment_source(chkable, view.segments(range), range.size());
   }
 }
 
 DWARFS_NOINLINE void
 segmenter_base::add_chunkable_impl(chunkable& chkable,
                                    bool can_use_sparse_extents) {
-  if (auto const size = chkable.size(); size > 0) {
+  auto const range = chkable.range();
+
+  if (auto const size = range.size(); size > 0) {
     LOG_TRACE << cfg_.context << "adding " << chkable.description();
 
     if (pctx_) {
@@ -1831,7 +1822,7 @@ segmenter_base::add_chunkable_impl(chunkable& chkable,
     }
 
     if (can_use_sparse_extents && cfg_.enable_sparse_files) {
-      for (auto const& ext : chkable.extents()) {
+      for (auto const& ext : chkable.view().extents(range)) {
         if (ext.kind() == extent_kind::hole) {
           auto const size_in_bytes = ext.size();
           chkable.add_hole(size_in_bytes);
@@ -1839,13 +1830,13 @@ segmenter_base::add_chunkable_impl(chunkable& chkable,
             pctx_->bytes_processed += size_in_bytes;
           }
         } else {
-          process_source(chkable, ext);
+          process_source(chkable, ext.range());
         }
       }
       return;
     }
 
-    process_source(chkable, chkable);
+    process_source(chkable, range);
   }
 }
 
