@@ -1649,7 +1649,11 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
                                              << sf_config.block_size_bits;
 
     if (memory_limit == "auto") {
-      mem_limit = compute_memory_limit(output_block_size, num_workers);
+      if (recompress) {
+        mem_limit = tool::sysinfo::get_total_memory() / 4;
+      } else {
+        mem_limit = compute_memory_limit(output_block_size, num_workers);
+      }
       LOG_VERBOSE << "using memory limit of " << size_with_unit(mem_limit);
     } else {
       mem_limit = parse_size_with_unit(memory_limit);
