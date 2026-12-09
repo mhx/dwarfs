@@ -457,6 +457,11 @@ class block_cache_ final : public block_cache::impl {
         auto const& section = DWARFS_NOTHROW(block_.at(block_no));
 
         if (section.compression() == compression_type::NONE) {
+          if (!options_.disable_block_integrity_check &&
+              !section.check_fast_mm(mm_)) {
+            DWARFS_THROW(runtime_error, "block data integrity check failed");
+          }
+
           LOG_TRACE << "block " << block_no
                     << " is uncompressed, bypassing cache";
           promise.set_value(block_range(section.raw_bytes(mm_), offset, size));

@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -41,6 +42,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <dwarfs/checksum.h>
+#include <dwarfs/error.h>
 #include <dwarfs/fstypes.h>
 #include <dwarfs/reader/block_cache_options.h>
 #include <dwarfs/reader/cache_tidy_config.h>
@@ -72,8 +75,15 @@ make_uncompressed_test_image(uint32_t num_blocks, size_t block_size) {
     hdr.type = static_cast<uint16_t>(section_type::BLOCK);
     hdr.compression = static_cast<uint16_t>(compression_type::NONE);
     hdr.length = block_size;
+    std::string const payload(block_size, static_cast<char>('a' + i));
+
+    checksum xxh(checksum::xxh3_64);
+    xxh.update(&hdr.number, sizeof(hdr) - offsetof(section_header_v2, number));
+    xxh.update(payload);
+    DWARFS_CHECK(xxh.finalize(&hdr.xxh3_64), "XXH3-64 checksum failed");
+
     image.append(reinterpret_cast<char const*>(&hdr), sizeof(hdr));
-    image.append(block_size, static_cast<char>('a' + i));
+    image.append(payload);
   }
 
   return image;
@@ -404,3 +414,71 @@ TEST(block_cache, residency_check_uses_published_range) {
   }
 }
 #endif
+
+TEST(block_cache, uncompressed_block_integrity) {
+  constexpr size_t block_size{4096};
+  constexpr size_t section_size = sizeof(section_header_v2) + block_size;
+  constexpr size_t offset{7};
+  constexpr size_t length{16};
+
+  auto image = make_uncompressed_test_image(2, block_size);
+  // Corrupt the second block.
+  image.back() ^= 0x01;
+
+  for (bool raw : {false, true}) {
+    for (bool disable_check : {false, true}) {
+      for (bool lazy : {false, true}) {
+        SCOPED_TRACE(::testing::Message()
+                     << "raw=" << raw << ", disable_check=" << disable_check
+                     << ", lazy=" << lazy);
+
+        auto mm = test::make_mock_file_view(image, {.support_raw_bytes = raw});
+        test::os_access_mock os;
+        test::test_logger lgr;
+        reader::internal::block_cache cache(
+            lgr, os, mm,
+            {.max_bytes = 2 * block_size,
+             .num_workers = 1,
+             .disable_block_integrity_check = disable_check},
+            nullptr);
+
+        for (size_t pos : {size_t{0}, section_size}) {
+          if (lazy) {
+            cache.insert(internal::fs_section(mm, section_type::BLOCK, pos,
+                                              section_size, mm.size(), 2));
+          } else {
+            cache.insert(internal::fs_section(mm, pos, mm.size(), 2));
+          }
+        }
+        cache.set_block_size(block_size);
+
+        auto read = [&](size_t block_no, char expected) {
+          auto range = cache.get(block_no, offset, length).get();
+          EXPECT_EQ(
+              std::string_view(reinterpret_cast<char const*>(range.data()),
+                               range.size()),
+              std::string(length, expected));
+          if (raw) {
+            // Ensure this is zero-copy.
+            EXPECT_EQ(range.data(), mm.raw_bytes<uint8_t>().data() +
+                                        block_no * section_size +
+                                        sizeof(section_header_v2) + offset);
+          }
+        };
+
+        // Check repeated reads, including repeated checksum failures.
+        for (int i = 0; i < 2; ++i) {
+          ASSERT_NO_THROW(read(0, 'a'));
+          if (disable_check) {
+            ASSERT_NO_THROW(read(1, 'b'));
+          } else {
+            EXPECT_THAT(
+                [&] { static_cast<void>(cache.get(1, offset, length).get()); },
+                ::testing::ThrowsMessage<dwarfs::runtime_error>(
+                    ::testing::HasSubstr("block data integrity check failed")));
+          }
+        }
+      }
+    }
+  }
+}
