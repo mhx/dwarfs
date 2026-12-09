@@ -1920,8 +1920,9 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
     cat_defaults.add_implicit_defaults(cop);
     LOG_VERBOSE << cop.as_string();
 
+    auto const& bc = compression_opt.get();
+
     if (estimate_compression_memory) {
-      auto bc = compression_opt.get();
       auto mem_req = bc.estimate_memory_usage(fswopts.worst_case_block_size);
       iol.out << bc.describe() << " will use up to " << size_with_unit(mem_req)
               << " per worker thread to compress "
@@ -1929,7 +1930,6 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
       return 0;
     }
 
-    auto bc = compression_opt.get();
     if (!bc.metadata_requirements().empty()) {
       throw std::runtime_error(
           fmt::format("compression '{}' cannot be used without a category: "
