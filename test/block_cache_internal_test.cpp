@@ -270,6 +270,9 @@ TEST_P(initialization_mode_test, worker_submission_failure) {
   cache.insert(internal::fs_section(mm, 0, mm.size(), 2));
   cache.set_block_size(block_size);
 
+  // Failed prefetch request must not leave stale active blocks.
+  EXPECT_NO_THROW(cache.prefetch(0, 0, 16));
+
   for (int i = 0; i < 2; ++i) {
     auto failed = cache.get(0, 0, 16);
     ASSERT_EQ(failed.wait_for(std::chrono::seconds::zero()),
@@ -315,6 +318,108 @@ TEST_P(initialization_mode_test, prefetch_worker_submission_failure) {
   EXPECT_EQ(range.data(),
             mm.raw_bytes<uint8_t>().data() + sizeof(section_header_v2));
   EXPECT_EQ(range.size(), 16);
+}
+
+TEST_P(initialization_mode_test, prefetch_populates_cache) {
+  constexpr size_t block_size{4096};
+  constexpr size_t section_size = sizeof(section_header_v2) + block_size;
+
+  auto mm =
+      test::make_mock_file_view(make_uncompressed_test_image(2, block_size),
+                                {.support_raw_bytes = false});
+  counting_allocation_os_access os;
+  test::test_logger lgr;
+  reader::internal::block_cache cache(
+      lgr, os, mm,
+      {.max_bytes = 2 * block_size,
+       .num_workers = 1,
+       .sequential_access_detector_threshold = 1,
+       .allocation_mode = reader::block_cache_allocation_mode::MMAP,
+       .block_init_mode = GetParam()},
+      nullptr);
+
+  cache.insert(internal::fs_section(mm, 0, mm.size(), 2));
+  cache.insert(internal::fs_section(mm, section_size, mm.size(), 2));
+  cache.set_block_size(block_size);
+
+  // The explicit prefetch of block 0 also triggers a sequential prefetch
+  // of the entire next block.
+  cache.prefetch(0, 0, block_size);
+
+  // Join the outstanding jobs before checking that both blocks are cached.
+  cache.set_num_workers(1);
+
+  ASSERT_EQ(os.allocations.load(std::memory_order_relaxed), 2);
+
+  for (size_t i = 0; i < 2; ++i) {
+    auto range = cache.get(i, 0, block_size).get();
+    EXPECT_EQ(std::string_view(reinterpret_cast<char const*>(range.data()),
+                               range.size()),
+              std::string(block_size, static_cast<char>('a' + i)));
+  }
+
+  EXPECT_EQ(os.allocations.load(std::memory_order_relaxed), 2);
+}
+
+TEST_P(initialization_mode_test, read_joins_failing_prefetch) {
+  constexpr size_t block_size{4096};
+  constexpr size_t section_size = sizeof(section_header_v2) + block_size;
+  constexpr auto timeout = std::chrono::seconds(10);
+
+  auto mm =
+      test::make_mock_file_view(make_uncompressed_test_image(2, block_size),
+                                {.support_raw_bytes = false});
+  blocking_allocation_os_access os;
+  test::test_logger lgr;
+  reader::internal::block_cache cache(
+      lgr, os, mm,
+      {.max_bytes = 2 * block_size,
+       .num_workers = 1,
+       .allocation_mode = reader::block_cache_allocation_mode::MMAP,
+       .block_init_mode = GetParam()},
+      nullptr);
+
+  cache.insert(internal::fs_section(mm, 0, mm.size(), 2));
+  cache.insert(internal::fs_section(mm, section_size, mm.size(), 2));
+  cache.set_block_size(block_size);
+
+  ASSERT_EQ(cache.get(0, 0, block_size).get().size(), block_size);
+
+  auto entered = os.entered.get_future();
+  compat::jthread prefetch_thread, read_thread;
+  std::future<void> submitted;
+  std::future<reader::block_range> pending;
+
+  {
+    scope_exit unblock{[&] { os.resume.count_down(); }};
+
+    submitted =
+        test::run_async(prefetch_thread, [&] { cache.prefetch(1, 0, 16); });
+    ASSERT_EQ(entered.wait_for(timeout), std::future_status::ready);
+
+    // The real request must join the active prefetch request even if
+    // prefetching isn't complete yet.
+    auto read =
+        test::run_async(read_thread, [&] { return cache.get(1, 16, 16); });
+
+    ASSERT_EQ(read.wait_for(timeout), std::future_status::ready);
+    pending = read.get();
+    EXPECT_EQ(pending.wait_for(std::chrono::seconds::zero()),
+              std::future_status::timeout);
+  }
+
+  ASSERT_EQ(submitted.wait_for(timeout), std::future_status::ready);
+  EXPECT_NO_THROW(submitted.get());
+  ASSERT_EQ(pending.wait_for(timeout), std::future_status::ready);
+  EXPECT_THAT([&] { static_cast<void>(pending.get()); },
+              ::testing::ThrowsMessage<dwarfs::runtime_error>(
+                  ::testing::HasSubstr("test block allocation failed")));
+
+  auto retry = cache.get(1, 0, block_size).get();
+  EXPECT_EQ(std::string_view(reinterpret_cast<char const*>(retry.data()),
+                             retry.size()),
+            std::string(block_size, 'b'));
+  EXPECT_EQ(os.allocations.load(std::memory_order_relaxed), 3);
 }
 
 INSTANTIATE_TEST_SUITE_P(block_cache, initialization_mode_test,

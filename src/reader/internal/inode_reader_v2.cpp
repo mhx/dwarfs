@@ -158,7 +158,7 @@ class inode_reader_ final : public inode_reader_v2::impl {
 
   void cache_blocks(std::span<size_t const> blocks) const override {
     for (auto b : blocks) {
-      cache_.get(b, 0, 1);
+      cache_.prefetch(b, 0, 1);
     }
   }
 
@@ -258,7 +258,7 @@ void inode_reader_<LoggerPolicy>::do_readahead(uint32_t inode,
     }
 
     if (chk.is_data() && it_offset + chk.size() >= readahead_pos) {
-      cache_.get(chk.block(), chk.offset(), chk.size());
+      cache_.prefetch(chk.block(), chk.offset(), chk.size());
     }
 
     it_offset += chk.size();

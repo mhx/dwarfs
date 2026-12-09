@@ -98,6 +98,10 @@ class block_cache {
     return impl_->get(block_no, offset, size);
   }
 
+  void prefetch(size_t block_no, size_t offset, size_t size) const noexcept {
+    impl_->prefetch(block_no, offset, size);
+  }
+
   class impl {
    public:
     virtual ~impl() = default;
@@ -110,6 +114,8 @@ class block_cache {
     virtual void tidy_now() = 0;
     virtual std::future<block_range>
     get(size_t block_no, size_t offset, size_t length) const = 0;
+    virtual void
+    prefetch(size_t block_no, size_t offset, size_t length) const noexcept = 0;
   };
 
  private:

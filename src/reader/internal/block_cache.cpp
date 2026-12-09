@@ -34,6 +34,7 @@
 #include <future>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
@@ -146,9 +147,12 @@ class lru_sequential_access_detector : public sequential_access_detector {
   size_t const seq_blocks_;
 };
 
+// Prefetching doesn't need a shared future state.
+using request_promise = std::optional<std::promise<block_range>>;
+
 class block_request {
  public:
-  block_request(size_t begin, size_t end, std::promise<block_range>&& promise)
+  block_request(size_t begin, size_t end, request_promise&& promise)
       : begin_(begin)
       , end_(end)
       , promise_(std::move(promise)) {
@@ -162,18 +166,22 @@ class block_request {
 
   size_t end() const { return end_; }
 
-  void fulfill(std::shared_ptr<cached_block const> block) {
-    promise_.set_value(block_range(std::move(block), begin_, end_ - begin_));
+  void fulfill(std::shared_ptr<cached_block> const& block) {
+    if (promise_) {
+      promise_->set_value(block_range(block, begin_, end_ - begin_));
+    }
   }
 
-  void error(std::exception_ptr error) {
-    promise_.set_exception(std::move(error));
+  void error(std::exception_ptr const& error) {
+    if (promise_) {
+      promise_->set_exception(error);
+    }
   }
 
  private:
   size_t begin_{0};
   size_t end_{0};
-  std::promise<block_range> promise_;
+  request_promise promise_;
 };
 
 class block_request_set {
@@ -184,7 +192,7 @@ class block_request_set {
 
   ~block_request_set() { assert(queue_.empty()); }
 
-  void add(size_t begin, size_t end, std::promise<block_range>&& promise) {
+  void add(size_t begin, size_t end, request_promise&& promise) {
     queue_.emplace_back(begin, end, std::move(promise));
     // NOLINTNEXTLINE(modernize-use-ranges)
     std::push_heap(queue_.begin(), queue_.end());
@@ -416,6 +424,24 @@ class block_cache_ final : public block_cache::impl {
 
   std::future<block_range>
   get(size_t block_no, size_t offset, size_t size) const override {
+    request_promise promise{std::in_place};
+    auto future = promise->get_future();
+    request(block_no, offset, size, std::move(promise));
+    return future;
+  }
+
+  void prefetch(size_t block_no, size_t offset,
+                size_t size) const noexcept override {
+    try {
+      request(block_no, offset, size, std::nullopt);
+    } catch (...) {
+      // Prefetching is best-effort.
+    }
+  }
+
+ private:
+  void request(size_t block_no, size_t offset, size_t size,
+               request_promise promise) const {
     PERFMON_CLS_SCOPED_SECTION(get)
     PERFMON_SET_CONTEXT(block_no, offset, size)
 
@@ -424,9 +450,6 @@ class block_cache_ final : public block_cache::impl {
     scope_exit do_prefetch{[this] { try_prefetch(); }};
 
     range_requests_.fetch_add(1, std::memory_order_relaxed);
-
-    std::promise<block_range> promise;
-    auto future = promise.get_future();
 
     // First, let's see if it's an uncompressed block, in which case we
     // can completely bypass the cache
@@ -449,22 +472,29 @@ class block_cache_ final : public block_cache::impl {
 
           LOG_TRACE << "block " << block_no
                     << " is uncompressed, bypassing cache";
-          promise.set_value(block_range(section.raw_bytes(mm_), offset, size));
-          return future;
+          if (promise) {
+            promise->set_value(
+                block_range(section.raw_bytes(mm_), offset, size));
+          }
+          return;
         }
       }
     } catch (...) {
-      promise.set_exception(std::current_exception());
-      return future;
+      if (promise) {
+        promise->set_exception(std::current_exception());
+      }
+      return;
     }
 
     if (size == 0 || size > std::numeric_limits<size_t>::max() - offset) {
       try {
         DWARFS_THROW(runtime_error, "invalid block request range");
       } catch (...) {
-        promise.set_exception(std::current_exception());
+        if (promise) {
+          promise->set_exception(std::current_exception());
+        }
       }
-      return future;
+      return;
     }
 
     std::unique_lock lock(mx_);
@@ -481,7 +511,9 @@ class block_cache_ final : public block_cache::impl {
       if (block && range_end <= block->range_end()) {
         touch_if_expiry_time(*block);
         // We're done.
-        promise.set_value(block_range(block, offset, size));
+        if (promise) {
+          promise->set_value(block_range(block, offset, size));
+        }
         active_hits_fast_.fetch_add(1, std::memory_order_relaxed);
       } else {
         // Extend the existing set.
@@ -489,7 +521,7 @@ class block_cache_ final : public block_cache::impl {
         active_hits_slow_.fetch_add(1, std::memory_order_relaxed);
       }
 
-      return future;
+      return;
     }
 
     // If this block was previously evicted, but isn't yet expired,
@@ -509,7 +541,9 @@ class block_cache_ final : public block_cache::impl {
 
       if (range_end <= block->range_end()) {
         // We can immediately satisfy the promise
-        promise.set_value(block_range(std::move(block), offset, size));
+        if (promise) {
+          promise->set_value(block_range(std::move(block), offset, size));
+        }
         cache_hits_fast_.fetch_add(1, std::memory_order_relaxed);
       } else {
         cache_hits_slow_.fetch_add(1, std::memory_order_relaxed);
@@ -517,7 +551,7 @@ class block_cache_ final : public block_cache::impl {
                           std::move(promise));
       }
 
-      return future;
+      return;
     }
 
     // Bummer. We don't know anything about the block.
@@ -528,11 +562,8 @@ class block_cache_ final : public block_cache::impl {
 
     start_request_set(lock, block_no, {}, offset, range_end,
                       std::move(promise));
-
-    return future;
   }
 
- private:
   void try_prefetch() const noexcept {
     try {
       if (auto next = seq_access_detector_->prefetch()) {
@@ -545,8 +576,7 @@ class block_cache_ final : public block_cache::impl {
           sequential_prefetches_.fetch_add(1, std::memory_order_relaxed);
           LOG_TRACE << "prefetching block " << *next;
           start_request_set(lock, *next, {}, 0,
-                            std::numeric_limits<size_t>::max(),
-                            std::promise<block_range>{});
+                            std::numeric_limits<size_t>::max(), std::nullopt);
         }
       }
     } catch (...) {
@@ -643,8 +673,7 @@ class block_cache_ final : public block_cache::impl {
   // returning.
   void start_request_set(std::unique_lock<std::mutex>& lock, size_t block_no,
                          std::shared_ptr<cached_block> block, size_t offset,
-                         size_t range_end,
-                         std::promise<block_range>&& promise) const {
+                         size_t range_end, request_promise&& promise) const {
     assert(lock.owns_lock());
 
     std::shared_ptr<block_request_set> brs;
@@ -659,8 +688,8 @@ class block_cache_ final : public block_cache::impl {
       // No other request can have joined this set yet.
       if (brs && !brs->empty()) {
         brs->get().error(std::current_exception());
-      } else {
-        promise.set_exception(std::current_exception());
+      } else if (promise) {
+        promise->set_exception(std::current_exception());
       }
       return;
     }
