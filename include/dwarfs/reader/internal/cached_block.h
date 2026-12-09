@@ -65,7 +65,7 @@ class cached_block {
   virtual std::span<uint8_t const> span() const = 0;
   virtual void decompress_until(size_t end) = 0;
   virtual size_t uncompressed_size() const = 0;
-  virtual void touch() = 0;
+  virtual void touch(std::chrono::steady_clock::time_point now) = 0;
   virtual bool
   last_used_before(std::chrono::steady_clock::time_point tp) const = 0;
   virtual bool any_pages_swapped_out(std::vector<uint8_t>& tmp) const = 0;

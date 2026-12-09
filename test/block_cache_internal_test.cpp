@@ -35,6 +35,7 @@
 
 #include <dwarfs/fstypes.h>
 #include <dwarfs/reader/block_cache_options.h>
+#include <dwarfs/reader/cache_tidy_config.h>
 #include <dwarfs/scope_exit.h>
 
 #include <dwarfs/internal/fs_section.h>
@@ -47,6 +48,36 @@
 using namespace dwarfs;
 
 namespace {
+
+std::string
+make_uncompressed_test_image(uint32_t num_blocks, size_t block_size) {
+  std::string image;
+
+  for (uint32_t i = 0; i < num_blocks; ++i) {
+    section_header_v2 hdr{};
+    std::memcpy(hdr.magic.data(), "DWARFS", hdr.magic.size());
+    hdr.major = MAJOR_VERSION;
+    hdr.minor = MINOR_VERSION_ACCEPTED;
+    hdr.number = i;
+    hdr.type = static_cast<uint16_t>(section_type::BLOCK);
+    hdr.compression = static_cast<uint16_t>(compression_type::NONE);
+    hdr.length = block_size;
+    image.append(reinterpret_cast<char const*>(&hdr), sizeof(hdr));
+    image.append(block_size, static_cast<char>('a' + i));
+  }
+
+  return image;
+}
+
+class counting_allocation_os_access final : public test::os_access_mock {
+ public:
+  memory_mapping map_empty(size_t size) const override {
+    allocations.fetch_add(1, std::memory_order_relaxed);
+    return test::os_access_mock::map_empty(size);
+  }
+
+  mutable std::atomic<size_t> allocations{0};
+};
 
 class blocking_allocation_os_access final : public test::os_access_mock {
  public:
@@ -79,22 +110,9 @@ TEST_P(initialization_mode_test, concurrent_block_initialization_failure) {
   constexpr size_t block_size{4096};
   constexpr auto timeout = std::chrono::seconds(10);
 
-  std::string image;
-  for (uint32_t i = 0; i < 3; ++i) {
-    section_header_v2 hdr{};
-    std::memcpy(hdr.magic.data(), "DWARFS", hdr.magic.size());
-    hdr.major = MAJOR_VERSION;
-    hdr.minor = MINOR_VERSION_ACCEPTED;
-    hdr.number = i;
-    hdr.type = static_cast<uint16_t>(section_type::BLOCK);
-    hdr.compression = static_cast<uint16_t>(compression_type::NONE);
-    hdr.length = block_size;
-    image.append(reinterpret_cast<char const*>(&hdr), sizeof(hdr));
-    image.append(block_size, static_cast<char>('a' + i));
-  }
-
   auto mm =
-      test::make_mock_file_view(std::move(image), {.support_raw_bytes = false});
+      test::make_mock_file_view(make_uncompressed_test_image(3, block_size),
+                                {.support_raw_bytes = false});
   blocking_allocation_os_access os;
   test::test_logger lgr;
   reader::internal::block_cache cache(
@@ -212,3 +230,101 @@ TEST_P(initialization_mode_test, concurrent_block_initialization_failure) {
 INSTANTIATE_TEST_SUITE_P(block_cache, initialization_mode_test,
                          ::testing::Values(block_cache_init_mode::CALLER,
                                            block_cache_init_mode::WORKER));
+
+TEST(block_cache, time_based_tidying_tracks_cache_hits) {
+  using namespace std::chrono_literals;
+  using reader::cache_tidy_strategy;
+
+  constexpr size_t block_size{4096};
+  constexpr auto expiry = 10s;
+  auto now = std::chrono::steady_clock::time_point{} + 1h;
+
+  auto mm =
+      test::make_mock_file_view(make_uncompressed_test_image(2, block_size),
+                                {.support_raw_bytes = false});
+  counting_allocation_os_access os;
+  test::test_logger lgr;
+  reader::internal::block_cache cache(
+      lgr, os, mm,
+      {.max_bytes = 2 * block_size,
+       .num_workers = 1,
+       .disable_block_integrity_check = true,
+       .allocation_mode = reader::block_cache_allocation_mode::MMAP},
+      nullptr, [&] { return now; });
+
+  cache.insert(internal::fs_section(mm, 0, mm.size(), 2));
+  cache.insert(internal::fs_section(mm, sizeof(section_header_v2) + block_size,
+                                    mm.size(), 2));
+  cache.set_block_size(block_size);
+
+  auto read = [&](size_t block_no) {
+    // Don't hold on to the block_range across reads to prevent reinsertion.
+    EXPECT_EQ(cache.get(block_no, 0, block_size).get().size(), block_size);
+
+    // A ready future doesn't guarantee that the worker has published the
+    // block yet. Replace the worker group to join the outstanding job.
+    cache.set_num_workers(1);
+  };
+
+  auto allocations = [&] {
+    return os.allocations.load(std::memory_order_relaxed);
+  };
+
+  reader::cache_tidy_config const time_config{
+      .strategy = cache_tidy_strategy::EXPIRY_TIME, .expiry_time = expiry};
+
+  // Populate the cache before enabling expiry.
+  read(0);
+  read(1);
+  ASSERT_EQ(allocations(), 2);
+
+  cache.set_tidy_config(time_config);
+  cache.tidy_now();
+  read(0);
+  read(1);
+  ASSERT_EQ(allocations(), 2);
+
+  // Access one block halfway through the expiry period, then cross the
+  // original expiry deadline. Only the idle block should be removed.
+  now += expiry / 2;
+  read(0);
+  now += 3 * expiry / 4;
+  cache.tidy_now();
+  read(0);
+  ASSERT_EQ(allocations(), 2);
+  read(1);
+  ASSERT_EQ(allocations(), 3);
+
+  // Disabling expiry must prevent eviction even after the deadline.
+  cache.set_tidy_config({.strategy = cache_tidy_strategy::NONE});
+  now += 2 * expiry;
+  cache.tidy_now();
+  read(0);
+  ASSERT_EQ(allocations(), 3);
+
+  // Re-enabling expiry restarts expiry for all blocks.
+  cache.set_tidy_config(time_config);
+  cache.tidy_now();
+  read(0);
+  read(1);
+  ASSERT_EQ(allocations(), 3);
+
+  // Changing from swap-based to time-based tidying also resets timestamps.
+  cache.set_tidy_config({.strategy = cache_tidy_strategy::BLOCK_SWAPPED_OUT});
+  now += 2 * expiry;
+  cache.set_tidy_config(time_config);
+  cache.tidy_now();
+  read(0);
+  read(1);
+  ASSERT_EQ(allocations(), 3);
+
+  // Changing settings without leaving expiry mode must preserve timestamps.
+  now += 2 * expiry;
+  auto new_config = time_config;
+  new_config.interval = 2s;
+  cache.set_tidy_config(new_config);
+  cache.tidy_now();
+  read(0);
+  read(1);
+  EXPECT_EQ(allocations(), 5);
+}

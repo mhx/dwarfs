@@ -117,7 +117,9 @@ class cached_block_ final : public cached_block {
 
   size_t uncompressed_size() const override { return uncompressed_size_; }
 
-  void touch() override { last_access_ = std::chrono::steady_clock::now(); }
+  void touch(std::chrono::steady_clock::time_point now) override {
+    last_access_ = now;
+  }
 
   bool
   last_used_before(std::chrono::steady_clock::time_point tp) const override {

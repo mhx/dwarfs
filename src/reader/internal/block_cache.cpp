@@ -243,8 +243,10 @@ class block_cache_ final : public block_cache::impl {
   block_cache_(logger& lgr, os_access const& os, file_view const& mm,
                block_cache_options const& options,
                std::shared_ptr<performance_monitor const> const& perfmon
-               [[maybe_unused]])
+               [[maybe_unused]],
+               block_cache::clock_function manual_tidy_clock)
       : cache_(0)
+      , manual_tidy_clock_{std::move(manual_tidy_clock)}
       , tidy_runner_{mx_, {}, "tidy-blkcache", [this] { tidy_cache(); }}
       , mm_{mm}
       , buffer_factory_{block_cache_byte_buffer_factory::create(
@@ -368,24 +370,48 @@ class block_cache_ final : public block_cache::impl {
   }
 
   void set_tidy_config(cache_tidy_config const& cfg) override {
+    if (cfg.strategy != cache_tidy_strategy::NONE &&
+        cfg.interval == std::chrono::nanoseconds::zero()) {
+      DWARFS_THROW(runtime_error, "tidy interval is zero");
+    }
+
+    // Serialize config changes, including starting and stopping the runner.
+    // The runner itself uses mx_, so don't hold mx_ while stopping it.
+    std::lock_guard config_lock(mx_tidy_config_);
+
+    {
+      std::lock_guard lock(mx_);
+
+      if (cfg.strategy == cache_tidy_strategy::EXPIRY_TIME &&
+          tidy_config_.strategy != cache_tidy_strategy::EXPIRY_TIME) {
+        // Touch all blocks to start the expiry timer.
+        auto const now = tidy_clock_now();
+        for (auto const& entry : cache_) {
+          entry.second->touch(now);
+        }
+      }
+
+      tidy_config_ = cfg;
+    }
+
+    if (manual_tidy_clock_) {
+      return;
+    }
+
     if (cfg.strategy == cache_tidy_strategy::NONE) {
       tidy_runner_.stop();
     } else {
-      if (cfg.interval == std::chrono::milliseconds::zero()) {
-        DWARFS_THROW(runtime_error, "tidy interval is zero");
-      }
-
-      {
-        std::lock_guard lock(mx_);
-        tidy_config_ = cfg;
-      }
-
       tidy_runner_.set_period(cfg.interval);
 
       if (!tidy_runner_.running()) {
         tidy_runner_.start();
       }
     }
+  }
+
+  void tidy_now() override {
+    std::lock_guard lock(mx_);
+    tidy_cache();
   }
 
   std::future<block_range>
@@ -463,6 +489,7 @@ class block_cache_ final : public block_cache::impl {
       auto const& block = brs->block();
 
       if (block && range_end <= block->range_end()) {
+        touch_if_expiry_time(*block);
         // We're done.
         promise.set_value(block_range(block, offset, size));
         active_hits_fast_.fetch_add(1, std::memory_order_relaxed);
@@ -488,6 +515,7 @@ class block_cache_ final : public block_cache::impl {
       LOG_TRACE << "block " << block_no << " found in cache";
 
       auto block = ic->second;
+      touch_if_expiry_time(*block);
 
       if (range_end <= block->range_end()) {
         // We can immediately satisfy the promise
@@ -515,6 +543,19 @@ class block_cache_ final : public block_cache::impl {
   }
 
  private:
+  // Requires mx_.
+  std::chrono::steady_clock::time_point tidy_clock_now() const {
+    return manual_tidy_clock_ ? manual_tidy_clock_()
+                              : std::chrono::steady_clock::now();
+  }
+
+  // Requires mx_.
+  void touch_if_expiry_time(cached_block& block) const {
+    if (tidy_config_.strategy == cache_tidy_strategy::EXPIRY_TIME) {
+      block.touch(tidy_clock_now());
+    }
+  }
+
   // NOLINTBEGIN(cppcoreguidelines-rvalue-reference-param-not-moved)
   void on_block_removed(std::string_view action, size_t block_no,
                         std::shared_ptr<cached_block>&& block) {
@@ -701,9 +742,7 @@ class block_cache_ final : public block_cache::impl {
     for (;;) {
       if (brs.empty()) {
         // Publish the completed block and remove the request set.
-        if (tidy_config_.strategy == cache_tidy_strategy::EXPIRY_TIME) {
-          block->touch();
-        }
+        touch_if_expiry_time(*block);
 
         LOG_DEBUG << "inserting block " << block_no << " into cache";
 
@@ -783,7 +822,7 @@ class block_cache_ final : public block_cache::impl {
     switch (tidy_config_.strategy) {
     case cache_tidy_strategy::EXPIRY_TIME:
       LOG_DEBUG << "tidying cache by expiry time";
-      remove_block_if([tp = std::chrono::steady_clock::now() -
+      remove_block_if([tp = tidy_clock_now() -
                             tidy_config_.expiry_time](cached_block const& blk) {
         return blk.last_used_before(tp);
       });
@@ -810,6 +849,8 @@ class block_cache_ final : public block_cache::impl {
   mutable lru_type cache_;
   mutable fast_map_type<size_t, std::weak_ptr<cached_block>> evicted_blocks_;
   mutable fast_map_type<size_t, std::shared_ptr<block_request_set>> active_;
+  std::mutex mx_tidy_config_;
+  block_cache::clock_function const manual_tidy_clock_;
   periodic_executor tidy_runner_;
 
   mutable std::atomic<size_t> blocks_created_{0};
@@ -847,9 +888,10 @@ class block_cache_ final : public block_cache::impl {
 block_cache::block_cache(
     logger& lgr, os_access const& os, file_view const& mm,
     block_cache_options const& options,
-    std::shared_ptr<performance_monitor const> const& perfmon)
+    std::shared_ptr<performance_monitor const> const& perfmon,
+    clock_function manual_tidy_clock)
     : impl_{
           make_unique_logging_object<impl, block_cache_, default_logger_policy>(
-              lgr, os, mm, options, perfmon)} {}
+              lgr, os, mm, options, perfmon, std::move(manual_tidy_clock))} {}
 
 } // namespace dwarfs::reader::internal

@@ -52,7 +52,7 @@ class mock_cached_block : public reader::internal::cached_block {
   }
   void decompress_until(size_t) override {}
   size_t uncompressed_size() const override { return 0; }
-  void touch() override {}
+  void touch(std::chrono::steady_clock::time_point) override {}
   bool last_used_before(std::chrono::steady_clock::time_point) const override {
     return false;
   }

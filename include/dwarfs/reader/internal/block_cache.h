@@ -28,9 +28,11 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
+#include <functional>
 #include <future>
 #include <memory>
 
@@ -60,9 +62,14 @@ namespace internal {
 
 class block_cache {
  public:
+  using clock_function = std::function<std::chrono::steady_clock::time_point()>;
+
+  // Passing a clock disables periodic tidying and allows manual tidying via
+  // tidy_now().
   block_cache(logger& lgr, os_access const& os, file_view const& mm,
               block_cache_options const& options,
-              std::shared_ptr<performance_monitor const> const& perfmon);
+              std::shared_ptr<performance_monitor const> const& perfmon,
+              clock_function manual_tidy_clock = {});
 
   block_cache(block_cache const&) = delete;
   block_cache& operator=(block_cache const&) = delete;
@@ -84,6 +91,8 @@ class block_cache {
     impl_->set_tidy_config(cfg);
   }
 
+  void tidy_now() { impl_->tidy_now(); }
+
   std::future<block_range>
   get(size_t block_no, size_t offset, size_t size) const {
     return impl_->get(block_no, offset, size);
@@ -98,6 +107,7 @@ class block_cache {
     virtual void set_block_size(size_t size) = 0;
     virtual void set_num_workers(size_t num) = 0;
     virtual void set_tidy_config(cache_tidy_config const& cfg) = 0;
+    virtual void tidy_now() = 0;
     virtual std::future<block_range>
     get(size_t block_no, size_t offset, size_t length) const = 0;
   };
