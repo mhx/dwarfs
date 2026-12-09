@@ -28,9 +28,37 @@
 #include <dwarfs/reader/filesystem_options.h>
 #include <dwarfs/reader/fsinfo_options.h>
 #include <dwarfs/reader/mlock_mode.h>
+#include <dwarfs/writer/categorized_option.h>
+#include <dwarfs/writer/fragment_order_options.h>
 
 using namespace dwarfs;
 using namespace dwarfs::reader;
+
+TEST(options, contextual_option_does_not_copy_values) {
+  writer::fragment_order_options fallback;
+  fallback.mode = writer::fragment_order_mode::EXPLICIT;
+  fallback.explicit_order.emplace("default", 0);
+  writer::categorized_option<writer::fragment_order_options> option(fallback);
+
+  writer::fragment_order_options override;
+  override.mode = writer::fragment_order_mode::EXPLICIT;
+  override.explicit_order.emplace("override", 0);
+  ASSERT_TRUE(option.add_contextual(1, override));
+
+  auto const& first_default = option.get();
+  auto const& second_default = option.get();
+  EXPECT_EQ(&first_default, &second_default);
+  EXPECT_EQ(first_default.explicit_order, fallback.explicit_order);
+
+  auto const& missing_context = option.get(writer::fragment_category(2));
+  EXPECT_EQ(&first_default, &missing_context);
+
+  auto const& first_override = option.get(writer::fragment_category(1));
+  auto const& second_override = option.get(writer::fragment_category(1));
+  EXPECT_EQ(&first_override, &second_override);
+  EXPECT_NE(&first_default, &first_override);
+  EXPECT_EQ(first_override.explicit_order, override.explicit_order);
+}
 
 TEST(options, fsinfo_features) {
   fsinfo_features ff;
