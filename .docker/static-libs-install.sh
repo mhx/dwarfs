@@ -20,6 +20,29 @@ if [[ "$COMPILER" != clang* ]]; then
     exit 1
 fi
 
+# Sanitizer variants (clang-<sanitizer>) instrument *everything*, including
+# the LLVM C++ runtimes. They are only meant to be run natively inside the
+# build container, so the binaries link dynamically against musl.
+SANITIZER=""
+SANITIZER_FLAGS=""
+SANITIZER_NO_ASM=""
+LLVM_USE_SANITIZER=""
+case "-$COMPILER-" in
+    *-msan-*)
+        SANITIZER=msan
+        SANITIZER_FLAGS="-fsanitize=memory -fsanitize-memory-track-origins"
+        LLVM_USE_SANITIZER=MemoryWithOrigins
+        # MSan cannot see memory written by assembly code.
+        SANITIZER_NO_ASM=1
+        ;;
+    *-tsan-*)
+        SANITIZER=tsan
+        SANITIZER_FLAGS="-fsanitize=thread"
+        LLVM_USE_SANITIZER=Thread
+        SANITIZER_NO_ASM=
+        ;;
+esac
+
 if [[ "$PKGS" == ":none" ]]; then
     echo "No libraries to build"
     exit 0
@@ -37,6 +60,14 @@ export COMMON_CXXFLAGS="$COMMON_CFLAGS"
 
 use_lib() {
     local lib="$1"
+    if [[ -n "$SANITIZER" ]]; then
+        case "$lib" in
+            # The sanitizer runtimes provide their own allocator.
+            jemalloc|mimalloc)
+                return 1
+                ;;
+        esac
+    fi
     case "$CARCH" in
         ppc64*|arm)
             case "$lib" in
@@ -323,18 +354,29 @@ PATCH
     cd runtimes
     mkdir build
     cd build
-    LIBUNWIND_EXTRA_ARGS=()
+    LLVM_EXTRA_ARGS=()
+    LIBUNWIND_COMPILE_FLAGS=()
     if [[ "$CARCH" == arm ]]; then
         # ARM EHABI's _Unwind_* implementations are compiled with
         # -fno-exceptions; do not let LTO infer nounwind on __cxa_throw.
         # https://github.com/llvm/llvm-project/issues/120657
-        LIBUNWIND_EXTRA_ARGS+=(-DLIBUNWIND_ADDITIONAL_COMPILE_FLAGS=-fno-lto)
+        LIBUNWIND_COMPILE_FLAGS+=(-fno-lto)
+    fi
+    if [[ -n "$SANITIZER" ]]; then
+        LLVM_EXTRA_ARGS+=(-DLLVM_USE_SANITIZER="$LLVM_USE_SANITIZER")
+        # The unwinder saves registers in assembly. An MSan-instrumented
+        # libunwind reports those as uninitialized and then recurses forever
+        # when trying to unwind for the report. Keep it uninstrumented.
+        LIBUNWIND_COMPILE_FLAGS+=(-fno-sanitize=all)
+    fi
+    if (( ${#LIBUNWIND_COMPILE_FLAGS[@]} )); then
+        LLVM_EXTRA_ARGS+=("-DLIBUNWIND_ADDITIONAL_COMPILE_FLAGS=$(IFS=';'; echo "${LIBUNWIND_COMPILE_FLAGS[*]}")")
     fi
     cmake .. -DLLVM_ENABLE_RUNTIMES="libunwind;libcxxabi;libcxx" \
              -DLIBUNWIND_ENABLE_SHARED=OFF \
              -DLIBUNWIND_USE_COMPILER_RT=ON \
              -DLIBUNWIND_ENABLE_ASSERTIONS=OFF \
-             "${LIBUNWIND_EXTRA_ARGS[@]}" \
+             "${LLVM_EXTRA_ARGS[@]}" \
              -DLIBUNWIND_INCLUDE_TESTS=OFF \
              -DLIBCXXABI_USE_LLVM_UNWINDER=ON \
              -DLIBCXXABI_USE_COMPILER_RT=ON \
@@ -364,6 +406,24 @@ PATCH
 -L$INSTALL_DIR/lib
 --end-no-unused-arguments
 EOF
+    if [[ -n "$SANITIZER" ]]; then
+        # Putting the sanitizer flags into the driver configuration ensures
+        # that *all* code built with this toolchain is instrumented, even
+        # with build systems that drop CFLAGS or LDFLAGS in places. Use the
+        # toolchain's dynamic loader rather than whatever musl version the
+        # container happens to have.
+        DYNAMIC_LOADER=("$SYSROOT"/lib/ld-musl-*.so.1)
+        test "${#DYNAMIC_LOADER[@]}" -eq 1
+        test -e "${DYNAMIC_LOADER[0]}"
+        cat >> "$INSTALL_DIR/clang.cfg" <<EOF
+--start-no-unused-arguments
+$SANITIZER_FLAGS
+-fno-omit-frame-pointer
+-gline-tables-only
+-Wl,--dynamic-linker=${DYNAMIC_LOADER[0]}
+--end-no-unused-arguments
+EOF
+    fi
     cat > "$INSTALL_DIR/clang++.cfg" <<EOF
 @$INSTALL_DIR/clang.cfg
 -stdlib=libc++
@@ -419,7 +479,12 @@ int main() {
     return counter.load() != 1 || wide.load().data[2] != 3;
 }
 EOF
-$CXX $CXXFLAGS $LDFLAGS -static -pthread \
+# Sanitized programs cannot be linked statically.
+STATIC_LDFLAGS="-static"
+if [[ -n "$SANITIZER" ]]; then
+    STATIC_LDFLAGS=""
+fi
+$CXX $CXXFLAGS $LDFLAGS $STATIC_LDFLAGS -pthread \
     -Wl,-Map,"$WORKDIR/llvm-runtime-test.map" \
     "$WORKDIR/llvm-runtime-test.cpp" -o "$WORKDIR/llvm-runtime-test"
 test -s "$WORKDIR/llvm-runtime-test.map"
@@ -429,6 +494,67 @@ if grep -E 'lib(gcc(_eh)?|stdc\+\+|supc\+\+|atomic)\.a|(^|[/[:space:]])crt(begin
     exit 1
 fi
 $TARGET_EMULATOR "$WORKDIR/llvm-runtime-test"
+
+if [[ -n "$SANITIZER" ]]; then
+    # This reports a false positive with MSan unless libc++ is instrumented,
+    # as std::to_string() is compiled into libc++.a.
+    cat > "$WORKDIR/sanitizer-clean.cpp" <<'EOF'
+#include <map>
+#include <string>
+int main() {
+    std::map<std::string, int> m;
+    for (int i = 0; i < 100; ++i) m[std::to_string(i)] = i;
+    return m.at("42") != 42;
+}
+EOF
+    $CXX $CXXFLAGS $LDFLAGS -pthread \
+        "$WORKDIR/sanitizer-clean.cpp" -o "$WORKDIR/sanitizer-clean"
+    "$WORKDIR/sanitizer-clean"
+
+    # Make sure the sanitizer actually catches bugs.
+    case "$SANITIZER" in
+        msan)
+            SANITIZER_REPORT="MemorySanitizer: use-of-uninitialized-value"
+            cat > "$WORKDIR/sanitizer-test.cpp" <<'EOF'
+#include <cstdio>
+#include <string>
+#include <vector>
+struct S { int x; int y; };
+int main() {
+    std::vector<S> v(4);
+    S* raw = new S;
+    v.push_back(*raw);
+    std::string s = std::to_string(v.back().y);
+    std::puts(s.c_str());
+    delete raw;
+}
+EOF
+            ;;
+        tsan)
+            SANITIZER_REPORT="ThreadSanitizer: data race"
+            cat > "$WORKDIR/sanitizer-test.cpp" <<'EOF'
+#include <string>
+#include <thread>
+#include <vector>
+std::vector<std::string> v;
+int main() {
+    std::thread t([] { for (int i = 0; i < 100; ++i) v.push_back("a"); });
+    for (int i = 0; i < 100; ++i) v.push_back("b");
+    t.join();
+}
+EOF
+            ;;
+    esac
+    $CXX $CXXFLAGS $LDFLAGS -pthread \
+        "$WORKDIR/sanitizer-test.cpp" -o "$WORKDIR/sanitizer-test"
+    if "$WORKDIR/sanitizer-test" > "$WORKDIR/sanitizer-test.log" 2>&1; then
+        cat "$WORKDIR/sanitizer-test.log"
+        echo "Sanitizer test unexpectedly succeeded" >&2
+        exit 1
+    fi
+    cat "$WORKDIR/sanitizer-test.log"
+    grep -F "$SANITIZER_REPORT" "$WORKDIR/sanitizer-test.log"
+fi
 
 if use_lib libucontext; then
     opt_size
@@ -683,13 +809,23 @@ if use_lib openssl; then
     cd openssl-${OPENSSL_VERSION}
     # Atomic builtins are provided by compiler-rt.
     sed -i 's/threads("-latomic")/threads("")/g' Configurations/10-main.conf
+    OPENSSL_PIC=no-pic
+    OPENSSL_EXTRA_ARGS=""
+    if [[ -n "$SANITIZER" ]]; then
+        # Sanitized programs are dynamically linked position-independent
+        # executables.
+        OPENSSL_PIC=""
+        if [[ -n "$SANITIZER_NO_ASM" ]]; then
+            OPENSSL_EXTRA_ARGS="no-asm"
+        fi
+    fi
     ./Configure ${OPENSSL_TARGET_ARGS} --prefix="$INSTALL_DIR_OPENSSL" --libdir=lib \
-            threads no-fips no-shared no-pic no-dso no-aria no-async no-atexit \
+            threads no-fips no-shared ${OPENSSL_PIC} no-dso no-aria no-async no-atexit \
             no-autoload-config no-blake2 no-bf no-camellia no-cast no-chacha no-cmac no-cms no-cmp no-comp no-ct no-des \
             no-dgram no-dh no-dsa no-ec no-engine no-filenames no-idea no-ktls no-md4 no-multiblock \
             no-nextprotoneg no-ocsp no-ocb no-poly1305 no-psk no-rc2 no-rc4 no-seed no-siphash no-siv no-sm3 no-sm4 \
             no-srp no-srtp no-ssl3-method no-ssl-trace no-tfo no-ts no-ui-console no-whirlpool no-fips-securitychecks \
-            no-tests no-docs
+            no-tests no-docs ${OPENSSL_EXTRA_ARGS}
 
     $MAKE_PARALLEL build_libs
     make install_dev
@@ -702,9 +838,13 @@ if use_lib libressl; then
     cd libressl-${LIBRESSL_VERSION}
     mkdir build
     cd build
+    LIBRESSL_EXTRA_ARGS=""
+    if [[ -n "$SANITIZER_NO_ASM" ]]; then
+        LIBRESSL_EXTRA_ARGS="-DENABLE_ASM=OFF"
+    fi
     cmake .. -DCMAKE_PREFIX_PATH="$INSTALL_DIR" -DCMAKE_INSTALL_PREFIX="$INSTALL_DIR_LIBRESSL" \
              -DBUILD_SHARED_LIBS=OFF -DLIBRESSL_APPS=OFF -DLIBRESSL_TESTS=OFF \
-             ${CMAKE_ARGS}
+             ${LIBRESSL_EXTRA_ARGS} ${CMAKE_ARGS}
     $NINJA_PARALLEL
     ninja install
 fi
@@ -756,11 +896,18 @@ if use_lib file; then
     tar xf ${WORKROOT}/${FILE_TARBALL}
     cd file-${FILE_VERSION}
     # libtool's -all-static is needed for the executable run via QEMU.
+    # Sanitized builds always run natively and cannot be linked statically.
     FILE_LDFLAGS="${LDFLAGS/-fuse-ld=mold/-fuse-ld=lld}"
-    LDFLAGS="$FILE_LDFLAGS -static" \
+    FILE_CONFIGURE_LDFLAGS="$FILE_LDFLAGS -static"
+    FILE_MAKE_LDFLAGS="$FILE_LDFLAGS -all-static"
+    if [[ -n "$SANITIZER" ]]; then
+        FILE_CONFIGURE_LDFLAGS="$FILE_LDFLAGS"
+        FILE_MAKE_LDFLAGS="$FILE_LDFLAGS"
+    fi
+    LDFLAGS="$FILE_CONFIGURE_LDFLAGS" \
         ./configure ${TRIPLETS} --prefix="$INSTALL_DIR" --enable-static=yes --enable-shared=no
     $MAKE_PARALLEL FILE_COMPILE="${TARGET_EMULATOR} $WORKDIR/file-${FILE_VERSION}/src/file" \
-                   LDFLAGS="$FILE_LDFLAGS -all-static"
+                   LDFLAGS="$FILE_MAKE_LDFLAGS"
     make install
 fi
 

@@ -51,7 +51,7 @@ run_debian_testing:
 	@docker run $(COMMON_RUN_OPTS) $(IMAGE_DEBIAN_TESTING)
 
 Dockerfile.alpine_x86_64: Makefile build_dockerfile.pl
-	perl build_dockerfile.pl --targets=x86_64,aarch64,loongarch64,riscv64,ppc64,ppc64le,s390x,arm,i386 --upx=amd64 --with-bloaty > $@
+	perl build_dockerfile.pl --targets=x86_64,aarch64,loongarch64,riscv64,ppc64,ppc64le,s390x,arm,i386 --sanitizers x86_64=msan --upx=amd64 --with-bloaty > $@
 
 Dockerfile.alpine_aarch64: Makefile build_dockerfile.pl
 	perl build_dockerfile.pl --targets=aarch64 --upx=arm64 > $@

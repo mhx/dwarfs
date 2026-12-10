@@ -63,6 +63,9 @@
 #if __has_feature(thread_sanitizer)
 #define DWARFS_TEST_RUNNING_ON_TSAN 1
 #endif
+#if __has_feature(memory_sanitizer)
+#define DWARFS_TEST_RUNNING_ON_MSAN 1
+#endif
 #endif
 
 namespace dwarfs::test {

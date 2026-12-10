@@ -58,6 +58,7 @@ path = [
   ".codacy.yml",
   ".codecov.yml",
   ".docker/.dockerignore",
+  ".docker/compiler-rt-musl-sanitizers.patch",
   ".docker/docker-0.2.x/.dockerignore",
   ".docker/docker-0.2.x/.gitignore",
   ".gitignore",

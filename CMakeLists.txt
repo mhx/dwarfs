@@ -73,6 +73,7 @@ if(NOT WIN32)
   option(WITH_MAN_PAGES "build man pages" ON)
   option(ENABLE_ASAN "enable address sanitizer" OFF)
   option(ENABLE_TSAN "enable thread sanitizer" OFF)
+  option(ENABLE_MSAN "enable memory sanitizer (requires fully instrumented dependencies)" OFF)
   option(ENABLE_UBSAN "enable undefined behaviour sanitizer" OFF)
   option(ENABLE_COVERAGE "enable code coverage" OFF)
   option(USE_JEMALLOC "build with jemalloc if available" ON)
@@ -1080,6 +1081,13 @@ if(WITH_TESTS)
          "TSAN_OPTIONS=suppressions=${CMAKE_SOURCE_DIR}/tsan.supp")
   endif()
 
+  if(ENABLE_MSAN)
+    # The default slow unwinder cannot unwind through signal frames with
+    # musl, so reports for fatal signals would only show MSan's own signal
+    # handler. Everything is built with frame pointers, so use those.
+    list(APPEND GTEST_COMMON_ENVIRONMENT "MSAN_OPTIONS=fast_unwind_on_fatal=1")
+  endif()
+
   include(${CMAKE_SOURCE_DIR}/cmake/gtest_shards.cmake)
 
   foreach(tgt ${TEST_TARGETS})
@@ -1389,6 +1397,13 @@ foreach(tgt dwarfs_test_helpers thrift1
       target_compile_options(${tgt} PRIVATE -fsanitize=thread
                                             -fno-omit-frame-pointer)
       target_link_options(${tgt} PRIVATE -fsanitize=thread)
+    endif()
+
+    if(ENABLE_MSAN)
+      target_compile_options(${tgt} PRIVATE -fsanitize=memory
+                                            -fsanitize-memory-track-origins
+                                            -fno-omit-frame-pointer)
+      target_link_options(${tgt} PRIVATE -fsanitize=memory)
     endif()
 
     if(ENABLE_UBSAN)

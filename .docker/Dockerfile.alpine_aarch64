@@ -108,6 +108,9 @@ RUN --mount=type=cache,id=ccache,target=/root/.ccache --mount=type=cache,id=pkgc
     /usr/local/bin/fetch.sh https://github.com/upx/upx/releases/download/v5.2.1/upx-5.2.1-arm64_linux.tar.xz - \
         | tar -xJf - -C /usr/local/bin --strip-components=1 --wildcards "*/upx"
 
+# Make sure llvm-symbolizer is found by the sanitizers.
+RUN ln -s /usr/bin/llvm*-symbolizer /usr/local/bin/llvm-symbolizer
+
 # Set up git & user
 RUN git config --global --add safe.directory /workspace
 RUN adduser -G users -s bash -u 1000 -D mhx

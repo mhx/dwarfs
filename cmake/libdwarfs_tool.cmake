@@ -35,7 +35,9 @@ add_library(
 )
 
 # TODO: Try enabling folly memcpy also for ARM if we figure out how that works :-)
-if(STATIC_BUILD_DO_NOT_USE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+# Don't hide memcpy() from the sanitizers.
+if(STATIC_BUILD_DO_NOT_USE AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" AND
+   NOT (ENABLE_ASAN OR ENABLE_TSAN OR ENABLE_MSAN OR ENABLE_UBSAN))
   enable_language(ASM)
   target_sources(dwarfs_tool PRIVATE folly-memcpy/folly/memcpy.S)
   set_property(SOURCE folly-memcpy/folly/memcpy.S APPEND PROPERTY COMPILE_OPTIONS "-x" "assembler-with-cpp" "-D__AVX2__")

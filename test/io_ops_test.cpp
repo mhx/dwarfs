@@ -224,8 +224,10 @@ TEST(io_ops, unmap_bad_ptr) {
 }
 
 TEST(io_ops, lock_bad_ptr) {
-#if DWARFS_TEST_RUNNING_ON_ASAN || DWARFS_TEST_RUNNING_ON_TSAN
-  GTEST_SKIP() << "bad pointer test won't fail with ASAN/TSAN";
+#if DWARFS_TEST_RUNNING_ON_ASAN || DWARFS_TEST_RUNNING_ON_TSAN ||              \
+    DWARFS_TEST_RUNNING_ON_MSAN
+  // The sanitizer runtimes turn mlock() into a no-op that always succeeds.
+  GTEST_SKIP() << "bad pointer test won't fail with ASAN/TSAN/MSAN";
 #else
   auto const& ops = get_native_memory_mapping_ops();
   std::error_code ec;

@@ -289,6 +289,10 @@ jobs:
             build_dist: alpine
             build_type: clang-reldbg-stacktrace-noub-ninja-static
 
+          - build_arch: amd64
+            build_dist: alpine
+            build_type: clang-reldbg-msan-ninja
+
           #####################################################################
           #                          aarch64 builds                           #
           #####################################################################

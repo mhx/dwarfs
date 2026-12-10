@@ -50,6 +50,12 @@ else()
     set(DWARFS_BLAKE3_VENDORED TRUE)
     set(DWARFS_BLAKE3_PROVIDER "vendored")
 
+    if(ENABLE_MSAN)
+      # MSan can't see memory written by assembly code, and support for
+      # SIMD intrinsics is incomplete, so use the portable implementation.
+      set(BLAKE3_SIMD_TYPE "none" CACHE STRING "the SIMD acceleration type to use")
+    endif()
+
     block()
       set(BUILD_SHARED_LIBS OFF)          # don't produce a .so you'd never install
       set(BLAKE3_USE_TBB OFF)

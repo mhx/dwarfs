@@ -8,10 +8,11 @@ use warnings;
 use Getopt::Long;
 use IO::File;
 
-my %opt;
+my %opt = (sanitizers => {});
 
 GetOptions(\%opt,
   'targets=s',
+  'sanitizers=s%',
   'with-bloaty',
   'upx=s',
 ) or die "Error in command line arguments\n";
@@ -24,7 +25,25 @@ my @compilers = qw(
     clang-minsize-lto
 );
 
+# Sanitizers that require fully instrumented static libraries, e.g.
+# `--sanitizers x86_64=msan`. Each one gets its own `clang-<sanitizer>`
+# set of static libraries, built on top of the toolchain's sanitizer runtimes.
+my %known_sanitizers = map { $_ => 1 } qw(msan tsan);
+my %sanitizers;
+
+for my $target (sort keys %{$opt{sanitizers}}) {
+    die "Sanitizers requested for unknown target '$target'\n"
+        unless grep { $_ eq $target } @targets;
+    my @list = split /,/, $opt{sanitizers}{$target};
+    for my $san (@list) {
+        die "Unknown sanitizer '$san'\n" unless $known_sanitizers{$san};
+    }
+    $sanitizers{$target} = \@list;
+}
+
 my $WITH_CACHES = "--mount=type=cache,id=ccache,target=/root/.ccache --mount=type=cache,id=pkgcache,target=/root/.pkgcache";
+
+my $SEPARATOR = "###############################################################################\n";
 
 my $INSTALL_BLOATY = '';
 
@@ -78,8 +97,7 @@ RUN $WITH_CACHES \\
 COPY compiler-rt-install.sh /usr/local/bin/compiler-rt-install.sh
 COPY static-libs-versions.sh /usr/local/bin/static-libs-versions.sh
 
-###############################################################################
-
+${SEPARATOR}
 FROM base AS staticlibs_base
 
 COPY static-libs-versions.sh /usr/local/bin/static-libs-versions.sh
@@ -90,35 +108,36 @@ RUN $WITH_CACHES \\
 
 ENDHEADER
 
-my @toolchains;
-my @staticlibs;
-
-for my $target (@targets) {
-    my $toolchain_stage = "toolchain_$target";
-    push @toolchains, $toolchain_stage;
-
-    print <<ENDTARGET;
-###############################################################################
-
-FROM build_base AS $toolchain_stage
+# A stage building on top of `$from` that only needs the LLVM sources,
+# optionally followed by additional (cache-less) commands.
+sub llvm_stage {
+    my ($from, $stage, $command, @extra) = @_;
+    my $copy = '';
+    if (ref $command) {
+        # [ [files to copy], command ]
+        $copy = join '', map { "COPY $_ /usr/local/bin/$_\n" } @{$command->[0]};
+        $copy .= "\n";
+        $command = $command->[1];
+    }
+    my $stage_text = <<ENDSTAGE;
+${SEPARATOR}
+FROM $from AS $stage
 
 COPY --link --from=staticlibs_base /root/pkgs/llvm-project-*.src.tar.xz /root/pkgs/
 
-RUN $WITH_CACHES \\
-    bash /usr/local/bin/toolchain-install.sh 2 $target
+${copy}RUN $WITH_CACHES \\
+    $command
 
-RUN apk del zlib-dev zstd-dev
+ENDSTAGE
+    $stage_text .= "RUN $_\n\n" for @extra;
+    return $stage_text;
+}
 
-ENDTARGET
-
-    for my $compiler (@compilers) {
-        my $staticlibs_stage = "staticlibs_${target}_$compiler";
-        push @staticlibs, $staticlibs_stage;
-
-        print <<ENDCOMPILER;
-###############################################################################
-
-FROM $toolchain_stage AS $staticlibs_stage
+sub staticlibs_stage {
+    my ($from, $stage, $target, $compiler) = @_;
+    return <<ENDSTAGE;
+${SEPARATOR}
+FROM $from AS $stage
 
 COPY --link --from=staticlibs_base /root/pkgs/ /root/pkgs/
 
@@ -129,13 +148,50 @@ COPY static-libs-install.sh /usr/local/bin/static-libs-install.sh
 RUN $WITH_CACHES \\
     bash /usr/local/bin/static-libs-install.sh :all $target $compiler
 
-ENDCOMPILER
+ENDSTAGE
+}
+
+my @toolchains;
+my @staticlibs;
+
+for my $target (@targets) {
+    my $toolchain_stage = "toolchain_$target";
+
+    print llvm_stage('build_base', $toolchain_stage,
+                     "bash /usr/local/bin/toolchain-install.sh 2 $target",
+                     "apk del zlib-dev zstd-dev");
+
+    for my $compiler (@compilers) {
+        my $staticlibs_stage = "staticlibs_${target}_$compiler";
+        push @staticlibs, $staticlibs_stage;
+        print staticlibs_stage($toolchain_stage, $staticlibs_stage, $target, $compiler);
     }
+
+    if (my $sans = $sanitizers{$target}) {
+        # The sanitizer runtimes are only added on top of the toolchain,
+        # so the toolchain itself remains unchanged for all other builds.
+        my $sanitizers_stage = "sanitizers_$target";
+        my $list = join ',', @$sans;
+
+        print llvm_stage($toolchain_stage, $sanitizers_stage,
+                         [['compiler-rt-musl-sanitizers.patch'],
+                          "bash /usr/local/bin/compiler-rt-install.sh $target 2 sanitizers $list"]);
+
+        for my $san (@$sans) {
+            my $compiler = "clang-$san";
+            my $staticlibs_stage = "staticlibs_${target}_$compiler";
+            push @staticlibs, $staticlibs_stage;
+            print staticlibs_stage($sanitizers_stage, $staticlibs_stage, $target, $compiler);
+        }
+
+        $toolchain_stage = $sanitizers_stage;
+    }
+
+    push @toolchains, $toolchain_stage;
 }
 
 print <<ENDFINAL;
-###############################################################################
-
+${SEPARATOR}
 FROM base AS final
 
 ENDFINAL
@@ -159,6 +215,9 @@ ENDUPX
 }
 
 print <<ENDFINAL;
+
+# Make sure llvm-symbolizer is found by the sanitizers.
+RUN ln -s /usr/bin/llvm*-symbolizer /usr/local/bin/llvm-symbolizer
 
 # Set up git & user
 RUN git config --global --add safe.directory /workspace

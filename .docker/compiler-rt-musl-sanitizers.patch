@@ -1,0 +1,98 @@
+Make MemorySanitizer usable with musl.
+
+Several interceptors are only enabled for glibc (or glibc >= some version),
+or only for the BSDs, even though musl provides the same functions with
+compatible semantics. Without them, MSan reports false positives for every
+buffer these functions fill in.
+
+diff --git a/compiler-rt/lib/msan/msan_interceptors.cpp b/compiler-rt/lib/msan/msan_interceptors.cpp
+index ce2eae0..449bfd5 100644
+--- a/compiler-rt/lib/msan/msan_interceptors.cpp
++++ b/compiler-rt/lib/msan/msan_interceptors.cpp
+@@ -779,7 +779,8 @@ INTERCEPTOR(int, putenv, char *string) {
+ }
+ 
+ #define SANITIZER_STAT_LINUX (SANITIZER_LINUX && __GLIBC_PREREQ(2, 33))
+-#if SANITIZER_FREEBSD || SANITIZER_NETBSD || SANITIZER_STAT_LINUX
++#if SANITIZER_FREEBSD || SANITIZER_NETBSD || SANITIZER_STAT_LINUX || \
++    SANITIZER_MUSL
+ INTERCEPTOR(int, fstat, int fd, void *buf) {
+   ENSURE_MSAN_INITED();
+   int res = REAL(fstat)(fd, buf);
+@@ -831,7 +832,8 @@ INTERCEPTOR(int, __fxstat64, int magic, int fd, void *buf) {
+ #  define MSAN_MAYBE_INTERCEPT___FXSTAT64
+ #endif
+ 
+-#if SANITIZER_FREEBSD || SANITIZER_NETBSD || SANITIZER_STAT_LINUX
++#if SANITIZER_FREEBSD || SANITIZER_NETBSD || SANITIZER_STAT_LINUX || \
++    SANITIZER_MUSL
+ INTERCEPTOR(int, fstatat, int fd, char *pathname, void *buf, int flags) {
+   ENSURE_MSAN_INITED();
+   int res = REAL(fstatat)(fd, pathname, buf, flags);
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc b/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc
+index caf5a03..ece7e58 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_common_interceptors.inc
+@@ -4178,7 +4178,7 @@ INTERCEPTOR(char *, strerror, int errnum) {
+ //    static storage.
+ #if ((_POSIX_C_SOURCE >= 200112L || _XOPEN_SOURCE >= 600) && !_GNU_SOURCE) || \
+     SANITIZER_APPLE || SANITIZER_ANDROID || SANITIZER_NETBSD ||                 \
+-    SANITIZER_FREEBSD
++    SANITIZER_FREEBSD || SANITIZER_MUSL
+ // POSIX version. Spec is not clear on whether buf is NULL-terminated.
+ // At least on OSX, buf contents are valid even when the call fails.
+ INTERCEPTOR(int, strerror_r, int errnum, char *buf, SIZE_T buflen) {
+diff --git a/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h b/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
+index 702c960..416f10a 100644
+--- a/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
++++ b/compiler-rt/lib/sanitizer_common/sanitizer_platform_interceptors.h
+@@ -457,9 +457,9 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ 
+ #define SANITIZER_INTERCEPT___LIBC_MUTEX SI_NETBSD
+ #define SANITIZER_INTERCEPT_PTHREAD_SETNAME_NP \
+-  (SI_FREEBSD || SI_NETBSD || SI_GLIBC || SI_SOLARIS)
++  (SI_FREEBSD || SI_NETBSD || SI_GLIBC || SI_SOLARIS || SANITIZER_MUSL)
+ #define SANITIZER_INTERCEPT_PTHREAD_GETNAME_NP \
+-  (SI_FREEBSD || SI_NETBSD || SI_GLIBC || SI_SOLARIS)
++  (SI_FREEBSD || SI_NETBSD || SI_GLIBC || SI_SOLARIS || SANITIZER_MUSL)
+ 
+ #define SANITIZER_INTERCEPT_TLS_GET_ADDR \
+   (SI_FREEBSD || SI_NETBSD || SI_LINUX_NOT_ANDROID)
+@@ -520,7 +520,7 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ #define SANITIZER_INTERCEPT_SEND_SENDTO SI_POSIX
+ #define SANITIZER_INTERCEPT_EVENTFD_READ_WRITE (SI_LINUX || SI_FREEBSD)
+ 
+-#define SI_STAT_LINUX (SI_LINUX && __GLIBC_PREREQ(2, 33))
++#define SI_STAT_LINUX (SI_LINUX && (__GLIBC_PREREQ(2, 33) || SANITIZER_MUSL))
+ #define SANITIZER_INTERCEPT_STAT                                    \
+   (SI_FREEBSD || SI_MAC || SI_ANDROID || SI_NETBSD || SI_SOLARIS || \
+    SI_STAT_LINUX || !SI_NOT_AIX)
+@@ -572,7 +572,7 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ #define SANITIZER_INTERCEPT_GETGROUPLIST \
+   (SI_NETBSD || SI_FREEBSD || SI_LINUX)
+ #define SANITIZER_INTERCEPT_STRLCPY \
+-  (SI_NETBSD || SI_FREEBSD || SI_MAC || SI_ANDROID)
++  (SI_NETBSD || SI_FREEBSD || SI_MAC || SI_ANDROID || SANITIZER_MUSL)
+ 
+ #define SANITIZER_INTERCEPT_NAME_TO_HANDLE_AT SI_LINUX_NOT_ANDROID
+ #define SANITIZER_INTERCEPT_OPEN_BY_HANDLE_AT SI_LINUX_NOT_ANDROID
+@@ -633,13 +633,15 @@ SANITIZER_WEAK_IMPORT void *aligned_alloc(__sanitizer::usize __alignment,
+ #define SANITIZER_INTERCEPT_GETUSERSHELL (SI_POSIX && !SI_ANDROID)
+ #define SANITIZER_INTERCEPT_SL_INIT (SI_FREEBSD || SI_NETBSD)
+ 
+-#define SANITIZER_INTERCEPT_GETRANDOM \
+-  ((SI_LINUX && __GLIBC_PREREQ(2, 25)) || SI_FREEBSD || SI_SOLARIS)
++#define SANITIZER_INTERCEPT_GETRANDOM                                         \
++  ((SI_LINUX && (__GLIBC_PREREQ(2, 25) || SANITIZER_MUSL)) || SI_FREEBSD || \
++   SI_SOLARIS)
+ #define SANITIZER_INTERCEPT___CXA_ATEXIT SI_NETBSD
+ #define SANITIZER_INTERCEPT_ATEXIT SI_NETBSD
+ #define SANITIZER_INTERCEPT_PTHREAD_ATFORK SI_NETBSD
+-#define SANITIZER_INTERCEPT_GETENTROPY \
+-  ((SI_LINUX && __GLIBC_PREREQ(2, 25)) || SI_FREEBSD || SI_SOLARIS)
++#define SANITIZER_INTERCEPT_GETENTROPY                                        \
++  ((SI_LINUX && (__GLIBC_PREREQ(2, 25) || SANITIZER_MUSL)) || SI_FREEBSD || \
++   SI_SOLARIS)
+ #define SANITIZER_INTERCEPT_QSORT \
+   (SI_POSIX && !SI_IOSSIM && !SI_WATCHOS && !SI_TVOS && !SI_ANDROID)
+ #define SANITIZER_INTERCEPT_QSORT_R SI_GLIBC

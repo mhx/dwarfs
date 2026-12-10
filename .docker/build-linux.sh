@@ -95,7 +95,7 @@ if [[ -n "$GITHUB_RUN_ID" ]]; then
     export DWARFS_LOCAL_REPO_PATH="$LOCAL_REPO_PATH"
 
     if [[ "-$BUILD_TYPE-" == *-debug-* ]] && [[ "-$BUILD_TYPE-" != *-coverage-* ]] &&
-       [[ "-$BUILD_TYPE-" != *-[at]san-* ]] && [[ "-$BUILD_TYPE-" != *-ubsan-* ]]; then
+       [[ "-$BUILD_TYPE-" != *-[atm]san-* ]] && [[ "-$BUILD_TYPE-" != *-ubsan-* ]]; then
       export DWARFS_SKIP_SLOW_TESTS=1
     fi
 
@@ -223,6 +223,25 @@ case "-$BUILD_TYPE-" in
     exit 1
 esac
 
+# Sanitizers that need *everything* to be instrumented, including the C++
+# standard library, use dedicated variants of the musl toolchain.
+TOOLCHAIN_SANITIZER=
+case "-$BUILD_TYPE-" in
+  *-msan-*)
+    if [[ "$BUILD_DIST" != "alpine" ]]; then
+      echo "MSan builds are only supported with the Alpine toolchain" >&2
+      exit 1
+    fi
+    TOOLCHAIN_SANITIZER=msan
+    ;;
+esac
+
+# Static builds and toolchain sanitizer builds both use the musl toolchain.
+USE_MUSL_TOOLCHAIN=
+if [[ "-$BUILD_TYPE-" == *-static-* ]] || [[ -n "$TOOLCHAIN_SANITIZER" ]]; then
+  USE_MUSL_TOOLCHAIN=1
+fi
+
 unset CFLAGS
 unset CXXFLAGS
 unset LDFLAGS
@@ -330,6 +349,9 @@ case "-$BUILD_TYPE-" in
   *-tsan-*)
     CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_TSAN=1"
     ;;
+  *-msan-*)
+    CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_MSAN=1"
+    ;;
   *-ubsan-*)
     CMAKE_ARGS="${CMAKE_ARGS} -DENABLE_UBSAN=1"
     ;;
@@ -339,7 +361,7 @@ case "-$BUILD_TYPE-" in
 esac
 
 case "-$BUILD_TYPE-" in
-  *-asan-*|*-tsan-*|*-ubsan-*|*-coverage-*)
+  *-asan-*|*-tsan-*|*-msan-*|*-ubsan-*|*-coverage-*)
     CMAKE_ARGS="${CMAKE_ARGS} -DWITH_UNIVERSAL_BINARY=1 -DWITH_FUSE_EXTRACT_BINARY=1 -DWITH_LEGACY_FUSE=1"
     ;;
 esac
@@ -372,7 +394,7 @@ if [[ "-$BUILD_TYPE-" == *-source-* ]]; then
   CMAKE_ARGS="${CMAKE_ARGS} -DDWARFS_OPTIMIZE=0"
 fi
 
-if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
+if [[ -n "$USE_MUSL_TOOLCHAIN" ]]; then
   CMAKE_ARGS="${CMAKE_ARGS} -DWITH_LEGACY_FUSE=1 -DFORCE_BUNDLED_BLAKE3=1"
 fi
 
@@ -435,10 +457,13 @@ if [[ "-$BUILD_TYPE-" == *-shared-* ]]; then
   CMAKE_ARGS="${CMAKE_ARGS} -DBUILD_SHARED_LIBS=1 -DCMAKE_POSITION_INDEPENDENT_CODE=1"
 fi
 
-if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
+if [[ -n "$USE_MUSL_TOOLCHAIN" ]]; then
   if [[ "$COMPILER" != clang* ]]; then
-    echo "Static builds require Clang" >&2
+    echo "Static/Sanitizer builds require Clang" >&2
     exit 1
+  fi
+  if [[ -n "$TOOLCHAIN_SANITIZER" ]]; then
+    export COMPILER="${COMPILER}-${TOOLCHAIN_SANITIZER}"
   fi
   # Keep using the existing -O2 musl toolchain.
   _TOOLCHAIN="/opt/cross/O2"
@@ -459,7 +484,15 @@ if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
   fi
 
   _staticprefix="/opt/static-libs/$COMPILER/$_TARGET"
-  if [[ "$BUILD_TYPE" == *-minimal-* ]] || [[ "$BUILD_TYPE" == *-small-* ]]; then
+  if [[ ! -f "$_staticprefix/clang.cfg" ]]; then
+    echo "No static libraries for $COMPILER/$_TARGET" >&2
+    exit 1
+  fi
+  if [[ -n "$TOOLCHAIN_SANITIZER" ]]; then
+    # The sanitizer runtime provides the allocator.
+    _jemallocprefix=
+    CMAKE_ARGS="${CMAKE_ARGS} -DUSE_JEMALLOC=0"
+  elif [[ "$BUILD_TYPE" == *-minimal-* ]] || [[ "$BUILD_TYPE" == *-small-* ]]; then
     _jemallocprefix="/opt/static-libs/$COMPILER-jemalloc-minimal/$_TARGET"
     CMAKE_ARGS="${CMAKE_ARGS} -DJEMALLOC_HAS_STATS=OFF -DOPTIMIZE_FOR_SIZE=ON"
   else
@@ -476,7 +509,10 @@ if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
   export CC="$CC --no-default-config --config=$_staticprefix/clang.cfg"
   export CXX="$CXX --no-default-config --config=$_staticprefix/clang++.cfg"
 
-  export LDFLAGS="${LDFLAGS} -L$_sslprefix/lib -static"
+  export LDFLAGS="${LDFLAGS} -L$_sslprefix/lib"
+  if [[ -z "$TOOLCHAIN_SANITIZER" ]]; then
+    export LDFLAGS="${LDFLAGS} -static"
+  fi
   export CFLAGS="${CFLAGS} -g -isystem $_staticprefix/include"
   export CXXFLAGS="${CXXFLAGS} -g -isystem $_staticprefix/include"
 
@@ -506,7 +542,12 @@ if [[ "-$BUILD_TYPE-" == *-static-* ]]; then
     _have_binary_tarball=true
   fi
 
-  CMAKE_ARGS="${CMAKE_ARGS} -DCMAKE_SYSROOT=$_SYSROOT -DCMAKE_FIND_ROOT_PATH=$_staticprefix;$_sslprefix;$_jemallocprefix -DCMAKE_PREFIX_PATH=$_staticprefix;$_sslprefix;$_jemallocprefix -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY -DSTATIC_BUILD_DO_NOT_USE=1"
+  _prefixes="$_staticprefix;$_sslprefix"
+  if [[ -n "$_jemallocprefix" ]]; then
+    _prefixes="$_prefixes;$_jemallocprefix"
+  fi
+
+  CMAKE_ARGS="${CMAKE_ARGS} -DCMAKE_SYSROOT=$_SYSROOT -DCMAKE_FIND_ROOT_PATH=$_prefixes -DCMAKE_PREFIX_PATH=$_prefixes -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY -DSTATIC_BUILD_DO_NOT_USE=1"
 
   if [[ -n "$CROSS_ARCH" ]]; then
     CMAKE_ARGS="${CMAKE_ARGS} -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=$_MARCH -DCMAKE_CROSSCOMPILING_EMULATOR=/usr/bin/qemu-$_MARCH"
@@ -690,7 +731,7 @@ elif [[ "-$BUILD_TYPE-" == *-source-* ]]; then
   log "end:copy-artifacts"
 fi
 
-if [[ "-$BUILD_TYPE-" != *-[at]san-* ]] && \
+if [[ "-$BUILD_TYPE-" != *-[atm]san-* ]] && \
    [[ "-$BUILD_TYPE-" != *-ubsan-* ]] && \
    [[ "-$BUILD_TYPE-" != *-source-* ]] && \
    [[ "-$BUILD_TYPE-" != *-static-* ]]; then
