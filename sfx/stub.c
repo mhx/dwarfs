@@ -59,6 +59,50 @@
 
 #include "nanoprintf.h"
 
+#ifndef DWARFS_SFX_STUB_USE_LZ4
+/*
+ * Minimal one-shot decoder for exactly one zstd frame without a dictionary.
+ *
+ * ZSTD_decompress() supports multiple frames, skippable frames, dictionaries
+ * and allocates its context using malloc(). None of this is needed here.
+ * Since we include zstddeclib.c above, we can drive its internal (static)
+ * functions directly, which lets the compiler/linker drop all of the stuff
+ * we don't need, including the allocator.
+ *
+ * The actual block/entropy decoding code is the same, so speed is unchanged.
+ */
+static ZSTD_DCtx zstd_dctx;
+
+static size_t zstd_decompress_single_frame(void* dst, size_t dst_size,
+                                           void const* src, size_t src_size) {
+  ZSTD_DCtx* const dctx = &zstd_dctx;
+  void const* ip = src;
+  size_t remaining = src_size;
+  size_t rv;
+
+  ZSTD_initDCtx_internal(dctx, ZSTD_defaultCMem);
+
+  // we've already verified the checksum in read_trailer()
+  dctx->forceIgnoreChecksum = ZSTD_d_ignoreChecksum;
+
+  rv = ZSTD_decompressBegin(dctx);
+
+  if (ZSTD_isError(rv)) {
+    return rv;
+  }
+
+  ZSTD_checkContinuity(dctx, dst, dst_size);
+
+  rv = ZSTD_decompressFrame(dctx, dst, dst_size, &ip, &remaining);
+
+  if (!ZSTD_isError(rv) && remaining != 0) {
+    rv = ERROR(srcSize_wrong); // trailing data after the frame
+  }
+
+  return rv;
+}
+#endif
+
 #define TRAILER_SIZE 32
 static uint8_t const trailer_magic[8] = {'S', 'Q', 'U', 'E',
                                          'E', 'Z', 'E', '!'};
@@ -280,10 +324,11 @@ static int decompress_wrapped(void const* src, size_t src_size, void* dst,
     return -1;
   }
 #else
-  size_t rv = ZSTD_decompress(dst, dst_size, src, src_size);
+  size_t rv = zstd_decompress_single_frame(dst, dst_size, src, src_size);
 
   if (ZSTD_isError(rv)) {
-    fmterr("wrapped: zstd error: %s\n", ZSTD_getErrorName(rv));
+    // error strings are stripped, so print the code
+    fmterr("wrapped: zstd error %d\n", (int)ZSTD_getErrorCode(rv));
     return -1;
   }
 
@@ -298,9 +343,22 @@ static int decompress_wrapped(void const* src, size_t src_size, void* dst,
   return 0;
 }
 
+static uint64_t xxh64_hash(void const* addr, size_t size) {
+#ifdef DWARFS_SFX_STUB_USE_LZ4
+  return XXH64(addr, size, 0);
+#else
+  // Use the streaming API that the zstd decoder already links in for frame
+  // checksums instead of pulling in XXH64(). Saves 272 bytes. :-)
+  XXH64_state_t st;
+  XXH64_reset(&st, 0);
+  XXH64_update(&st, addr, size);
+  return XXH64_digest(&st);
+#endif
+}
+
 static int
 xxh64_verify(void const* addr, uint64_t expect_hash, uint64_t expect_size) {
-  uint64_t got = XXH64(addr, expect_size, 0);
+  uint64_t got = xxh64_hash(addr, expect_size);
 
   if (got != expect_hash) {
     fmterr("wrapped: XXH64 mismatch (got 0x%016" PRIx64

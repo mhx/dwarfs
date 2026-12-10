@@ -17380,6 +17380,8 @@ typedef struct {
 /* extra buffer, compensates when dst is not large enough to store litBuffer */
 #define ZSTD_LITBUFFEREXTRASIZE  BOUNDED(ZSTD_LBMIN, ZSTD_DECODER_INTERNAL_BUFFER, ZSTD_LBMAX)
 
+#define ZSTD_LITBUFFER_CAN_SPLIT (ZSTD_LITBUFFEREXTRASIZE < ZSTD_BLOCKSIZE_MAX)
+
 typedef enum {
     ZSTD_not_in_dst = 0,  /* Stored entirely within litExtraBuffer */
     ZSTD_in_dst = 1,           /* Stored entirely within dst (in memory after current output write) */
@@ -20511,7 +20513,7 @@ static void ZSTD_allocateLiteralsBuffer(ZSTD_DCtx* dctx, void* const dst, const 
         dctx->litBuffer = (BYTE*)dst + blockSizeMax + WILDCOPY_OVERLENGTH;
         dctx->litBufferEnd = dctx->litBuffer + litSize;
         dctx->litBufferLocation = ZSTD_in_dst;
-    } else if (litSize <= ZSTD_LITBUFFEREXTRASIZE) {
+    } else if (!ZSTD_LITBUFFER_CAN_SPLIT || litSize <= ZSTD_LITBUFFEREXTRASIZE) {
         /* Literals fit entirely within the extra buffer, put them there to avoid
          * having to split the literals.
          */
@@ -20548,7 +20550,7 @@ static void ZSTD_allocateLiteralsBuffer(ZSTD_DCtx* dctx, void* const dst, const 
  */
 static void ZSTD_zeroLiteralsBufferPadding(ZSTD_DCtx* dctx, size_t litSize)
 {
-    if (dctx->litBufferLocation == ZSTD_split) {
+    if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split)) {
         BYTE* const litBufferEnd = dctx->litBuffer + litSize - ZSTD_LITBUFFEREXTRASIZE;
         assert(litBufferEnd == dctx->litBufferEnd);
         ZSTD_memset(litBufferEnd, 0, WILDCOPY_OVERLENGTH);
@@ -20667,7 +20669,7 @@ static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                             sizeof(dctx->workspace), flags);
                     }
                 }
-                if (dctx->litBufferLocation == ZSTD_split)
+                if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split))
                 {
                     assert(litSize > ZSTD_LITBUFFEREXTRASIZE);
                     ZSTD_memcpy(dctx->litExtraBuffer, dctx->litBufferEnd - ZSTD_LITBUFFEREXTRASIZE, ZSTD_LITBUFFEREXTRASIZE);
@@ -20714,7 +20716,7 @@ static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                 ZSTD_allocateLiteralsBuffer(dctx, dst, dstCapacity, litSize, streaming, expectedWriteSize, 1);
                 if (lhSize+litSize+WILDCOPY_OVERLENGTH > srcSize) {  /* risk reading beyond src buffer with wildcopy */
                     RETURN_ERROR_IF(litSize+lhSize > srcSize, corruption_detected, "");
-                    if (dctx->litBufferLocation == ZSTD_split)
+                    if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split))
                     {
                         ZSTD_memcpy(dctx->litBuffer, istart + lhSize, litSize - ZSTD_LITBUFFEREXTRASIZE);
                         ZSTD_memcpy(dctx->litExtraBuffer, istart + lhSize + litSize - ZSTD_LITBUFFEREXTRASIZE, ZSTD_LITBUFFEREXTRASIZE);
@@ -20761,7 +20763,7 @@ static size_t ZSTD_decodeLiteralsBlock(ZSTD_DCtx* dctx,
                 RETURN_ERROR_IF(litSize > blockSizeMax, corruption_detected, "");
                 RETURN_ERROR_IF(expectedWriteSize < litSize, dstSize_tooSmall, "");
                 ZSTD_allocateLiteralsBuffer(dctx, dst, dstCapacity, litSize, streaming, expectedWriteSize, 1);
-                if (dctx->litBufferLocation == ZSTD_split)
+                if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split))
                 {
                     ZSTD_memset(dctx->litBuffer, istart[lhSize], litSize - ZSTD_LITBUFFEREXTRASIZE);
                     ZSTD_memset(dctx->litExtraBuffer, istart[lhSize], ZSTD_LITBUFFEREXTRASIZE);
@@ -22121,7 +22123,7 @@ ZSTD_decompressSequences_bodySplitLitBuffer( ZSTD_DCtx* dctx,
     }
 
     /* last literal segment */
-    if (dctx->litBufferLocation == ZSTD_split) {
+    if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split)) {
         /* split hasn't been reached yet, first get dst then copy litExtraBuffer */
         size_t const lastLLSize = (size_t)(litBufferEnd - litPtr);
         DEBUGLOG(6, "copy last literals from segment : %u", (U32)lastLLSize);
@@ -22316,7 +22318,7 @@ ZSTD_decompressSequencesLong_body(
         for (; seqNb < nbSeq; seqNb++) {
             seq_t sequence = ZSTD_decodeSequence(&seqState, isLongOffset, seqNb == nbSeq-1);
 
-            if (dctx->litBufferLocation == ZSTD_split && litPtr + sequences[(seqNb - ADVANCED_SEQS) & STORED_SEQS_MASK].litLength > dctx->litBufferEnd) {
+            if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split) && litPtr + sequences[(seqNb - ADVANCED_SEQS) & STORED_SEQS_MASK].litLength > dctx->litBufferEnd) {
                 /* lit buffer is reaching split point, empty out the first buffer and transition to litExtraBuffer */
                 const size_t leftoverLit = (size_t)(dctx->litBufferEnd - litPtr);
                 assert(dctx->litBufferEnd >= litPtr);
@@ -22343,7 +22345,7 @@ ZSTD_decompressSequencesLong_body(
             else
             {
                 /* lit buffer is either wholly contained in first or second split, or not split at all*/
-                size_t const oneSeqSize = dctx->litBufferLocation == ZSTD_split ?
+                size_t const oneSeqSize = (ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split) ?
                     ZSTD_execSequenceSplitLitBuffer(op, oend, litPtr + sequences[(seqNb - ADVANCED_SEQS) & STORED_SEQS_MASK].litLength - WILDCOPY_OVERLENGTH, sequences[(seqNb - ADVANCED_SEQS) & STORED_SEQS_MASK], &litPtr, litBufferEnd, prefixStart, dictStart, dictEnd) :
                     ZSTD_execSequence(op, oend, sequences[(seqNb - ADVANCED_SEQS) & STORED_SEQS_MASK], &litPtr, litBufferEnd, prefixStart, dictStart, dictEnd);
 #if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && defined(FUZZING_ASSERT_VALID_SEQUENCE)
@@ -22363,7 +22365,7 @@ ZSTD_decompressSequencesLong_body(
         seqNb -= seqAdvance;
         for ( ; seqNb<nbSeq ; seqNb++) {
             seq_t *sequence = &(sequences[seqNb&STORED_SEQS_MASK]);
-            if (dctx->litBufferLocation == ZSTD_split && litPtr + sequence->litLength > dctx->litBufferEnd) {
+            if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split) && litPtr + sequence->litLength > dctx->litBufferEnd) {
                 const size_t leftoverLit = (size_t)(dctx->litBufferEnd - litPtr);
                 assert(dctx->litBufferEnd >= litPtr);
                 if (leftoverLit) {
@@ -22386,7 +22388,7 @@ ZSTD_decompressSequencesLong_body(
             }
             else
             {
-                size_t const oneSeqSize = dctx->litBufferLocation == ZSTD_split ?
+                size_t const oneSeqSize = (ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split) ?
                     ZSTD_execSequenceSplitLitBuffer(op, oend, litPtr + sequence->litLength - WILDCOPY_OVERLENGTH, *sequence, &litPtr, litBufferEnd, prefixStart, dictStart, dictEnd) :
                     ZSTD_execSequence(op, oend, *sequence, &litPtr, litBufferEnd, prefixStart, dictStart, dictEnd);
 #if defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION) && defined(FUZZING_ASSERT_VALID_SEQUENCE)
@@ -22403,7 +22405,7 @@ ZSTD_decompressSequencesLong_body(
     }
 
     /* last literal segment */
-    if (dctx->litBufferLocation == ZSTD_split) { /* first deplete literal buffer in dst, then copy litExtraBuffer */
+    if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split)) { /* first deplete literal buffer in dst, then copy litExtraBuffer */
         size_t const lastLLSize = (size_t)(litBufferEnd - litPtr);
         assert(litBufferEnd >= litPtr);
         RETURN_ERROR_IF(lastLLSize > (size_t)(oend - op), dstSize_tooSmall, "");
@@ -22708,7 +22710,7 @@ ZSTD_decompressBlock_internal(ZSTD_DCtx* dctx,
 
 #ifndef ZSTD_FORCE_DECOMPRESS_SEQUENCES_LONG
         /* else */
-        if (dctx->litBufferLocation == ZSTD_split)
+        if ((ZSTD_LITBUFFER_CAN_SPLIT && dctx->litBufferLocation == ZSTD_split))
             return ZSTD_decompressSequencesSplitLitBuffer(dctx, dst, dstCapacity, ip, srcSize, nbSeq, isLongOffset);
         else
             return ZSTD_decompressSequences(dctx, dst, dstCapacity, ip, srcSize, nbSeq, isLongOffset);
