@@ -151,7 +151,6 @@ class basic_packed_int_vector {
 
  private:
   using storage_type = detail::packed_vector_heap_storage<underlying_type>;
-  using init_mode = typename storage_type::initialization;
   using layout_type =
       detail::packed_vector_layout<policy_type, value_type, underlying_type>;
   using width_ops = detail::basic_width_ops<field_descriptor>;
@@ -937,12 +936,11 @@ class basic_packed_int_vector {
   [[nodiscard]] auto
   initialize_heap_layout(layout_type& layout, widths_type const& widths,
                          size_type logical_size, size_type capacity_blocks,
-                         init_mode init, bool force_allocation = false)
-      -> underlying_type* {
+                         bool force_allocation = false) -> underlying_type* {
     assert(layout_type::can_store_heap(widths, logical_size, capacity_blocks));
 
-    auto* data = storage_type::allocate(logical_size, capacity_blocks, init,
-                                        force_allocation);
+    auto* data =
+        storage_type::allocate(logical_size, capacity_blocks, force_allocation);
     layout.set_heap_state(data, widths);
     return data;
   }
@@ -984,8 +982,7 @@ class basic_packed_int_vector {
                            : exact_capacity_blocks(src_size, src_widths);
 
       auto* data = initialize_heap_layout(new_layout, src_widths, src_size,
-                                          capacity_blocks, init_mode::no_init,
-                                          copy_heap_blocks);
+                                          capacity_blocks, copy_heap_blocks);
 
       if (copy_heap_blocks) {
         auto const blocks = other.used_blocks();
@@ -1149,7 +1146,7 @@ class basic_packed_int_vector {
     auto const blocks = exact_capacity_blocks(sz, widths);
     assert(layout_type::can_store_heap(widths, sz, blocks));
 
-    auto* data = storage_type::allocate(sz, blocks, init_mode::zero_init);
+    auto* data = storage_type::allocate(sz, blocks);
     layout_.set_heap_state(data, widths);
   }
 
@@ -1226,8 +1223,6 @@ class basic_packed_int_vector {
     auto const old_total_bits = width_ops::total_bits_for(old_widths);
     auto const new_total_bits = width_ops::total_bits_for(new_widths);
 
-    auto const must_materialize_zero_prefix =
-        copy_size > 0 && old_total_bits == 0 && new_total_bits > 0;
     auto const must_copy_elements =
         copy_size > 0 && old_total_bits > 0 && new_total_bits > 0;
 
@@ -1249,10 +1244,8 @@ class basic_packed_int_vector {
       assert(layout_type::can_store_heap(new_widths, logical_size,
                                          capacity_blocks));
 
-      auto const init = must_materialize_zero_prefix ? init_mode::zero_init
-                                                     : init_mode::no_init;
       auto* new_data = storage_type::allocate(logical_size, capacity_blocks,
-                                              init, reserved_size > 0);
+                                              reserved_size > 0);
 
       new_layout.set_heap_state(new_data, new_widths);
     }

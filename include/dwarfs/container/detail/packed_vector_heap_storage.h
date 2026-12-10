@@ -45,11 +45,6 @@ template <typename T>
 struct packed_vector_heap_storage {
   static_assert(std::is_trivially_copyable_v<T>);
 
-  enum class initialization {
-    no_init,
-    zero_init,
-  };
-
   using size_type = std::size_t;
 
  private:
@@ -106,9 +101,8 @@ struct packed_vector_heap_storage {
   }
 
  public:
-  [[nodiscard]] static auto
-  allocate(size_type size, size_type capacity_blocks, initialization init,
-           bool force_allocation = false) -> T* {
+  [[nodiscard]] static auto allocate(size_type size, size_type capacity_blocks,
+                                     bool force_allocation = false) -> T* {
     if (!force_allocation && size == 0 && capacity_blocks == 0) {
       return nullptr;
     }
@@ -134,11 +128,7 @@ struct packed_vector_heap_storage {
     // NOLINTEND(bugprone-casting-through-void)
 
     if (capacity_blocks > 0) {
-      if (init == initialization::zero_init) {
-        std::uninitialized_value_construct_n(payload, capacity_blocks);
-      } else {
-        std::uninitialized_default_construct_n(payload, capacity_blocks);
-      }
+      std::uninitialized_value_construct_n(payload, capacity_blocks);
     }
 
     return payload;
