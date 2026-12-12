@@ -1417,6 +1417,11 @@ TEST(read_file_view, invalid_ranges_and_short_read) {
           });
   view.copy_to(std::span<char>{data}, 0, ec);
   EXPECT_EQ(std::errc::io_error, ec);
+
+  EXPECT_CALL(mock_ops, pread(handle, _, data.size(), 0, _))
+      .WillOnce(testing::Return(size_t{1}));
+  auto segments = view.segments({0, 8}, data.size());
+  EXPECT_THROW(segments.begin(), std::system_error);
 }
 
 TEST(read_file_view, treat_as_data_size_error) {

@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -830,16 +831,20 @@ void filesystem_writer_<LoggerPolicy>::writer_thread() {
 
     auto& fsb = holder->value();
 
-    // TODO: this may throw
-    fsb.wait_until_compressed();
+    try {
+      fsb.wait_until_compressed();
 
-    LOG_DEBUG << get_friendly_section_name(fsb.type()) << " ["
-              << fsb.section_num() << "] compressed from "
-              << size_with_unit(fsb.uncompressed_size()) << " to "
-              << size_with_unit(fsb.size()) << " [" << fsb.description()
-              << "] in " << time_with_unit(fsb.compression_time());
+      LOG_DEBUG << get_friendly_section_name(fsb.type()) << " ["
+                << fsb.section_num() << "] compressed from "
+                << size_with_unit(fsb.uncompressed_size()) << " to "
+                << size_with_unit(fsb.size()) << " [" << fsb.description()
+                << "] in " << time_with_unit(fsb.compression_time());
 
-    write(fsb);
+      write(fsb);
+    } catch (...) {
+      DWARFS_PANIC(fmt::format("error in filesystem writer thread: {}",
+                               exception_str(std::current_exception())));
+    }
 
     {
       std::optional<block_holder_type> tmp;

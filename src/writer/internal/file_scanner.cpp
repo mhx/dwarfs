@@ -877,7 +877,15 @@ void file_scanner_<LoggerPolicy>::hash_file(file_handle p,
         progress::current_operation::scanning,
         [&] { return p.path_as_string(); }, prog_.hash.is_large_file(size));
   }
-  p.scan(mm, prog_, opts_.hash_files);
+  try {
+    p.scan(mm, prog_, opts_.hash_files);
+  } catch (...) {
+    LOG_ERROR << "failed to read file " << p.path_as_string() << ": "
+              << exception_str(std::current_exception())
+              << ", creating empty file";
+    ++prog_.errors;
+    p.set_invalid();
+  }
 }
 
 template <typename LoggerPolicy>
