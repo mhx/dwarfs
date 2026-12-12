@@ -1,6 +1,6 @@
 # Change Log
 
-## Version 0.16.0 - 2026-12-xx
+## Version 0.16.0 - 2026-12-12
 
 - (fix) `mkdwarfs` now refuses to overwrite its own input filesystem image.
   Fixes GitHub issue #388.
