@@ -95,6 +95,8 @@ class inode_manager {
 
   bool has_invalid_inodes() const { return impl_->has_invalid_inodes(); }
 
+  size_t num_scan_errors() const { return impl_->num_scan_errors(); }
+
   void
   try_scan_invalid(dwarfs::internal::worker_group& wg, os_access const& os) {
     impl_->try_scan_invalid(wg, os);
@@ -123,6 +125,7 @@ class inode_manager {
     virtual void scan(os_access const& os, inode_handle ino, file_handle p,
                       dwarfs::internal::worker_group* wg) const = 0;
     virtual bool has_invalid_inodes() const = 0;
+    virtual size_t num_scan_errors() const = 0;
     virtual void try_scan_invalid(dwarfs::internal::worker_group& wg,
                                   os_access const& os) = 0;
     virtual void dump(std::ostream& os) const = 0;

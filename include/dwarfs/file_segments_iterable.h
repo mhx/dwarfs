@@ -94,7 +94,7 @@ class file_segments_iterable {
 
   static_assert(std::input_iterator<iterator>);
 
-  iterator begin() const noexcept {
+  iterator begin() const {
     return iterator{fv_, range_, max_bytes_, overlap_bytes_};
   }
 

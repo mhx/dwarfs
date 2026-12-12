@@ -1700,7 +1700,14 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
   LOG_INFO << "waiting for background scanners...";
 
+  auto check_scan_errors = [&im] {
+    if (auto const errors = im.num_scan_errors()) {
+      DWARFS_THROWF(runtime_error, "inode scan errors: {}", errors);
+    }
+  };
+
   wait_for_scanning_jobs.reset();
+  check_scan_errors();
 
   prog.clear_current();
   prog.set_status_function(
@@ -1753,8 +1760,11 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
   // the file vectors are populated
   if (im.has_invalid_inodes()) {
     LOG_INFO << "trying to recover any invalid inodes...";
-    scope_exit wait_guard{[this] { wg_.wait(); }};
-    im.try_scan_invalid(wg_, os_);
+    {
+      scope_exit wait_guard{[this] { wg_.wait(); }};
+      im.try_scan_invalid(wg_, os_);
+    }
+    check_scan_errors();
   }
 
   tree->drop_file_digests();

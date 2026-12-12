@@ -22,6 +22,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <concepts>
 #include <cstdint>
@@ -154,6 +155,8 @@ class inode_manager_ final : public inode_manager::impl {
 
   bool has_invalid_inodes() const override;
 
+  size_t num_scan_errors() const override { return num_scan_errors_.load(); }
+
   void try_scan_invalid(worker_group& wg, os_access const& os) override;
 
   void dump(std::ostream& os) const override;
@@ -184,6 +187,19 @@ class inode_manager_ final : public inode_manager::impl {
            });
   }
 
+  void
+  scan_inode(inode_handle ino, file_view const& mm, const_file_handle p) const {
+    try {
+      ino.scan(mm, p, opts_, prog_);
+      update_prog(ino, p);
+    } catch (...) {
+      // A failed scan may have populated fragments, so we can't retry it.
+      LOG_ERROR << "failed to scan file " << p.path_as_string() << ": "
+                << exception_str(std::current_exception());
+      ++num_scan_errors_;
+    }
+  }
+
   void update_prog(const_inode_handle ino, const_file_handle p) const {
     if (p.size() > 0 && !p.is_invalid()) {
       prog_.fragments_found += ino.fragments_view().size();
@@ -210,6 +226,7 @@ class inode_manager_ final : public inode_manager::impl {
   bool const inodes_need_scanning_;
   bool const list_mode_;
   std::atomic<size_t> mutable num_invalid_inodes_{0};
+  std::atomic<size_t> mutable num_scan_errors_{0};
 };
 
 template <typename LoggerPolicy>
@@ -250,8 +267,7 @@ void inode_manager_<LoggerPolicy>::scan(
         }
       }
 
-      ino.scan(mm, p, opts_, prog_);
-      update_prog(ino, p);
+      scan_inode(ino, mm, p);
     };
 
     if (wg) {
@@ -292,8 +308,7 @@ void inode_manager_<LoggerPolicy>::try_scan_invalid(worker_group& wg,
 
           // TODO: p = p is a workaround for older Clang versions
           wg.add_job([this, p = p, ino, mm = std::move(mm)] mutable {
-            ino.scan(mm, p, opts_, prog_);
-            update_prog(ino, p);
+            scan_inode(ino, mm, p);
           });
 
           continue;
