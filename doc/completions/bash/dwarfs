@@ -50,8 +50,8 @@ _dwarfs_completion()
         preload_category readahead seq_detector tidy_interval tidy_max_age
         tidy_strategy uid workers )
     local OPTION_ARG__onoarg=( allow_other allow_root auto_unmount cache_files
-        cache_image cache_sparse case_insensitive clone_fd debug enable_nlink
-        io_uring no_cache_files no_cache_image no_cache_sparse preload_all readonly )
+        cache_sparse case_insensitive clone_fd debug io_uring no_cache_files
+        no_cache_sparse preload_all readonly )
 
     # values for the -o suboptions that have a fixed set of arguments
     local OPTION_ARG__block_allocator=( malloc mmap )

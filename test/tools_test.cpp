@@ -3278,35 +3278,6 @@ TEST_P(fuse_driver_test, dwarfs_image_size) {
   }
 }
 
-TEST(tools_test, dwarfs_obsolete_options) {
-  tool_helper fuse3{tool_type::fuse3};
-
-  GTEST_REQUIRES_HELPER(fuse3);
-
-  dwarfs::temporary_directory td("dwarfs");
-
-  static constexpr std::array obsolete_opts{
-      "enable_nlink",
-      "cache_image",
-      "no_cache_image",
-  };
-
-  for (auto const& opt : obsolete_opts) {
-    driver_runner runner(fuse3.path(), fuse3.tool_arg(),
-                         test_dir / "data.dwarfs", td.path(),
-                         std::string{"-o"} + opt);
-
-    EXPECT_TRUE(runner.wait_until_ready(td.path() / "format.sh"))
-        << runner.cmdline();
-
-    EXPECT_TRUE(runner.unmount()) << runner.cmdline();
-
-    EXPECT_THAT(runner.err(),
-                ::testing::HasSubstr("`" + std::string{opt} +
-                                     "` is obsolete and has no effect"));
-  }
-}
-
 TEST_P(fuse_driver_test, dwarfs_command_line_errors) {
 #ifdef _WIN32
   GTEST_SKIP() << "https://github.com/winfsp/winfsp/issues/516";
