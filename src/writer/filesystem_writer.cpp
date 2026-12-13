@@ -25,6 +25,7 @@
 #include <atomic>
 #include <bit>
 #include <cassert>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -34,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -742,6 +744,7 @@ class filesystem_writer_ final : public filesystem_writer_detail {
   std::shared_ptr<compression_progress> ensure_progress_context_nolock();
   void write(fsblock const& fsb);
   void write(char const* data, size_t size);
+  [[noreturn]] static void throw_stream_error(char const* what, int err);
   template <typename T>
   void write(T const& obj);
   void write(std::span<uint8_t const> range);
@@ -873,8 +876,14 @@ size_t filesystem_writer_<LoggerPolicy>::mem_used() const {
 
 template <typename LoggerPolicy>
 void filesystem_writer_<LoggerPolicy>::write(char const* data, size_t size) {
-  // TODO: error handling :-)
+  errno = 0;
   os_.write(data, size);
+  // Catch write errors early.
+  if (!os_) [[unlikely]] {
+    // TODO: This will currently cause a panic in the writer thread.
+    //       https://github.com/mhx/dwarfs/issues/399
+    throw_stream_error("failed to write filesystem image", errno);
+  }
   image_size_ += size;
   prog_.compressed_size += size;
 }
@@ -1384,6 +1393,21 @@ void filesystem_writer_<LoggerPolicy>::flush() {
   if (!options_.no_section_index) {
     write_section_index();
   }
+
+  errno = 0;
+  os_.flush();
+  if (!os_) {
+    throw_stream_error("failed to flush filesystem image", errno);
+  }
+}
+
+template <typename LoggerPolicy>
+void filesystem_writer_<LoggerPolicy>::throw_stream_error(char const* what,
+                                                          int err) {
+  throw std::system_error(err != 0
+                              ? std::error_code(err, std::generic_category())
+                              : std::make_error_code(std::io_errc::stream),
+                          what);
 }
 
 template <typename LoggerPolicy>

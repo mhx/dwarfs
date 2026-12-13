@@ -22,6 +22,7 @@
  */
 
 #include <sstream>
+#include <system_error>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -64,23 +65,54 @@ TEST(filesystem_writer, panics_on_block_error) {
 }
 
 TEST(filesystem_writer, panics_on_stream_error) {
-  auto write = [] {
-    test::test_logger lgr;
-    auto os = test::os_access_mock::create_test_instance();
-    writer::writer_progress prog;
-    thread_pool pool(lgr, *os, "worker", 1);
-    struct failing_buffer : std::streambuf {
-    } buf;
-    std::ostream out(&buf);
-    out.exceptions(std::ios::badbit);
-    writer::filesystem_writer fsw(out, lgr, pool, prog);
-    fsw.add_default_compressor(block_compressor("null"));
-    auto& writer = fsw.get_internal();
-    writer.write_history(malloc_byte_buffer::create(1).share());
-    writer.flush();
-  };
+  for (bool const enable_exceptions : {true, false}) {
+    auto write = [enable_exceptions] {
+      test::test_logger lgr;
+      auto os = test::os_access_mock::create_test_instance();
+      writer::writer_progress prog;
+      thread_pool pool(lgr, *os, "worker", 1);
+      struct failing_buffer : std::streambuf {
+      } buf;
+      std::ostream out(&buf);
+      if (enable_exceptions) {
+        out.exceptions(std::ios::badbit);
+      }
+      writer::filesystem_writer fsw(out, lgr, pool, prog);
+      fsw.add_default_compressor(block_compressor("null"));
+      auto& writer = fsw.get_internal();
+      writer.write_history(malloc_byte_buffer::create(1).share());
+      writer.flush();
+    };
 
-  EXPECT_DEATH(write(), "error in filesystem writer thread:");
+    if (enable_exceptions) {
+      EXPECT_DEATH(write(), "error in filesystem writer thread:");
+    } else {
+      EXPECT_DEATH(write(), "error in filesystem writer thread: .*failed to "
+                            "write filesystem image");
+    }
+  }
+}
+
+TEST(filesystem_writer, flush_reports_failed_flush) {
+  test::test_logger lgr;
+  auto os = test::os_access_mock::create_test_instance();
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *os, "worker", 1);
+  // Accepts all writes, but fails when flushed, like buffered stdout on a
+  // full disk.
+  struct failing_sync_buffer : std::stringbuf {
+    int sync() override { return -1; }
+  } buf;
+  std::ostream out(&buf);
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+  fsw.add_default_compressor(block_compressor("null"));
+  auto& writer = fsw.get_internal();
+  writer.write_history(malloc_byte_buffer::create(1).share());
+
+  EXPECT_THAT([&] { writer.flush(); },
+              testing::ThrowsMessage<std::system_error>(
+                  testing::HasSubstr("failed to flush filesystem image")));
+  EXPECT_FALSE(buf.str().empty());
 }
 
 TEST(filesystem_writer, compression_metadata_requirements) {
