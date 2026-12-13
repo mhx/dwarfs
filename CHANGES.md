@@ -1,6 +1,6 @@
 # Change Log
 
-## Version 0.16.0 - 2026-12-12
+## Version 0.16.0 - 2026-12-xx
 
 - (fix) `mkdwarfs` now refuses to overwrite its own input filesystem image.
   Fixes GitHub issue #388.
@@ -28,6 +28,10 @@
 - (fix) Avoid quadratic copying with explicit fragment ordering. Thanks to
   @vobloeb for reporting this issue and providing a fix. Fixes GitHub issue
   #397.
+
+- (fix) Report writer failures to the caller instead of aborting. Thanks to
+  @vobloeb for reporting this issue and providing an initial fix. Fixes GitHub
+  issue #399.
 
 - (feature) `mkdwarfs` can now accept multiple source paths on the command
   line. Sources can contribute directory contents or named entries, and their
