@@ -21,8 +21,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <chrono>
+#include <latch>
 #include <sstream>
+#include <string_view>
 #include <system_error>
+#include <thread>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -43,54 +47,110 @@ using namespace dwarfs;
 
 namespace fs = std::filesystem;
 
-TEST(filesystem_writer, panics_on_block_error) {
-  auto write = [] {
+namespace {
+
+shared_byte_buffer history_data() {
+  return malloc_byte_buffer::create(std::string_view{"x"}).share();
+}
+
+} // namespace
+
+TEST(filesystem_writer, flush_reports_block_error) {
+  test::test_logger lgr;
+  auto os = test::os_access_mock::create_test_instance();
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *os, "worker", 1);
+  std::ostringstream out;
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+  fsw.add_default_compressor(block_compressor("null"));
+  auto& writer = fsw.get_internal();
+
+  // Hold back the first block until both blocks are queued. Otherwise, the
+  // writer may already have failed, and queueing the second block would throw.
+  // With a single worker, the second block can't be processed before that.
+  std::latch both_queued{1};
+
+  writer.rewrite_block(
+      [&both_queued]()
+          -> std::pair<shared_byte_buffer, std::optional<std::string>> {
+        both_queued.wait();
+        throw std::runtime_error("first");
+      },
+      1, std::nullopt);
+
+  writer.rewrite_block(
+      []() -> std::pair<shared_byte_buffer, std::optional<std::string>> {
+        throw std::runtime_error("second");
+      },
+      1, std::nullopt);
+
+  both_queued.count_down();
+
+  EXPECT_THAT([&] { writer.flush(); },
+              testing::ThrowsMessage<std::runtime_error>(testing::Eq("first")));
+  EXPECT_TRUE(writer.failed());
+  EXPECT_TRUE(out.str().empty());
+}
+
+TEST(filesystem_writer, flush_reports_stream_error) {
+  for (bool const enable_exceptions : {true, false}) {
     test::test_logger lgr;
     auto os = test::os_access_mock::create_test_instance();
     writer::writer_progress prog;
     thread_pool pool(lgr, *os, "worker", 1);
-    std::ostringstream out;
+    struct failing_buffer : std::streambuf {
+    } buf;
+    std::ostream out(&buf);
+    if (enable_exceptions) {
+      out.exceptions(std::ios::badbit);
+    }
     writer::filesystem_writer fsw(out, lgr, pool, prog);
     fsw.add_default_compressor(block_compressor("null"));
     auto& writer = fsw.get_internal();
-    writer.rewrite_block(
-        []() -> std::pair<shared_byte_buffer, std::optional<std::string>> {
-          throw std::runtime_error("block failed");
-        },
-        1, std::nullopt);
-    writer.flush();
-  };
-
-  EXPECT_DEATH(write(), "error in filesystem writer thread: .*block failed");
-}
-
-TEST(filesystem_writer, panics_on_stream_error) {
-  for (bool const enable_exceptions : {true, false}) {
-    auto write = [enable_exceptions] {
-      test::test_logger lgr;
-      auto os = test::os_access_mock::create_test_instance();
-      writer::writer_progress prog;
-      thread_pool pool(lgr, *os, "worker", 1);
-      struct failing_buffer : std::streambuf {
-      } buf;
-      std::ostream out(&buf);
-      if (enable_exceptions) {
-        out.exceptions(std::ios::badbit);
-      }
-      writer::filesystem_writer fsw(out, lgr, pool, prog);
-      fsw.add_default_compressor(block_compressor("null"));
-      auto& writer = fsw.get_internal();
-      writer.write_history(malloc_byte_buffer::create(1).share());
-      writer.flush();
-    };
+    writer.write_history(history_data());
 
     if (enable_exceptions) {
-      EXPECT_DEATH(write(), "error in filesystem writer thread:");
+      EXPECT_THROW(writer.flush(), std::ios_base::failure);
     } else {
-      EXPECT_DEATH(write(), "error in filesystem writer thread: .*failed to "
-                            "write filesystem image");
+      EXPECT_THAT([&] { writer.flush(); },
+                  testing::ThrowsMessage<std::system_error>(
+                      testing::HasSubstr("failed to write filesystem image")));
     }
   }
+}
+
+TEST(filesystem_writer, rejects_work_after_failure) {
+  test::test_logger lgr;
+  auto os = test::os_access_mock::create_test_instance();
+  writer::writer_progress prog;
+  thread_pool pool(lgr, *os, "worker", 1);
+  std::ostringstream out;
+  writer::filesystem_writer fsw(out, lgr, pool, prog);
+  fsw.add_default_compressor(block_compressor("null"));
+  auto& writer = fsw.get_internal();
+
+  writer.rewrite_block(
+      []() -> std::pair<shared_byte_buffer, std::optional<std::string>> {
+        throw std::runtime_error("block failed");
+      },
+      1, std::nullopt);
+
+  auto const deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
+  while (!writer.failed() && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+
+  ASSERT_TRUE(writer.failed());
+
+  EXPECT_THAT(
+      [&] { writer.write_history(history_data()); },
+      testing::ThrowsMessage<std::runtime_error>(testing::Eq("block failed")));
+  EXPECT_THAT(
+      [&] { writer.flush(); },
+      testing::ThrowsMessage<std::runtime_error>(testing::Eq("block failed")));
+  EXPECT_TRUE(out.str().empty());
 }
 
 TEST(filesystem_writer, flush_reports_failed_flush) {
@@ -107,7 +167,7 @@ TEST(filesystem_writer, flush_reports_failed_flush) {
   writer::filesystem_writer fsw(out, lgr, pool, prog);
   fsw.add_default_compressor(block_compressor("null"));
   auto& writer = fsw.get_internal();
-  writer.write_history(malloc_byte_buffer::create(1).share());
+  writer.write_history(history_data());
 
   EXPECT_THAT([&] { writer.flush(); },
               testing::ThrowsMessage<std::system_error>(

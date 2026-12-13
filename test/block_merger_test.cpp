@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <exception>
 #include <mutex>
 #include <numeric>
 #include <queue>
@@ -530,4 +531,61 @@ TEST(block_merger, random_sized_partial) {
 
   EXPECT_EQ(max_runs * num_repetitions, passes);
   EXPECT_THAT(fails, testing::IsEmpty());
+}
+
+TEST(block_merger, abort_wakes_blocked_add) {
+  // add() only asks for the worst case block size of other sources while
+  // holding the merger's lock, right before it waits for space. abort() needs
+  // the same lock, so once we've been asked, abort() can only run after add()
+  // has started waiting.
+  struct signalling_policy {
+    std::atomic<bool>* asked;
+
+    static size_t block_size(int) { return 1; }
+
+    size_t worst_case_source_block_size(size_t) const {
+      asked->store(true);
+      asked->notify_all();
+      return 1;
+    }
+  };
+
+  using merger_type =
+      internal::multi_queue_block_merger<size_t, int, signalling_policy>;
+
+  std::atomic<bool> asked{false};
+  std::vector<merger_type::block_holder_type> merged;
+
+  // One active slot, room for a single block that we never release.
+  merger_type merger(
+      1, 1, {0, 1},
+      [&](merger_type::block_holder_type holder) {
+        merged.emplace_back(std::move(holder));
+      },
+      signalling_policy{&asked});
+
+  merger.add(0, 42);
+  ASSERT_EQ(1, merged.size());
+  ASSERT_FALSE(asked);
+
+  std::exception_ptr error;
+  std::thread producer([&] {
+    try {
+      // Source 1 isn't active and the queue is full, so this blocks.
+      merger.add(1, 43);
+    } catch (...) {
+      error = std::current_exception();
+    }
+  });
+
+  asked.wait(false);
+  merger.abort();
+  producer.join();
+
+  EXPECT_THAT([&] { std::rethrow_exception(error); },
+              testing::ThrowsMessage<std::runtime_error>(
+                  testing::Eq("block merger aborted")));
+  EXPECT_THROW(merger.add(1, 44), std::runtime_error);
+  EXPECT_NO_THROW(merger.finish(0));
+  EXPECT_EQ(1, merged.size());
 }

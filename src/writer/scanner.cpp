@@ -1930,9 +1930,11 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
                   << size_with_unit(segmenter_factory_.estimate_memory_usage(
                          category, cc));
 
-      wg_blockify.add_job([this, catmgr, blockmgr, category, cat_size, meta, cc,
-                           &prog, &fsw, &im, &wg_ordering, &similarity_latch,
-                           &wg_fileprep] {
+      auto blockify = [this, catmgr, blockmgr, category, cat_size, meta, cc,
+                       &prog, &fsw, &im, &wg_ordering, &similarity_latch,
+                       &wg_fileprep] {
+        fsw.throw_if_failed();
+
         auto span = im.ordered_span(category, wg_ordering);
 
         similarity_latch.count_down();
@@ -1961,6 +1963,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
 
         // NOLINTNEXTLINE(modernize-use-structured-binding)
         for (auto&& prep : prepared_files) {
+          fsw.throw_if_failed();
+
           // workaround for AppleClang 15
           auto& ino = prep.first;
           auto& mm = prep.second;
@@ -2004,6 +2008,18 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
         fsw.finish_category(category);
 
         tv << category_prefix(catmgr, category) << "segmenting finished";
+      };
+
+      wg_blockify.add_job([blockify = std::move(blockify), &fsw] {
+        try {
+          blockify();
+        } catch (...) {
+          // If the filesystem writer has failed, stop this job. The error is
+          // rethrown below once all jobs are done. Anything else is fatal.
+          if (!fsw.failed()) {
+            throw;
+          }
+        }
       });
     }
 
@@ -2013,6 +2029,8 @@ void scanner_<LoggerPolicy>::scan(filesystem_writer& fs_writer,
     // trigger the ordering jobs.
     wg_blockify.wait();
     wg_ordering.wait();
+
+    fsw.throw_if_failed();
 
     LOG_INFO << "total ordering CPU time: "
              << time_with_unit(wg_ordering.try_get_cpu_time().value_or(0ns));

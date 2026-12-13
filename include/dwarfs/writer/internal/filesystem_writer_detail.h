@@ -108,6 +108,18 @@ class filesystem_writer_detail {
                                         file_segment segment) = 0;
   virtual void flush() = 0;
   virtual size_t size() const = 0;
+
+  // A failure to compress or write a block is fatal. Once that has happened,
+  // all calls that would queue more work, as well as flush(), throw the error.
+  // Producers can use the following calls to fail early.
+  virtual bool failed() const noexcept = 0;
+  virtual void throw_if_failed() const = 0;
+
+  // Stop all background jobs, discard any queued work, and join the writer
+  // thread. For use when unwinding after an error, when callers own data that
+  // is referenced by queued jobs. Must not be called while other threads may
+  // still be queueing work.
+  virtual void abort() noexcept = 0;
 };
 
 } // namespace writer::internal

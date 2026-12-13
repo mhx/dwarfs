@@ -35,6 +35,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -185,6 +186,9 @@ class fsblock {
   }
 
   void wait_until_compressed() { impl_->wait_until_compressed(); }
+  void set_cancel_flag(std::atomic<bool> const* flag) {
+    impl_->set_cancel_flag(flag);
+  }
   section_type type() const { return impl_->type(); }
   compression_type compression() const { return impl_->compression(); }
   std::string description() const { return impl_->description(); }
@@ -216,6 +220,8 @@ class fsblock {
 
     void wait_until_compressed() { header_ = future_.get(); }
 
+    void set_cancel_flag(std::atomic<bool> const* flag) { cancel_ = flag; }
+
     section_header_v2 const& header() const { return header_.value(); }
 
     virtual section_type type() const = 0;
@@ -233,8 +239,20 @@ class fsblock {
     // NOLINTNEXTLINE(cppcoreguidelines-non-private-member-variables-in-classes)
     std::future<section_header_v2> future_;
 
+    // If the writer has failed, there's no point in compressing more data.
+    // Jobs that are already running can't currently be interrupted, though.
+    bool cancelled() const {
+      return cancel_ && cancel_->load(std::memory_order_relaxed);
+    }
+
+    static std::exception_ptr cancelled_error() {
+      return std::make_exception_ptr(
+          std::runtime_error("block compression cancelled"));
+    }
+
    private:
     std::optional<section_header_v2> header_;
+    std::atomic<bool> const* cancel_{nullptr};
   };
 
   static section_header_v2
@@ -288,6 +306,11 @@ class raw_fsblock : public fsblock::impl {
     future_ = header_promise_.get_future();
 
     wg.add_job([this, meta = std::move(meta)] mutable {
+      if (cancelled()) {
+        header_promise_.set_exception(cancelled_error());
+        return;
+      }
+
       try {
         shared_byte_buffer tmp;
         auto const start = boost::chrono::thread_clock::now();
@@ -557,6 +580,11 @@ class rewritten_fsblock : public fsblock::impl {
 
  private:
   void compress_job(std::promise<section_header_v2> prom) {
+    if (cancelled()) {
+      prom.set_exception(cancelled_error());
+      return;
+    }
+
     try {
       auto [block, meta] = data_();
 
@@ -719,6 +747,11 @@ class filesystem_writer_ final : public filesystem_writer_detail {
                                 file_segment segment) override;
   void flush() override;
   size_t size() const override { return image_size_; }
+  bool failed() const noexcept override {
+    return failed_.load(std::memory_order_acquire);
+  }
+  void throw_if_failed() const override;
+  void abort() noexcept override;
 
  private:
   using block_merger_type = multi_queue_block_merger<fragment_category, fsblock,
@@ -744,7 +777,8 @@ class filesystem_writer_ final : public filesystem_writer_detail {
   std::shared_ptr<compression_progress> ensure_progress_context_nolock();
   void write(fsblock const& fsb);
   void write(char const* data, size_t size);
-  [[noreturn]] static void throw_stream_error(char const* what, int err);
+  [[noreturn]] void throw_stream_error(char const* what, int err);
+  void fail(std::exception_ptr error) noexcept;
   template <typename T>
   void write(T const& obj);
   void write(std::span<uint8_t const> range);
@@ -770,6 +804,8 @@ class filesystem_writer_ final : public filesystem_writer_detail {
   std::condition_variable work_available_;
   std::condition_variable space_available_;
   bool stop_requested_{false};
+  std::exception_ptr error_;
+  std::atomic<bool> failed_{false};
   std::thread writer_thread_;
   uint32_t section_number_{0};
   uint32_t block_number_{0};
@@ -806,9 +842,12 @@ filesystem_writer_<LoggerPolicy>::~filesystem_writer_() noexcept {
   try {
     flush();
   } catch (...) {
-    DWARFS_PANIC(
-        fmt::format("exception thrown in filesystem_writer destructor: {}",
-                    exception_str(std::current_exception())));
+    // Last resort if noone else has caught the exception before.
+    if (!failed()) {
+      DWARFS_PANIC(
+          fmt::format("exception thrown in filesystem_writer destructor: {}",
+                      exception_str(std::current_exception())));
+    }
   }
 }
 
@@ -825,7 +864,7 @@ void filesystem_writer_<LoggerPolicy>::writer_thread() {
       work_available_.wait(
           lock, [this] { return stop_requested_ || !queue_.empty(); });
 
-      if (queue_.empty()) {
+      if (queue_.empty() || failed()) {
         break;
       }
 
@@ -845,8 +884,10 @@ void filesystem_writer_<LoggerPolicy>::writer_thread() {
 
       write(fsb);
     } catch (...) {
-      DWARFS_PANIC(fmt::format("error in filesystem writer thread: {}",
-                               exception_str(std::current_exception())));
+      // Stop right away. Queued blocks are dropped once all background jobs
+      // are done (see flush()).
+      fail(std::current_exception());
+      break;
     }
 
     {
@@ -880,8 +921,6 @@ void filesystem_writer_<LoggerPolicy>::write(char const* data, size_t size) {
   os_.write(data, size);
   // Catch write errors early.
   if (!os_) [[unlikely]] {
-    // TODO: This will currently cause a panic in the writer thread.
-    //       https://github.com/mhx/dwarfs/issues/399
     throw_stream_error("failed to write filesystem image", errno);
   }
   image_size_ += size;
@@ -942,6 +981,8 @@ void filesystem_writer_<LoggerPolicy>::write_block_impl(
     std::optional<std::string> meta, physical_block_cb_type physical_block_cb) {
   DWARFS_CHECK(merger_, "filesystem_writer not configured");
 
+  throw_if_failed();
+
   std::shared_ptr<compression_progress> pctx;
 
   if (prog_.tracks_contexts()) {
@@ -958,8 +999,10 @@ void filesystem_writer_<LoggerPolicy>::write_block_impl(
                                           std::move(data), pctx,
                                           std::move(physical_block_cb));
 
+  fsb.set_cancel_flag(&failed_);
   fsb.compress(wg_, std::move(meta));
 
+  // Throws if the writer fails while we're waiting for the merger.
   merger_->add(cat, std::move(fsb));
 }
 
@@ -1000,6 +1043,8 @@ void filesystem_writer_<LoggerPolicy>::finish_category(fragment_category cat) {
 template <typename LoggerPolicy>
 void filesystem_writer_<LoggerPolicy>::write_section_impl(
     section_type type, shared_byte_buffer data) {
+  throw_if_failed();
+
   auto& bc = get_compressor(type, std::nullopt);
 
   uint32_t number;
@@ -1015,6 +1060,7 @@ void filesystem_writer_<LoggerPolicy>::write_section_impl(
 
     number = section_number_;
     fsb.set_section_num(section_number_++);
+    fsb.set_cancel_flag(&failed_);
     fsb.compress(wg_);
     fsb.template as<raw_fsblock>().build_header(wg_);
 
@@ -1076,7 +1122,8 @@ void filesystem_writer_<LoggerPolicy>::rewrite_section_delayed_data(
         lock,
         [this, this_section_mem = compressed_size +
                                   bc.estimate_memory_usage(uncompressed_size)] {
-          if (queue_.empty()) {
+          // The writer thread no longer drains the queue after an error.
+          if (queue_.empty() || error_) {
             return true;
           }
 
@@ -1094,6 +1141,10 @@ void filesystem_writer_<LoggerPolicy>::rewrite_section_delayed_data(
           return false;
         });
 
+    if (error_) {
+      std::rethrow_exception(error_);
+    }
+
     assert(!stop_requested_);
 
     auto fsb = fsblock::create<rewritten_fsblock>(
@@ -1101,6 +1152,7 @@ void filesystem_writer_<LoggerPolicy>::rewrite_section_delayed_data(
         pctx, mx_, space_available_);
 
     fsb.set_section_num(section_number_++);
+    fsb.set_cancel_flag(&failed_);
     fsb.compress(wg_);
 
     queue_.emplace_back(std::move(fsb));
@@ -1164,6 +1216,8 @@ void filesystem_writer_<LoggerPolicy>::rewrite_block(
 template <typename LoggerPolicy>
 void filesystem_writer_<LoggerPolicy>::write_compressed_section(
     fs_section const& sec, file_segment segment) {
+  throw_if_failed();
+
   {
     std::lock_guard lock(mx_);
 
@@ -1388,6 +1442,13 @@ void filesystem_writer_<LoggerPolicy>::flush() {
 
   writer_thread_.join();
 
+  if (failed()) {
+    // Ensure any unwritten blocks are dropped by the workers before throwing.
+    LOG_INFO << "waiting for compression workers to shut down after failure";
+    wg_.wait();
+    throw_if_failed();
+  }
+
   pad_to_alignment();
 
   if (!options_.no_section_index) {
@@ -1404,10 +1465,64 @@ void filesystem_writer_<LoggerPolicy>::flush() {
 template <typename LoggerPolicy>
 void filesystem_writer_<LoggerPolicy>::throw_stream_error(char const* what,
                                                           int err) {
-  throw std::system_error(err != 0
-                              ? std::error_code(err, std::generic_category())
-                              : std::make_error_code(std::io_errc::stream),
-                          what);
+  auto error = std::make_exception_ptr(
+      std::system_error(err != 0 ? std::error_code(err, std::generic_category())
+                                 : std::make_error_code(std::io_errc::stream),
+                        what));
+  // A broken output stream is always fatal.
+  fail(error);
+  std::rethrow_exception(error);
+}
+
+template <typename LoggerPolicy>
+void filesystem_writer_<LoggerPolicy>::fail(std::exception_ptr error) noexcept {
+  {
+    std::lock_guard lock(mx_);
+
+    if (error_) {
+      return;
+    }
+
+    error_ = std::move(error);
+    failed_.store(true, std::memory_order_release);
+  }
+
+  // Wake up all producers waiting for the writer.
+  space_available_.notify_all();
+  work_available_.notify_one();
+
+  if (merger_) {
+    merger_->abort();
+  }
+}
+
+template <typename LoggerPolicy>
+void filesystem_writer_<LoggerPolicy>::throw_if_failed() const {
+  if (failed()) {
+    std::lock_guard lock(mx_);
+    std::rethrow_exception(error_);
+  }
+}
+
+template <typename LoggerPolicy>
+void filesystem_writer_<LoggerPolicy>::abort() noexcept {
+  try {
+    {
+      std::lock_guard lock(mx_);
+      stop_requested_ = true;
+    }
+
+    work_available_.notify_one();
+
+    if (writer_thread_.joinable()) {
+      writer_thread_.join();
+    }
+
+    wg_.wait();
+  } catch (...) {
+    DWARFS_PANIC(fmt::format("exception thrown in filesystem_writer::abort: {}",
+                             exception_str(std::current_exception())));
+  }
 }
 
 template <typename LoggerPolicy>

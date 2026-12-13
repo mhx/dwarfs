@@ -90,6 +90,10 @@ class multi_queue_block_merger_impl : public block_merger_base,
     std::unique_lock lock{mx_};
 
     cv_.wait(lock, [this, &src, &block_size] {
+      if (aborted_) {
+        return true;
+      }
+
       auto queueable = this->queueable_size();
 
       // if this is the active slot, we can accept the block if there is
@@ -102,6 +106,13 @@ class multi_queue_block_merger_impl : public block_merger_base,
       // a worst case sized block
       return block_size + max_worst_case_source_block_size() <= queueable;
     });
+
+    if (aborted_) {
+      // The caller may still be processing the block in the background,
+      // so we keep it alive until the merger is destroyed.
+      aborted_blocks_.emplace_back(std::move(blk));
+      throw std::runtime_error{"block merger aborted"};
+    }
 
     if (!is_valid_source(src)) {
       throw std::runtime_error{"invalid source"};
@@ -122,6 +133,10 @@ class multi_queue_block_merger_impl : public block_merger_base,
   void finish(source_type src) override {
     std::unique_lock lock{mx_};
 
+    if (aborted_) {
+      return;
+    }
+
     block_queues_[src].emplace_back(std::nullopt);
 
     if constexpr (debug) {
@@ -131,6 +146,15 @@ class multi_queue_block_merger_impl : public block_merger_base,
     while (try_merge_block()) {
     }
 
+    cv_.notify_all();
+  }
+
+  // Stop merging blocks. Wakes up all blocked add() calls, which will threw,
+  // as will all further add() calls. Blocks that have not been merged yet are
+  // kept until the merger is destroyed.
+  void abort() {
+    std::unique_lock lock{mx_};
+    aborted_ = true;
     cv_.notify_all();
   }
 
@@ -316,6 +340,8 @@ class multi_queue_block_merger_impl : public block_merger_base,
   std::deque<source_type> source_queue_;
   std::vector<std::optional<source_type>> active_slots_;
   on_block_merged_callback_type on_block_merged_callback_;
+  bool aborted_{false};
+  std::vector<block_type> aborted_blocks_;
 };
 
 } // namespace dwarfs::writer::internal::detail

@@ -32,6 +32,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <system_error>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -1519,6 +1520,106 @@ TEST(file_scanner, reports_background_scan_errors) {
              e.output.contains("scan failed");
     })) << path;
   }
+}
+
+TEST(scanner, stops_on_filesystem_writer_error) {
+  // Puts every other file in a second category, so that there are multiple
+  // producers.
+  struct parity_categorizer final : writer::random_access_categorizer {
+    std::span<std::string_view const> categories() const override {
+      static constexpr std::array<std::string_view, 1> names{"odd"};
+      return names;
+    }
+
+    writer::inode_fragments
+    categorize(writer::file_path_info const& path, file_view const& mm,
+               writer::category_mapper const& mapper) const override {
+      writer::inode_fragments frags;
+      if (path.full_path().filename().string().back() % 2 != 0) {
+        frags.emplace_back(writer::fragment_category(mapper("odd")), mm.size());
+      }
+      return frags;
+    }
+
+    bool subcategory_less(writer::fragment_category,
+                          writer::fragment_category) const override {
+      return false;
+    }
+  };
+
+  // Accepts the first few blocks, then fails like a full disk.
+  struct failing_buffer final : std::streambuf {
+    std::streamsize xsputn(char const*, std::streamsize n) override {
+      if (written + n > 16384) {
+        return 0;
+      }
+      written += n;
+      return n;
+    }
+
+    std::streamsize written{0};
+  };
+
+  static constexpr int kNumFiles{64};
+  static constexpr unsigned kBlockSizeBits{12};
+
+  test::test_logger lgr;
+  auto input = std::make_shared<test::os_access_mock>();
+  input->add_dir("/");
+  std::mt19937_64 rng{42};
+  for (int i = 0; i < kNumFiles; ++i) {
+    input->add_file(fmt::format("/file{}", i),
+                    test::create_random_string(64 * 1024, rng));
+  }
+
+  thread_pool pool(lgr, *input, "worker", 4);
+  writer::writer_progress prog;
+
+  writer::segmenter::config const seg_cfg;
+  writer::segmenter_factory::config sf_cfg;
+  sf_cfg.block_size_bits = kBlockSizeBits;
+  sf_cfg.blockhash_window_size.set_default(seg_cfg.blockhash_window_size);
+  sf_cfg.window_increment_shift.set_default(seg_cfg.window_increment_shift);
+  sf_cfg.max_active_blocks.set_default(seg_cfg.max_active_blocks);
+  sf_cfg.bloom_filter_size.set_default(seg_cfg.bloom_filter_size);
+  writer::segmenter_factory sf(lgr, prog, sf_cfg);
+
+  writer::scanner_options options;
+  options.inode.categorizer_mgr =
+      std::make_shared<writer::categorizer_manager>(lgr, "/");
+  options.inode.categorizer_mgr->add(std::make_shared<parity_categorizer>());
+  writer::scanner s(lgr, pool, sf, *input, options);
+
+  failing_buffer buf;
+  std::ostream out(&buf);
+  // Keep the queue small, so producers are blocked waiting for the writer.
+  writer::filesystem_writer_options fsw_opts;
+  fsw_opts.worst_case_block_size = size_t{1} << kBlockSizeBits;
+  fsw_opts.max_queue_size = 2 * fsw_opts.worst_case_block_size;
+  writer::filesystem_writer fsw(out, lgr, pool, prog, fsw_opts);
+  fsw.add_default_compressor(block_compressor("null"));
+
+  writer::scan_request request;
+  request.sources.push_back({.path = "/"});
+
+  std::exception_ptr error;
+  try {
+    s.scan(fsw, request, prog);
+  } catch (...) {
+    error = std::current_exception();
+  }
+
+  ASSERT_TRUE(error);
+  EXPECT_THAT([&] { std::rethrow_exception(error); },
+              testing::ThrowsMessage<std::system_error>(
+                  testing::HasSubstr("failed to write filesystem image")));
+
+  // Nothing else should have gone wrong.
+  EXPECT_FALSE(std::ranges::any_of(
+      lgr.get_log(), [](auto const& e) { return e.level <= logger::ERROR; }));
+
+  // Producers should stop shortly after the failure.
+  EXPECT_LT(prog.get_internal().fragments_written.load(), kNumFiles);
 }
 
 TEST(file_scanner, categorizer_scans_before_inode_finalization) {

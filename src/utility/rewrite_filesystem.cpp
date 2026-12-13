@@ -21,6 +21,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <exception>
 #include <vector>
 
 #include <dwarfs/error_fmt.h>
@@ -28,6 +29,7 @@
 #include <dwarfs/logger.h>
 #include <dwarfs/malloc_byte_buffer.h>
 #include <dwarfs/reader/filesystem_v2.h>
+#include <dwarfs/scope_exit.h>
 #include <dwarfs/util.h>
 #include <dwarfs/utility/rewrite_options.h>
 #include <dwarfs/writer/category_resolver.h>
@@ -282,6 +284,15 @@ void rewrite_filesystem(
   auto parser = fs.get_parser();
 
   auto& writer = fs_writer.get_internal();
+
+  // Queued jobs may refer to local data (e.g. `mapped_blocks`), so we must
+  // wait for them if we leave early, e.g. because the writer has failed.
+  scope_exit abort_writer_on_error{
+      [&writer, uncaught = std::uncaught_exceptions()] {
+        if (std::uncaught_exceptions() > uncaught) {
+          writer.abort();
+        }
+      }};
 
   if (opts.recompress_block && (!opts.no_check || opts.change_block_size)) {
     parser->rewind();

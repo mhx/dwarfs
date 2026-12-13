@@ -125,6 +125,11 @@ class multi_queue_block_merger : public block_merger<SourceT, BlockT> {
     state_->impl->finish(std::move(src));
   }
 
+  void abort() {
+    assert(state_);
+    state_->impl->abort();
+  }
+
  private:
   using impl_type =
       detail::multi_queue_block_merger_impl<SourceT, BlockT, BlockPolicy>;
