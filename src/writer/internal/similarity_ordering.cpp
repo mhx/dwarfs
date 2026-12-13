@@ -324,40 +324,37 @@ class active_positions {
   std::vector<block> blocks_;
 };
 
-// Immutable projection-sorted ranks. For the inverse mapping, keep only the
-// low bits of the position relative to its projection-prefix bucket.
-// The offset may be omitted entirely. Search at the corresponding stride,
-// using binary search for large/skewed buckets.
+// Immutable projection-sorted ranks. For the inverse mapping, keep the sort
+// key of the first entry of each small block of positions. Lookups can then
+// binary search over the block keys.
 class sorted_projection {
  public:
+  // Trades 12 bytes of block key per block for a shorter scan per lookup.
+  static constexpr unsigned block_bits = 6;
+  static constexpr size_t block_size = size_t{1} << block_bits;
+
+  template <typename HashAt>
   sorted_projection(std::vector<uint64_t> const& keys,
                     projection const& project, unsigned rank_bits,
-                    unsigned prefix_bits, unsigned offset_bits)
+                    unsigned prefix_bits, HashAt const& hash_at)
       : selected_{project.selected_bits()}
       , prefix_bits_{prefix_bits}
       , ranks_(rank_bits, keys.size())
-      , stride_{size_t{1} << offset_bits}
-      , local_(offset_bits, offset_bits ? keys.size() : 0)
       , directory_((size_t{1} << prefix_bits) + 1)
+      , block_keys_((keys.size() + block_size - 1) / block_size)
+      , block_ranks_(block_keys_.size())
       , active_{keys.size()} {
     auto const rank_mask = (uint64_t{1} << rank_bits) - 1;
     size_t pos = 0;
 
     for (size_t b = 0; b + 1 < directory_.size(); ++b) {
-      auto const start = pos;
-
-      directory_[b] = static_cast<rank_type>(start);
+      directory_[b] = static_cast<rank_type>(pos);
 
       while (pos < keys.size() &&
              (prefix_bits == 0 ? 0 : keys[pos] >> (64 - prefix_bits)) == b) {
         auto const rank = static_cast<rank_type>(keys[pos] & rank_mask);
 
         ranks_.set(pos, rank);
-
-        if (!local_.empty()) {
-          local_.set(rank, static_cast<uint8_t>((pos - start) & (stride_ - 1)));
-        }
-
         ++pos;
       }
     }
@@ -365,11 +362,21 @@ class sorted_projection {
     directory_.back() = static_cast<rank_type>(pos);
 
     assert(pos == keys.size());
+
+    // The sort keys only keep the leading key bits, so we need to project
+    // the first entry of each block again.
+    for (size_t i = 0; i < block_keys_.size(); ++i) {
+      auto const rank = ranks_.get(i * block_size);
+      block_keys_[i] = project(hash_at(rank));
+      block_ranks_[i] = rank;
+    }
   }
 
   size_t capacity_in_bytes() const {
-    return ranks_.capacity_in_bytes() + local_.capacity_in_bytes() +
+    return ranks_.capacity_in_bytes() +
            directory_.capacity() * sizeof(rank_type) +
+           block_keys_.capacity() * sizeof(uint64_t) +
+           block_ranks_.capacity() * sizeof(rank_type) +
            active_.capacity_in_bytes();
   }
 
@@ -391,70 +398,53 @@ class sorted_projection {
   rank_type position(rank_type rank, HashAt const& hash_at) const {
     auto const& hash = hash_at(rank);
     auto const bucket = project_bits(hash, prefix_bits_);
-    auto const first =
-        size_t{directory_[bucket]} + (local_.empty() ? 0 : local_.get(rank));
-    auto const last = size_t{directory_[bucket + 1]};
 
-    assert(first < last);
+    assert(directory_[bucket] < directory_[bucket + 1]);
 
-    if (ranks_.get(first) == rank) {
-      return static_cast<rank_type>(first);
-    }
-
-    auto const count = (last - first - 1) / stride_ + 1;
-
-    if (count <= 8) {
-      for (size_t i = 1; i < count; ++i) {
-        auto const pos = first + stride_ * i;
-        if (ranks_.get(pos) == rank) {
-          return static_cast<rank_type>(pos);
-        }
-      }
-    }
-
-    size_t lo = 1, hi = count;
+    // Find the last block in the bucket's range whose first entry does not
+    // sort after the rank. The first block always qualifies and never needs
+    // to be compared.
+    auto lo = size_t{directory_[bucket]} / block_size;
+    auto hi = (size_t{directory_[bucket + 1]} - 1) / block_size;
 
     while (lo < hi) {
-      auto const mid = lo + (hi - lo) / 2;
-      auto const other = ranks_.get(first + stride_ * mid);
+      auto const mid = lo + (hi - lo + 1) / 2;
 
-      if (other == rank) {
-        return static_cast<rank_type>(first + stride_ * mid);
-      }
-
-      if (projected_less(hash_at(other), other, hash, rank)) {
-        lo = mid + 1;
+      if (block_not_after(mid, hash, rank)) {
+        lo = mid;
       } else {
-        hi = mid;
+        hi = mid - 1;
       }
     }
 
-    // A rank is present even after it has been marked inactive.
-    assert(lo < count && ranks_.get(first + stride_ * lo) == rank);
+    auto pos = lo * block_size;
 
-    return static_cast<rank_type>(first + stride_ * lo);
+    // A rank is present even after it has been marked inactive.
+    while (ranks_.get(pos) != rank) {
+      ++pos;
+      assert(pos < std::min((lo + 1) * block_size, ranks_.size()));
+    }
+
+    return static_cast<rank_type>(pos);
   }
 
  private:
-  // Compare (key(a), ra) < (key(b), rb) for two hashes in the same bucket.
-  // Only the first differing selected bit matters, so avoid building keys.
-  bool projected_less(hash_type const& a, rank_type ra, hash_type const& b,
-                      rank_type rb) const {
-    hash_type diff;
-
-    for (size_t w = 0; w < diff.size(); ++w) {
-      diff[w] = a[w] ^ b[w];
-    }
+  // Compare (block key, block rank) <= (key(hash), rank) for a block that
+  // starts inside the bucket of `hash`, so the prefix bits are equal.
+  bool
+  block_not_after(size_t block, hash_type const& hash, rank_type rank) const {
+    auto const key = block_keys_[block];
 
     for (unsigned i = prefix_bits_; i < selected_.size(); ++i) {
       auto const bit = selected_[i];
+      auto const key_bit = (key >> (63 - i)) & 1;
 
-      if ((diff[bit / 64] >> (bit % 64)) & 1) {
-        return (b[bit / 64] >> (bit % 64)) & 1;
+      if (key_bit != ((hash[bit / 64] >> (bit % 64)) & 1)) {
+        return key_bit == 0;
       }
     }
 
-    return ra < rb;
+    return block_ranks_[block] <= rank;
   }
 
   uint64_t project_bits(hash_type const& hash, unsigned count) const {
@@ -469,9 +459,9 @@ class sorted_projection {
   std::array<uint8_t, 64> selected_;
   unsigned prefix_bits_;
   container::packed_int_vector<rank_type> ranks_;
-  size_t stride_;
-  container::packed_int_vector<uint8_t> local_;
   std::vector<rank_type> directory_;
+  std::vector<uint64_t> block_keys_;
+  std::vector<rank_type> block_ranks_;
   active_positions active_;
 };
 
@@ -772,8 +762,9 @@ Each finished sorted projection stores the following information:
   block indices for its neighbours. This tracks which ranks are still
   available without changing their positions in the sorted array.
 
-* Optionally, a few bits per canonical rank that help find its position in
-  the sorted array. These are controlled by `offset` and described below.
+* The projection key and canonical rank of the first entry in each block
+  of 64 consecutive positions. These are the only projection keys that are
+  kept after sorting.
 
 For example, a projection with three prefix bits might look like this:
 
@@ -787,16 +778,16 @@ For example, a projection with three prefix bits might look like this:
   directory[100] = 7      directory[101] = 9
 
 The ranks are the identities of the fingerprints. Different projections
-contain the same ranks in different orders. The prefix directory makes
-it possible to search a small part of each array without keeping all
-the original 64-bit keys.
+contain the same ranks in different orders. The prefix directory and the
+block keys make it possible to find a rank in each array without keeping
+all the original 64-bit keys.
 
 Walking the projections
 -----------------------
 
 The walk starts with canonical rank zero. At each step, the current rank is
 found in every projection's sorted array. Its position is located using the
-prefix directory and, if enabled, the `offset` hints described below.
+prefix directory and the block keys, as described below.
 
 The algorithm then looks at the nearest remaining positions in the sorted
 array on both sides of the current position. The `window` option controls
@@ -838,61 +829,49 @@ When the current rank is visited, the algorithm creates the two cursors
 around its sorted position and clears the corresponding bit in each
 projection. If this was the last active position in a block, that block
 is removed from the linked chain by updating its neighbours. The packed
-rank array and prefix directory remain unchanged. This keeps removal cheap
-and lets subsequent searches skip long runs of already used positions.
+rank array, the prefix directory and the block keys remain unchanged. This
+keeps removal cheap and lets subsequent searches skip long runs of already
+used positions.
 
 When 256 or fewer fingerprints remain, the algorithm considers every
 remaining fingerprint to finish the path. Identical fingerprints are then
 expanded back into the final inode order.
 
-The `offset` option
--------------------
+Finding a rank's position
+-------------------------
 
 The walk repeatedly needs to find a canonical rank in each projection's
-sorted array. The rank's fingerprint determines its prefix bucket. The
-directory provides that bucket's start and end positions, but not the exact
-position of the rank within it.
+sorted array. The rank's fingerprint determines its prefix bucket, and the
+directory gives the range of positions, and thus the range of blocks,
+spanned by the bucket. Real fingerprints are not evenly distributed, so
+some buckets can be very large.
 
-With `offset=0`, the algorithm searches the bucket directly. It scans small
-buckets and uses a binary search for larger ones. For the binary search, it
-compares the selected fingerprint bits as needed, since the complete sorting
-keys are no longer stored.
+A binary search over the block keys in that range finds the block that
+contains the rank: the last block whose first entry does not sort after the
+rank. Each comparison extracts the selected fingerprint bits one by one,
+only until the first bit that differs from the block key. Different
+fingerprints can share the same projection key, so equal keys are compared
+by canonical rank, just like in the sort order itself. The block keys are
+stored contiguously, so the search does not need to look at any other
+fingerprint, avoiding cache misses.
 
-With `offset=k`, each rank also stores the lowest k bits of its position
-*relative to the start of its bucket*. This is equivalent to storing that
-relative position modulo 2^k. Thus, only positions with the same remainder
-need to be searched.
-
-For example, suppose a bucket begins at position 200, has 12 entries, and
-rank 12 is at position 205. With `offset=2`, its relative position is 5, so
-the stored hint is `5 mod 4 = 1`:
-
-  bucket positions:  200 201 202 203 204 205 206 207 208 209 210 211
-  possible matches:      ^               ^               ^
-  ranks at matches:      ?              12               ?
-
-Instead of searching all 12 positions, the lookup only needs to consider
-201, 205 and 209. With `offset=4`, the hint would identify position 205
-immediately in this bucket. Larger buckets can still require a search, but
-the stride between possible matches grows with the number of offset bits.
-
-The default is `offset=8`. Larger values speed up these repeated lookups at
-the cost of a few more bits per rank and projection. The setting changes
-memory use and lookup time, but not the resulting inode order.
+Finally, the block is scanned for the rank. The blocks are small, so the
+scan only touches a few cache lines, most of which are needed anyway when
+looking for candidates around the rank's position. The block keys take 12
+bytes per 64 positions, i.e. 1.5 bits per rank, in each projection.
 
 */
 
 nilsimsa_ordering_result
 order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
-                      size_t passes, size_t window, size_t offset_bits,
-                      uint64_t seed, progress* prog, std::string_view context) {
+                      size_t passes, size_t window, uint64_t seed,
+                      progress* prog, std::string_view context) {
   auto const n = hashes.size();
   auto const hash_at = [&](size_t rank) -> auto const& {
     return *hashes[rank];
   };
 
-  if (passes == 0 || passes > 32 || window == 0 || window > 128 ||
-      offset_bits > 8) {
+  if (passes == 0 || passes > 32 || window == 0 || window > 128) {
     throw std::invalid_argument("invalid Nilsimsa ordering parameters");
   }
 
@@ -915,7 +894,6 @@ order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
   auto const bits = static_cast<uint8_t>(std::bit_width(n));
 
   result.rank_bits = bits;
-  result.offset_bits = offset_bits;
   result.key_bits = 64 - bits;
 
   // Aim for 64--128 ranks per bucket on uniformly distributed prefixes.
@@ -948,8 +926,8 @@ order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
 
       sort_projection(keys, *project, bits, hash_at);
 
-      auto& list = lists.emplace_back(keys, *project, bits, result.prefix_bits,
-                                      result.offset_bits);
+      auto& list =
+          lists.emplace_back(keys, *project, bits, result.prefix_bits, hash_at);
       result.projection_bytes += list.capacity_in_bytes();
 
       if (sorting) {
@@ -1143,9 +1121,8 @@ void similarity_ordering_<LoggerPolicy>::order_impl(
     preparing.reset();
 
     auto tv = LOG_TIMED_VERBOSE;
-    res = order_nilsimsa_hashes(hashes, opts_.passes, opts_.window,
-                                opts_.offset_bits, opts_.seed, opts_.prog,
-                                opts_.context);
+    res = order_nilsimsa_hashes(hashes, opts_.passes, opts_.window, opts_.seed,
+                                opts_.prog, opts_.context);
     tv << opts_.context << "nilsimsa ordering: " << index.size()
        << " unique hashes, " << res.comparisons << " comparisons, distance "
        << res.total_distance;
@@ -1158,7 +1135,6 @@ void similarity_ordering_<LoggerPolicy>::order_impl(
 
   LOG_VERBOSE << opts_.context << "nilsimsa ordering phases: build=" << build_ms
               << "ms, walk=" << walk_ms << "ms, rank bits=" << res.rank_bits
-              << ", offset bits=" << res.offset_bits
               << ", key bits=" << res.key_bits
               << ", prefix bits=" << res.prefix_bits
               << ", rank cache bytes=" << rank_cache_bytes

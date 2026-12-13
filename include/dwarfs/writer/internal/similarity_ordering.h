@@ -67,7 +67,6 @@ struct similarity_ordering_options {
   progress* prog{nullptr};
   size_t passes{fragment_order_options::kDefaultNilsimsaPasses};
   size_t window{fragment_order_options::kDefaultNilsimsaWindow};
-  size_t offset_bits{fragment_order_options::kDefaultNilsimsaOffsetBits};
   uint64_t seed{0};
 };
 
@@ -79,18 +78,16 @@ struct nilsimsa_ordering_result {
   size_t projection_bytes{0};
   size_t peak_scratch_bytes{0};
   unsigned rank_bits{0};
-  unsigned offset_bits{0};
   unsigned key_bits{0};
   unsigned prefix_bits{0};
   std::chrono::nanoseconds build_time{};
   std::chrono::nanoseconds walk_time{};
 };
 
-nilsimsa_ordering_result order_nilsimsa_hashes(
-    std::span<std::array<uint64_t, 4> const* const> hashes, size_t passes,
-    size_t window,
-    size_t offset_bits = fragment_order_options::kDefaultNilsimsaOffsetBits,
-    uint64_t seed = 0, progress* prog = nullptr, std::string_view context = {});
+nilsimsa_ordering_result
+order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
+                      size_t passes, size_t window, uint64_t seed = 0,
+                      progress* prog = nullptr, std::string_view context = {});
 
 class similarity_ordering {
  public:

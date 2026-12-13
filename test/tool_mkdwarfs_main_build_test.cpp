@@ -123,8 +123,8 @@ TEST(mkdwarfs_test, nilsimsa_reproducible) {
     return t.out();
   };
   auto expected = build(1, "nilsimsa");
-  EXPECT_EQ(expected, build(4, "nilsimsa:passes=8:window=24:offset=8"));
-  EXPECT_EQ(expected, build(2, "nilsimsa:offset=0:max-children=1"));
+  EXPECT_EQ(expected, build(4, "nilsimsa:passes=8:window=24"));
+  EXPECT_EQ(expected, build(2, "nilsimsa:max-children=1"));
   EXPECT_EQ(expected, build(4, "nilsimsa:seed=0"));
   auto seeded = build(1, "nilsimsa:seed=42");
   EXPECT_EQ(seeded, build(4, "nilsimsa:seed=42"));
@@ -141,9 +141,9 @@ constexpr std::array<std::string_view, 13> const build_options = {
     "--categorize --order=nilsimsa:max-children=1k --time-resolution=hour",
     "--categorize --order=nilsimsa:max-cluster-size=16:max-children=16 "
     "--max-similarity-size=1M",
-    "--categorize --order=nilsimsa:passes=8:window=8:offset=0 "
+    "--categorize --order=nilsimsa:passes=8:window=8 "
     "--max-similarity-size=1M",
-    "--categorize --order=nilsimsa:passes=8:window=64:offset=8 "
+    "--categorize --order=nilsimsa:passes=8:window=64 "
     "--max-similarity-size=1M",
     "--categorize --order=nilsimsa:seed=18446744073709551615",
     "--categorize -B4 -S18",

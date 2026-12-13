@@ -65,7 +65,6 @@ void nilsimsa_order(::benchmark::State& state) {
   auto const passes = static_cast<size_t>(state.range(1));
   auto const window = static_cast<size_t>(state.range(2));
   auto const related = state.range(3) != 0;
-  auto const offset_bits = static_cast<size_t>(state.range(4));
   std::mt19937_64 rng{42};
   std::vector<nilsimsa::hash_type> bases(500), hashes(n);
 
@@ -110,7 +109,7 @@ void nilsimsa_order(::benchmark::State& state) {
   size_t projection_bytes = 0, scratch_bytes = 0;
 
   for (auto _ : state) {
-    auto result = order_nilsimsa_hashes(ptrs, passes, window, offset_bits);
+    auto result = order_nilsimsa_hashes(ptrs, passes, window);
     build_ms +=
         std::chrono::duration<double, std::milli>(result.build_time).count();
     walk_ms +=
@@ -140,26 +139,26 @@ BENCHMARK(nilsimsa_bytes<1024 * 32>);
 BENCHMARK(nilsimsa_bytes<1024 * 1024>);
 
 BENCHMARK(nilsimsa_order)
-    ->Args({10000, 8, 16, 1, 4})
-    ->Args({100000, 8, 16, 1, 4})
-    ->Args({100000, 24, 32, 1, 4})
-    // ->Args({5000000, 8, 16, 1, 0})
-    ->Args({2000000, 8, 16, 1, 4})
-    ->Args({4000000, 8, 16, 1, 4})
-    ->Args({8000000, 8, 16, 1, 4})
-    // ->Args({5000000, 16, 24, 1, 0})
-    ->Args({2000000, 16, 24, 1, 4})
-    ->Args({4000000, 16, 24, 1, 4})
-    ->Args({8000000, 16, 24, 1, 4})
-    // ->Args({5000000, 32, 128, 1, 0})
-    ->Args({2000000, 32, 128, 1, 4})
-    ->Args({4000000, 32, 128, 1, 4})
-    ->Args({8000000, 32, 128, 1, 4})
-    ->Args({100000, 8, 16, 0, 0})
-    ->Args({100000, 8, 16, 0, 2})
-    ->Args({100000, 8, 16, 0, 4})
-    ->Args({100000, 8, 16, 0, 8})
-    ->Args({100000, 24, 32, 0, 4})
+    ->Args({10000, 8, 16, 1})
+    ->Args({100000, 8, 16, 1})
+    ->Args({100000, 24, 32, 1})
+    // ->Args({5000000, 8, 16, 1})
+    ->Args({2000000, 8, 16, 1})
+    ->Args({4000000, 8, 16, 1})
+    ->Args({8000000, 8, 16, 1})
+    // ->Args({5000000, 16, 24, 1})
+    ->Args({2000000, 16, 24, 1})
+    ->Args({4000000, 16, 24, 1})
+    ->Args({8000000, 16, 24, 1})
+    // ->Args({5000000, 32, 128, 1})
+    ->Args({2000000, 32, 128, 1})
+    ->Args({4000000, 32, 128, 1})
+    ->Args({8000000, 32, 128, 1})
+    ->Args({100000, 8, 16, 0})
+    ->Args({100000, 8, 16, 0})
+    ->Args({100000, 8, 16, 0})
+    ->Args({100000, 8, 16, 0})
+    ->Args({100000, 24, 32, 0})
     ->Unit(benchmark::kMillisecond);
 
 BENCHMARK_MAIN();
