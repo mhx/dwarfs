@@ -403,6 +403,8 @@ void subprocess::terminate() {
   wait();
 }
 
+int subprocess::pid() const { return static_cast<int>(impl_->pid_); }
+
 std::string const& subprocess::cmdline() const { return impl_->cmdline_; }
 
 std::string const& subprocess::out() const { return impl_->out_; }

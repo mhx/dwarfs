@@ -58,6 +58,7 @@ class subprocess {
   bool interrupt();
   void terminate();
 
+  int pid() const;
   std::string const& cmdline() const;
   std::string const& out() const;
   std::string const& err() const;

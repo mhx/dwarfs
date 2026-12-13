@@ -23,20 +23,27 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
+#include <future>
 #include <iostream>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 
 #include <gtest/gtest.h>
 
 #include <dwarfs/conv.h>
+#include <dwarfs/file_util.h>
 #include <dwarfs/xattr.h>
 
 #ifdef _WIN32
 #include <dwarfs/portability/windows.h>
 #else
 #include <signal.h>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <sys/mount.h>
 #endif
@@ -60,6 +67,10 @@ constexpr auto kTimeout = 10s;
 constexpr auto kTimeout = 30s;
 #endif
 
+// How much longer a single request to the FUSE driver may take after
+// kTimeout before we consider the driver to be hung.
+constexpr auto kHangTimeout = 120s;
+
 template <typename Fn>
 bool retry(Fn&& fn) {
   auto deadline = clock_type::now() + kTimeout;
@@ -78,6 +89,138 @@ bool retry(Fn&& fn) {
     delay = std::min(2 * delay, 500ms);
   }
 }
+
+// Runs fs::exists() on a separate thread. If a FUSE driver stops answering
+// requests, a stat() on its mount blocks in the kernel indefinitely, so we
+// can't call it on the test's thread.
+class exists_probe {
+ public:
+  explicit exists_probe(fs::path path) {
+    std::promise<bool> promise;
+    result_ = promise.get_future();
+    thread_ = std::thread(
+        [path = std::move(path), promise = std::move(promise)] mutable {
+          std::error_code ec;
+          promise.set_value(fs::exists(path, ec));
+        });
+  }
+
+  ~exists_probe() {
+    if (!result_.valid() || done(kTimeout)) {
+      thread_.join();
+    } else {
+      // The thread only owns its own data, so it's safe to let it go.
+      std::cerr << "abandoning blocked filesystem probe\n";
+      thread_.detach();
+    }
+  }
+
+  exists_probe(exists_probe const&) = delete;
+  exists_probe& operator=(exists_probe const&) = delete;
+
+  bool done(std::chrono::milliseconds timeout) const {
+    return result_.wait_for(timeout) == std::future_status::ready;
+  }
+
+  bool get() { return result_.get(); }
+
+ private:
+  std::future<bool> result_;
+  std::thread thread_;
+};
+
+#ifndef _WIN32
+
+// Best effort, return an empty string if the file can't be read.
+[[maybe_unused]] std::string read_text(fs::path const& path) {
+  std::error_code ec;
+  return read_file(path, ec);
+}
+
+void run_diagnostic(fs::path const& prog,
+                    subprocess::argument_list const& args) {
+  try {
+    subprocess p(prog, args);
+    if (!p.wait_for(kTimeout)) {
+      std::cerr << "timed out: " << p.cmdline() << '\n';
+      p.terminate();
+      return;
+    }
+    std::cerr << "$ " << p.cmdline() << '\n' << p.out() << p.err();
+  } catch (std::exception const& e) {
+    std::cerr << "failed to run " << prog << ": " << e.what() << '\n';
+  }
+}
+
+#ifdef __linux__
+void dump_threads(int pid, std::string_view what) {
+  try {
+    std::cerr << "threads of " << what << " (pid " << pid << "):\n";
+
+    for (auto const& entry : fs::directory_iterator(
+             fs::path("/proc") / std::to_string(pid) / "task")) {
+      auto const& task = entry.path();
+      std::string state;
+      std::istringstream status(read_text(task / "status"));
+
+      for (std::string line; std::getline(status, line);) {
+        if (line.starts_with("State:")) {
+          state = line;
+        }
+      }
+
+      auto comm = read_text(task / "comm");
+
+      if (!comm.empty() && comm.back() == '\n') {
+        comm.pop_back();
+      }
+
+      std::cerr << "  " << task.filename().string() << " [" << comm << "] "
+                << state << ", wchan: " << read_text(task / "wchan") << '\n';
+
+      std::cerr << read_text(task / "stack");
+    }
+  } catch (std::exception const& e) {
+    std::cerr << "failed to list threads: " << e.what() << '\n';
+  }
+}
+#endif
+
+// Print anything that might be useful before killing the FUSE driver.
+void dump_hang_diagnostics(int driver_pid) {
+  int const self = ::getpid();
+  std::cerr << "--- begin FUSE hang diagnostics ---\n";
+
+#if defined(__FreeBSD__)
+  if (auto procstat = find_binary("procstat")) {
+    run_diagnostic(*procstat, {"-kk", std::to_string(driver_pid)});
+    run_diagnostic(*procstat, {"-kk", std::to_string(self)});
+  }
+  if (auto mount = find_binary("mount")) {
+    run_diagnostic(*mount, {"-t", "fusefs"});
+  }
+#elif defined(__linux__)
+  dump_threads(driver_pid, "FUSE driver");
+  dump_threads(self, "test");
+  std::istringstream mounts(read_text("/proc/self/mounts"));
+  for (std::string line; std::getline(mounts, line);) {
+    if (line.find("fuse") != std::string::npos) {
+      std::cerr << line << '\n';
+    }
+  }
+#endif
+
+#ifndef __APPLE__
+  if (auto gdb = find_binary("gdb")) {
+    run_diagnostic(*gdb, {"-batch", "-nx", "-p", std::to_string(driver_pid),
+                          "-ex", "thread apply all bt"});
+  }
+#endif
+
+  std::cerr << "--- end FUSE hang diagnostics ---\n";
+}
+
+#endif // !defined(_WIN32)
 
 #ifndef _WIN32
 fs::path unmount_program() {
@@ -183,7 +326,8 @@ class driver_runner::impl {
             if (ec) {
               return false;
             }
-            daemon_ = std::make_unique<process_guard>(dwarfs::to<pid_t>(pid));
+            daemon_pid_ = dwarfs::to<pid_t>(pid);
+            daemon_ = std::make_unique<process_guard>(daemon_pid_);
             return true;
           })) {
         throw std::runtime_error("could not obtain FUSE daemon PID: " +
@@ -195,7 +339,9 @@ class driver_runner::impl {
 
   bool wait_until_ready(fs::path const& path) {
     bool exited = false;
-    bool const ready = retry([&] {
+    std::optional<exists_probe> probe;
+
+    bool ready = retry([&] {
       if (process_ && process_->wait_for(0ms)) {
         std::cerr << "driver exited before readiness: " << process_->exit_code()
                   << '\n'
@@ -211,15 +357,85 @@ class driver_runner::impl {
         return true;
       }
 #endif
-      std::error_code ec;
-      return fs::exists(path, ec);
+
+      if (!probe) {
+        probe.emplace(path);
+      }
+
+      if (!probe->done(100ms)) {
+        return false; // still waiting for the driver, check again later
+      }
+
+      bool const exists = probe->get();
+      probe.reset();
+      return exists;
     });
+
+    if (!ready && probe) {
+      if (probe->done(kHangTimeout)) {
+        ready = probe->get();
+      } else {
+        handle_unresponsive_driver(path);
+      }
+    }
 
     if (!ready) {
       std::cerr << path << " not ready: " << cmdline_ << '\n';
     }
 
     return ready && !exited;
+  }
+
+  void handle_unresponsive_driver(fs::path const& path) {
+    std::cerr << "FUSE driver has not answered a request for " << path
+              << " in over " << kHangTimeout << ": " << cmdline_ << '\n';
+
+#ifdef _WIN32
+    if (process_) {
+      process_->terminate();
+    }
+#else
+    std::optional<int> pid;
+
+    if (process_) {
+      pid = process_->pid();
+    } else if (daemon_) {
+      pid = daemon_pid_;
+    }
+
+    if (pid) {
+      dump_hang_diagnostics(*pid);
+
+      if (::kill(*pid, SIGKILL) != 0 && errno != ESRCH) {
+        std::cerr << "failed to kill FUSE driver: " << std::strerror(errno)
+                  << '\n';
+      }
+    }
+
+    bool const dead = process_  ? process_->wait_for(kTimeout)
+                      : daemon_ ? daemon_->wait_for(kTimeout)
+                                : true;
+
+    if (!dead) {
+      std::cerr << "FUSE driver did not exit after SIGKILL\n";
+      return;
+    }
+
+    if (process_) {
+      std::cerr << "FUSE driver output:\n"
+                << process_->out() << process_->err();
+    }
+
+    // The mount is dead now, but still in place.
+    if (!external_unmount()) {
+      std::cerr << "failed to remove dead mount: " << mountpoint_ << '\n';
+    }
+
+    daemon_.reset();
+#endif
+
+    process_.reset();
+    active_ = false;
   }
 
 #ifndef _WIN32
@@ -359,6 +575,7 @@ class driver_runner::impl {
   std::unique_ptr<subprocess> process_;
 #ifndef _WIN32
   std::unique_ptr<process_guard> daemon_;
+  pid_t daemon_pid_{0};
 #endif
   std::string cmdline_, errs_;
   bool active_{false};
