@@ -47,6 +47,10 @@
 #include <sys/auxv.h>
 #endif
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
 #include <fmt/format.h>
 
 #include <dwarfs/compiler.h>
@@ -109,6 +113,23 @@ DWARFS_FORCE_INLINE int distance_neon(hash_type const& a, hash_type const& b) {
 using rank_type = uint32_t;
 constexpr auto invalid_rank = std::numeric_limits<rank_type>::max();
 constexpr size_t exact_tail = 256;
+
+// Prefetch distances for the two dependent loads needed to score a candidate,
+// in number of candidates, for the hash pointer and the hash it points to.
+// A hash can only be prefetched once its pointer has arrived, thus the larger
+// distance for the pointers.
+constexpr size_t kPointerPrefetchDistance = 64;
+constexpr size_t kHashPrefetchDistance = 24;
+
+DWARFS_FORCE_INLINE void prefetch([[maybe_unused]] void const* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(static_cast<char const*>(p), _MM_HINT_T0);
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+  __prefetch(p);
+#endif
+}
 
 // Fixed SplitMix64 stream and Fisher-Yates shuffle
 inline uint64_t next_random(uint64_t& state) {
@@ -564,9 +585,19 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
     return *s.hashes[rank];
   };
 
+  auto const prefetch_hash = [&](rank_type rank) {
+    // A hash may straddle two cache lines, so issue prefetches for both the
+    // first and last bytes of the hash.
+    auto const* p = reinterpret_cast<char const*>(s.hashes[rank]);
+    prefetch(p);
+    prefetch(p + sizeof(hash_type) - 1);
+  };
+
   // n itself is the out-of-range position sentinel.
   auto const end = static_cast<rank_type>(s.hashes.size());
   rank_type current = 0;
+  std::vector<rank_type> candidates;
+  candidates.reserve(std::max(s.lists.size() * 2 * s.window, exact_tail));
 
   for (;;) {
     s.result.order.push_back(current);
@@ -587,9 +618,9 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
     auto const& query = hash_at(current);
 
     auto consider = [&](rank_type candidate) {
-      // Repeated candidates cannot change the distance/rank minimum.
+      // Repeated candidates cannot change the distance/rank minimum, and
+      // neither can the order in which candidates are considered.
       auto d = Distance(query, hash_at(candidate));
-      ++s.result.comparisons;
       if (d < best_distance || (d == best_distance && candidate < best)) {
         best = candidate;
         best_distance = d;
@@ -610,7 +641,18 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
 
     auto const limit = exact ? remaining : s.window;
 
+    candidates.clear();
+
+    // Start prefetching while walking the projections.
+    auto collect = [&](rank_type candidate) {
+      if (candidates.size() < kPointerPrefetchDistance) {
+        prefetch(&s.hashes[candidate]);
+      }
+      candidates.push_back(candidate);
+    };
+
     // Walk each projection independently, keeping cursors local to this step.
+    // Only collect the candidates here and prefetch the hash pointers.
     for (size_t p = 0; p < num_lists; ++p) {
       auto const& list = s.lists[p];
 
@@ -623,14 +665,34 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
         }
 
         if (l != end) {
-          consider(list.rank(l));
+          collect(list.rank(l));
         }
 
         if (r != end) {
-          consider(list.rank(r));
+          collect(list.rank(r));
         }
       }
     }
+
+    auto const count = candidates.size();
+
+    for (size_t i = 0; i < std::min(count, kHashPrefetchDistance); ++i) {
+      prefetch_hash(candidates[i]);
+    }
+
+    for (size_t i = 0; i < count; ++i) {
+      if (i + kPointerPrefetchDistance < count) {
+        prefetch(&s.hashes[candidates[i + kPointerPrefetchDistance]]);
+      }
+
+      if (i + kHashPrefetchDistance < count) {
+        prefetch_hash(candidates[i + kHashPrefetchDistance]);
+      }
+
+      consider(candidates[i]);
+    }
+
+    s.result.comparisons += count;
 
     assert(best != invalid_rank);
     s.result.total_distance += best_distance;
@@ -755,6 +817,12 @@ Each candidate is scored using the Hamming distance between the complete
 next rank in the path. Equal distances are resolved by canonical rank.
 This produces a greedy path that tries to keep consecutive fingerprints
 similar, which ultimately groups common data and helps the compressor.
+
+For large inputs (a few million hashes), scoring is dominated by memory
+latency. Each candidate needs two dependent loads, its hash pointer and the
+hash itself, and both are likely to be cache misses. To reduce the latency,
+the candidates of all projections are collected first and scored afterwards,
+with the loads for candidates further down the list already in flight.
 
 The algorithm uses two cursors per projection, one to search backwards and
 one to search forwards through the active positions. Each cursor takes the
