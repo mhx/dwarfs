@@ -252,6 +252,10 @@ file_segment mmap_mock::segment_at(file_range range) const {
     return {};
   }
 
+  if (opts_.segment_count) {
+    ++*opts_.segment_count;
+  }
+
   std::string segment_data;
   segment_data.resize(size);
   std::error_code ec;

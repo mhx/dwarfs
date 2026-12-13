@@ -185,6 +185,26 @@ TEST_F(incompressible_categorizer, min_input_size) {
   }
 }
 
+TEST_F(incompressible_categorizer, no_reads_without_sequential_job) {
+  create_catmgr({"--incompressible-min-input-size=1000"});
+
+  auto segments = std::make_shared<std::atomic<size_t>>(0);
+  test::mock_file_view_options const opts{.segment_count = segments};
+
+  {
+    // Below the minimum size no sequential job is created.
+    auto data = make_mock_file_view(random_string(999), opts);
+    EXPECT_TRUE(categorize("random.txt", data).empty());
+    EXPECT_EQ(0, segments->load());
+  }
+
+  {
+    auto data = make_mock_file_view(random_string(10'000), opts);
+    EXPECT_EQ(1, categorize("random.txt", data).size());
+    EXPECT_GT(segments->load(), 0);
+  }
+}
+
 using max_ratio_test = incompressible_categorizer_fixture<
     ::testing::TestWithParam<std::pair<double, bool>>>;
 

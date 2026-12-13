@@ -21,7 +21,10 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <atomic>
+#include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -37,6 +40,8 @@ namespace dwarfs::test {
 struct mock_file_view_options {
   std::optional<bool> support_raw_bytes{};
   file_extent_mode extents{file_extent_mode::discover};
+  // If set, this will be incremented for every created segment.
+  std::shared_ptr<std::atomic<size_t>> segment_count{};
 };
 
 file_view

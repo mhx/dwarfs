@@ -162,11 +162,13 @@ void categorizer_job_<LoggerPolicy>::categorize_sequential(
     }
   };
 
-  std::optional<dwarfs::internal::sequential_scan_advisor> scan;
-
-  if (!seq_jobs_.empty()) {
-    scan.emplace(mm, mm.range());
+  // Without any sequential jobs, there's no need to read the whole file.
+  if (seq_jobs_.empty()) {
+    advance(mm.size());
+    return;
   }
+
+  dwarfs::internal::sequential_scan_advisor scan(mm, mm.range());
 
   for (auto const& ext : mm.extents()) {
     if (ext.kind() == extent_kind::hole) {
@@ -179,9 +181,7 @@ void categorizer_job_<LoggerPolicy>::categorize_sequential(
         for (auto&& [_, job] : seq_jobs_) {
           job->add_data(seg);
         }
-        if (scan) {
-          scan->consumed(seg);
-        }
+        scan.consumed(seg);
         advance(seg.size());
       }
     }
