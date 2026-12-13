@@ -493,8 +493,8 @@ Most other options are concerned with compression tuning:
   typically better than `similarity`, but can be significantly slower to
   determine a good ordering. Ordering uses a deterministic locality-sensitive
   algorithm with bounded candidate searches, which also scales to large numbers
-  of unique files. The `passes`, `window`, and `offset` options trade time and
-  memory for compression quality. See [Nilsimsa Ordering](#nilsimsa-ordering)
+  of unique files. The `passes` and `window` options trade time and memory
+  for compression quality. See [Nilsimsa Ordering](#nilsimsa-ordering)
   for details. The legacy `max-children` and `max-cluster-size` options are
   deprecated and will be ignored with a warning. They will be removed in a
   future release.
@@ -1519,10 +1519,6 @@ compression level defaults can use more aggressive settings.
   side of the current fingerprint, in each projection. Increasing the window
   costs time but does not increase projection storage.
 
-- `offset` (0–8, default 8) sets the width of bucket-local inverse-position
-  offsets. Zero omits these offsets. Larger widths trade memory for faster
-  lookups, without changing the ordering.
-
 - `seed` (unsigned 64-bit integer, default 0) selects the seed for the random
   number generator used to generate the projection sequence. Changing the seed
   can produce different orderings, but the same seed will always produce the
@@ -1534,8 +1530,8 @@ for potentially better compression. The deprecated `max-children` and
 warning. They will be removed in a future release.
 
 For fixed options, run-time is O(n log n), where n is the number of distinct
-fingerprints. The storage is approximately `bit_width(n) + offset_bits + 2`
-bits per rank per projection, plus the directory and allocation rounding.
+fingerprints. The storage is approximately `bit_width(n) + 3.5` bits per
+rank per projection, plus the directory and allocation rounding.
 Ordering is single-threaded per category.
 
 ## MEMORY USAGE

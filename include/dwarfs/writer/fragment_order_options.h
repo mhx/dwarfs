@@ -44,12 +44,10 @@ enum class fragment_order_mode {
 struct fragment_order_options {
   static constexpr size_t kDefaultNilsimsaPasses{8};
   static constexpr size_t kDefaultNilsimsaWindow{24};
-  static constexpr size_t kDefaultNilsimsaOffsetBits{8};
 
   fragment_order_mode mode{fragment_order_mode::NONE};
   size_t nilsimsa_passes{kDefaultNilsimsaPasses};
   size_t nilsimsa_window{kDefaultNilsimsaWindow};
-  size_t nilsimsa_offset_bits{kDefaultNilsimsaOffsetBits};
   uint64_t nilsimsa_seed{0};
   std::string explicit_order_file{};
   std::unordered_map<std::filesystem::path, size_t> explicit_order{};

@@ -284,7 +284,6 @@ TEST(nilsimsa_ordering, invalid_options) {
   EXPECT_THROW(order_nilsimsa_hashes(empty, 33, 8), std::invalid_argument);
   EXPECT_THROW(order_nilsimsa_hashes(empty, 8, 0), std::invalid_argument);
   EXPECT_THROW(order_nilsimsa_hashes(empty, 8, 129), std::invalid_argument);
-  EXPECT_THROW(order_nilsimsa_hashes(empty, 8, 8, 9), std::invalid_argument);
 }
 
 namespace {
@@ -360,7 +359,7 @@ TEST(nilsimsa_ordering, seeded_projections_match_reference) {
   auto hashes = random_hashes(1025);
   auto ptrs = hash_pointers(hashes);
   auto original = order_nilsimsa_hashes(ptrs, 4, 16);
-  auto zero = order_nilsimsa_hashes(ptrs, 4, 16, 4, 0);
+  auto zero = order_nilsimsa_hashes(ptrs, 4, 16, 0);
   EXPECT_EQ(original.order, zero.order);
   EXPECT_EQ(original.comparisons, zero.comparisons);
   EXPECT_EQ(original.total_distance, zero.total_distance);
@@ -370,12 +369,10 @@ TEST(nilsimsa_ordering, seeded_projections_match_reference) {
         std::numeric_limits<uint64_t>::max()}) {
     SCOPED_TRACE(seed);
     auto expected = reference_ordering(hashes, 4, 16, seed);
-    for (size_t offset : {0, 4, 8}) {
-      auto actual = order_nilsimsa_hashes(ptrs, 4, 16, offset, seed);
-      EXPECT_EQ(actual.order, expected.order);
-      EXPECT_EQ(actual.comparisons, expected.comparisons);
-      EXPECT_EQ(actual.total_distance, expected.total_distance);
-    }
+    auto actual = order_nilsimsa_hashes(ptrs, 4, 16, seed);
+    EXPECT_EQ(actual.order, expected.order);
+    EXPECT_EQ(actual.comparisons, expected.comparisons);
+    EXPECT_EQ(actual.total_distance, expected.total_distance);
   }
 }
 
@@ -399,8 +396,7 @@ TEST(nilsimsa_ordering, packed_fixed_matches_reference) {
       EXPECT_EQ(actual.comparisons, expected.comparisons);
       EXPECT_EQ(actual.total_distance, expected.total_distance);
       EXPECT_EQ(actual.rank_bits, std::bit_width(n));
-      EXPECT_GE(actual.projection_bytes * 8,
-                (actual.rank_bits + actual.offset_bits) * n * 4);
+      EXPECT_GE(actual.projection_bytes * 8, actual.rank_bits * n * 4);
     }
   }
 }
@@ -438,14 +434,10 @@ TEST(nilsimsa_ordering, skewed_and_truncated_keys_match_reference) {
   auto const expected = reference_ordering(hashes, 4, 16);
   auto ptrs = hash_pointers(hashes);
 
-  for (size_t offset : {0, 1, 2, 4, 8}) {
-    SCOPED_TRACE(offset);
-
-    auto actual = order_nilsimsa_hashes(ptrs, 4, 16, offset);
-    EXPECT_EQ(actual.order, expected.order);
-    EXPECT_EQ(actual.total_distance, expected.total_distance);
-    EXPECT_EQ(actual.comparisons, expected.comparisons);
-  }
+  auto actual = order_nilsimsa_hashes(ptrs, 4, 16);
+  EXPECT_EQ(actual.order, expected.order);
+  EXPECT_EQ(actual.total_distance, expected.total_distance);
+  EXPECT_EQ(actual.comparisons, expected.comparisons);
 }
 
 TEST(nilsimsa_ordering, sparse_active_blocks_match_reference) {
