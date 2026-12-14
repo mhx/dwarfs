@@ -121,6 +121,11 @@ constexpr size_t exact_tail = 256;
 constexpr size_t kPointerPrefetchDistance = 64;
 constexpr size_t kHashPrefetchDistance = 24;
 
+// Prefetch distance for hashes read in rank order while building projections,
+// in number of hashes. Computing a projection key takes longer than scoring a
+// candidate, so a shorter distance is sufficient.
+constexpr size_t kProjectionPrefetchDistance = 16;
+
 DWARFS_FORCE_INLINE void prefetch([[maybe_unused]] void const* p) {
 #if defined(__GNUC__) || defined(__clang__)
   __builtin_prefetch(p);
@@ -129,6 +134,14 @@ DWARFS_FORCE_INLINE void prefetch([[maybe_unused]] void const* p) {
 #elif defined(_MSC_VER) && defined(_M_ARM64)
   __prefetch(p);
 #endif
+}
+
+// A hash may straddle two cache lines, so issue prefetches for both the first
+// and last bytes of the hash.
+DWARFS_FORCE_INLINE void prefetch_hash(hash_type const& hash) {
+  auto const* p = reinterpret_cast<char const*>(&hash);
+  prefetch(p);
+  prefetch(p + sizeof(hash_type) - 1);
 }
 
 // Sort `index` by descending `key()`, and by `less()` among equal keys.
@@ -249,7 +262,12 @@ void sort_projection(std::vector<uint64_t>& keys, projection const& project,
                      unsigned rank_bits, HashAt const& hash_at) {
   auto const mask = (uint64_t{1} << rank_bits) - 1;
 
+  // The hashes are read in rank order, i.e. randomly. Prefetch them ahead.
   for (size_t i = 0; i < keys.size(); ++i) {
+    if (i + kProjectionPrefetchDistance < keys.size()) {
+      prefetch_hash(hash_at(i + kProjectionPrefetchDistance));
+    }
+
     keys[i] = (project(hash_at(i)) & ~mask) | i;
   }
 
@@ -267,9 +285,13 @@ void sort_projection(std::vector<uint64_t>& keys, projection const& project,
       auto const run = std::span(keys).subspan(first, last - first);
       auto const prefix_key = run.front() & ~mask;
 
-      for (auto& k : run) {
-        auto const rank = k & mask;
-        k = ((project(hash_at(rank)) & mask) << rank_bits) | rank;
+      for (size_t j = 0; j < run.size(); ++j) {
+        if (j + kProjectionPrefetchDistance < run.size()) {
+          prefetch_hash(hash_at(run[j + kProjectionPrefetchDistance] & mask));
+        }
+
+        auto const rank = run[j] & mask;
+        run[j] = ((project(hash_at(rank)) & mask) << rank_bits) | rank;
       }
 
       std::ranges::sort(run);
@@ -629,14 +651,6 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
     return *s.hashes[rank];
   };
 
-  auto const prefetch_hash = [&](rank_type rank) {
-    // A hash may straddle two cache lines, so issue prefetches for both the
-    // first and last bytes of the hash.
-    auto const* p = reinterpret_cast<char const*>(s.hashes[rank]);
-    prefetch(p);
-    prefetch(p + sizeof(hash_type) - 1);
-  };
-
   // n itself is the out-of-range position sentinel.
   auto const end = static_cast<rank_type>(s.hashes.size());
   rank_type current = 0;
@@ -721,7 +735,7 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
     auto const count = candidates.size();
 
     for (size_t i = 0; i < std::min(count, kHashPrefetchDistance); ++i) {
-      prefetch_hash(candidates[i]);
+      prefetch_hash(hash_at(candidates[i]));
     }
 
     for (size_t i = 0; i < count; ++i) {
@@ -730,7 +744,7 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
       }
 
       if (i + kHashPrefetchDistance < count) {
-        prefetch_hash(candidates[i + kHashPrefetchDistance]);
+        prefetch_hash(hash_at(candidates[i + kHashPrefetchDistance]));
       }
 
       consider(candidates[i]);
