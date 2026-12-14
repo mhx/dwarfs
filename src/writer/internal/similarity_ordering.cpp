@@ -61,7 +61,6 @@
 #include <dwarfs/internal/worker_group.h>
 #include <dwarfs/writer/internal/progress.h>
 #include <dwarfs/writer/internal/similarity_ordering.h>
-#include <dwarfs/writer/internal/sort_index.h>
 
 namespace dwarfs::writer::internal {
 
@@ -145,6 +144,17 @@ DWARFS_FORCE_INLINE void prefetch_hash(hash_type const& hash) {
   prefetch(p + sizeof(hash_type) - 1);
 }
 
+// Mix all hash words into a single word, which is almost always unique.
+uint64_t mix_hash(hash_type const& hash) {
+  uint64_t k{0};
+
+  for (auto const w : hash) {
+    k = (std::rotl(k, 23) ^ w) * UINT64_C(0x9e3779b97f4a7c15);
+  }
+
+  return k ^ (k >> 32);
+}
+
 // The sort key split in two halves, followed by the index.
 using sort_key_entry = std::array<uint32_t, 3>;
 
@@ -181,10 +191,12 @@ DWARFS_NOINLINE size_t sort_key_entries(std::vector<sort_key_entry>& entries,
   return ties;
 }
 
-// Sort `index` by ascending `key()`, and by `less()` for equal keys. A smaller
-// key must imply `less()`. Calling `less()` is *much* more expensive than
-// using the key where possible, so this speeds up the sort significantly.
-// Returns the number of elements with equal keys.
+// Sort `index` by ascending `key()`, and by `less()` for equal keys. `less()`
+// is only called for elements with equal keys. If a smaller key implies
+// `less()`, the result is the same as when sorting by `less()` alone. Calling
+// `less()` is *much* more expensive than using the key where possible, so this
+// speeds up the sort significantly. Returns the number of elements with equal
+// keys.
 template <typename Index, typename KeyFn, typename LessFn>
 size_t sort_by_key(Index& index, KeyFn const& key, LessFn const& less) {
   std::vector<sort_key_entry> entries;
@@ -1092,18 +1104,24 @@ auto similarity_ordering_<LoggerPolicy>::find_duplicates(
     auto tv = LOG_TIMED_VERBOSE;
 
     // Break ties canonically, so each group of identical hashes starts with
-    // its canonical representative and is already in canonical order.
-    sort_index(index, [&ev](auto a, auto b) {
-      auto const c = ev.get_bits(a) <=> ev.get_bits(b);
-      return c != 0 ? c < 0 : ev.order_less(a, b);
-    });
+    // its canonical representative and is already in canonical order. The
+    // order of the groups doesn't matter, as the unique hashes are sorted
+    // canonically afterwards. Thus, sort by a mix of all hash words first,
+    // which leaves (almost) only identical hashes to the full comparison.
+    auto const ties = sort_by_key(
+        index, [&ev](auto i) { return mix_hash(ev.get_bits(i)); },
+        [&ev](auto a, auto b) {
+          auto const c = ev.get_bits(a) <=> ev.get_bits(b);
+          return c != 0 ? c < 0 : ev.order_less(a, b);
+        });
 
     if (preparing) {
       preparing->update(
           nilsimsa_preparation_context::phase::finding_duplicates);
     }
 
-    tv << opts_.context << "sort index of " << index.size() << " elements";
+    tv << opts_.context << "sort index of " << index.size() << " elements, "
+       << ties << " with equal keys";
   }
 
   {
