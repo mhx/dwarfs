@@ -21,7 +21,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+#include <algorithm>
 #include <cassert>
+#include <limits>
 
 #include <dwarfs/writer/internal/inode_element_view.h>
 #include <dwarfs/writer/internal/sortable_inode_span.h>
@@ -47,7 +49,16 @@ bool inode_element_view::order_less(size_t a, size_t b) const {
 }
 
 uint64_t inode_element_view::order_key(size_t i) const {
-  return static_cast<uint64_t>(sp_.raw_handle(i).any().size());
+  // Larger files first, then by reverse path, see `order_less()`. Sizes that
+  // don't fit are saturated, so the path must be ignored for those, as it
+  // would otherwise take precedence over the actual size.
+  constexpr uint64_t max_value{std::numeric_limits<uint32_t>::max()};
+  auto const fh = sp_.raw_handle(i).any();
+  auto const size = std::min<uint64_t>(fh.size(), max_value);
+  auto const rpix = fh.revpath_index();
+  assert(rpix <= max_value);
+  auto const path = size < max_value ? rpix : 0;
+  return ((max_value - size) << 32) | path;
 }
 
 nilsimsa::hash_type const& inode_element_view::get_bits(size_t i) const {

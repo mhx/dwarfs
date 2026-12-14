@@ -499,6 +499,10 @@ TEST_F(entry_test, parent_roundtrip_and_less_revpath_work) {
   // Same basename, different parents.
   EXPECT_TRUE(ax.less_revpath(bx));
   EXPECT_FALSE(bx.less_revpath(ax));
+
+  // A smaller index implies `less_revpath()`, equal ones imply nothing.
+  EXPECT_LE(a.revpath_index(), b.revpath_index());
+  EXPECT_EQ(ax.revpath_index(), bx.revpath_index());
 }
 
 TEST_F(entry_test, walk_visits_preorder_in_insertion_order) {
@@ -1126,6 +1130,9 @@ TEST_F(entry_test, synchronized_storage_operations) {
       "entry_storage is not frozen");
 
   EXPECT_DEATH(tree.entry_less_revpath(file.id(), file.id()),
+               "entry_storage is not frozen");
+
+  EXPECT_DEATH(tree.entry_revpath_index(file.id()),
                "entry_storage is not frozen");
 
   EXPECT_DEATH(tree.get_sorted_path_components(),

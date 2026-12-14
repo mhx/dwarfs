@@ -145,6 +145,8 @@ class entry_handle_base {
   std::string name() const;
   std::size_t path_component_index() const;
   bool less_revpath(basic_entry_handle<mutability::const_> rhs) const;
+  // A smaller index implies `less_revpath()`, but equal indices imply nothing.
+  std::size_t revpath_index() const;
   file_size_t size() const;
   file_size_info size_info() const;
   entry_type type() const;

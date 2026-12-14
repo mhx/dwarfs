@@ -177,6 +177,10 @@ class entry_storage {
     return entry_impl_->entry_less_revpath(lhs, rhs);
   }
 
+  std::size_t entry_revpath_index(entry_id id) const {
+    return entry_impl_->entry_revpath_index(id);
+  }
+
   std::vector<std::string> get_sorted_path_components() const {
     return entry_impl_->get_sorted_path_components();
   }
@@ -445,6 +449,7 @@ class entry_storage {
                           std::function<void(entry_id)> const& f) const = 0;
     virtual entry_id find_in_dir(dir_id id, std::string_view name) const = 0;
     virtual bool entry_less_revpath(entry_id lhs, entry_id rhs) const = 0;
+    virtual std::size_t entry_revpath_index(entry_id id) const = 0;
     virtual std::vector<std::string> get_sorted_path_components() const = 0;
     virtual std::size_t get_path_component_index(entry_id id) const = 0;
     virtual bool has_bulk_compressed_path_components() const = 0;

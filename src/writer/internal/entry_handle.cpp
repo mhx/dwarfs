@@ -99,6 +99,11 @@ bool entry_handle_base<Mut>::less_revpath(const_entry_handle rhs) const {
 }
 
 template <mutability Mut>
+std::size_t entry_handle_base<Mut>::revpath_index() const {
+  return storage_->entry_revpath_index(self_id_);
+}
+
+template <mutability Mut>
 file_size_t entry_handle_base<Mut>::size() const {
   return this->storage().get_entry_size(self_id_);
 }
