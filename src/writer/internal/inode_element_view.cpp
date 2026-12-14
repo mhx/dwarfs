@@ -46,6 +46,10 @@ bool inode_element_view::order_less(size_t a, size_t b) const {
   return sa > sb || (sa == sb && fa.less_revpath(fb));
 }
 
+uint64_t inode_element_view::order_key(size_t i) const {
+  return static_cast<uint64_t>(sp_.raw_handle(i).any().size());
+}
+
 nilsimsa::hash_type const& inode_element_view::get_bits(size_t i) const {
   assert(i < hash_cache_.size());
   assert(hash_cache_[i] != nullptr);

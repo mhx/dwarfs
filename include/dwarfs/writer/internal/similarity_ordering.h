@@ -56,6 +56,11 @@ class similarity_element_view {
   // Canonical order: determines starting point, tie-breaking and the
   // order of elements with identical hashes.
   virtual bool order_less(size_t a, size_t b) const = 0;
+
+  // Primary key of the canonical order, which can be used to avoid most of the
+  // potentially expensive `order_less()` calls when sorting. Larger keys come
+  // first, i.e. `order_key(a) > order_key(b)` must imply `order_less(a, b)`.
+  virtual uint64_t order_key(size_t i) const = 0;
   virtual bitvec_type const& get_bits(size_t i) const = 0;
 
   // Release any internal cache. Only `order_less()` may be called after this.

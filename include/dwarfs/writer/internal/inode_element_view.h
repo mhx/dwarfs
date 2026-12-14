@@ -43,6 +43,7 @@ class inode_element_view final : public similarity_element_view {
                      fragment_category cat);
 
   bool order_less(size_t a, size_t b) const override;
+  uint64_t order_key(size_t i) const override;
 
   nilsimsa::hash_type const& get_bits(size_t i) const override;
   size_t release_hash_cache() override;
