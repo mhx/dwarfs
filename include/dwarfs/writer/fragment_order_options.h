@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -42,12 +43,13 @@ enum class fragment_order_mode {
 };
 
 struct fragment_order_options {
-  static constexpr size_t kDefaultNilsimsaPasses{8};
-  static constexpr size_t kDefaultNilsimsaWindow{24};
+  static constexpr unsigned kDefaultNilsimsaLevel{1};
+  static constexpr unsigned kMaxNilsimsaLevel{3};
 
   fragment_order_mode mode{fragment_order_mode::NONE};
-  size_t nilsimsa_passes{kDefaultNilsimsaPasses};
-  size_t nilsimsa_window{kDefaultNilsimsaWindow};
+  unsigned nilsimsa_level{kDefaultNilsimsaLevel};
+  std::optional<size_t> nilsimsa_passes{};
+  std::optional<size_t> nilsimsa_window{};
   uint64_t nilsimsa_seed{0};
   std::string explicit_order_file{};
   std::unordered_map<std::filesystem::path, size_t> explicit_order{};

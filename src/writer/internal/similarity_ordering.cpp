@@ -29,6 +29,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -53,6 +54,7 @@
 
 #include <fmt/format.h>
 
+#include <dwarfs/binary_literals.h>
 #include <dwarfs/compiler.h>
 #include <dwarfs/container/packed_int_vector.h>
 #include <dwarfs/error.h>
@@ -65,6 +67,7 @@
 namespace dwarfs::writer::internal {
 
 using namespace dwarfs::internal;
+using namespace dwarfs::binary_literals;
 
 namespace {
 
@@ -153,6 +156,15 @@ uint64_t mix_hash(hash_type const& hash) {
   }
 
   return k ^ (k >> 32);
+}
+
+unsigned rank_bits_for(size_t n) {
+  return static_cast<unsigned>(std::bit_width(n));
+}
+
+unsigned prefix_bits_for(size_t n) {
+  // Aim for 64--128 ranks per bucket on uniformly distributed prefixes.
+  return n <= exact_tail ? 0 : std::min(16U, rank_bits_for(n) - 7);
 }
 
 // The sort key split in two halves, followed by the index.
@@ -481,6 +493,15 @@ class sorted_projection {
            active_.capacity_in_bytes();
   }
 
+  static uint64_t estimate_usage_in_bytes(size_t n) {
+    constexpr uint64_t block_bytes = sizeof(uint64_t) + sizeof(rank_type) +
+                                     sizeof(uint64_t) + 2 * sizeof(rank_type);
+    auto const blocks = (uint64_t{n} + 63) / 64;
+    auto const directory = (uint64_t{1} << prefix_bits_for(n)) + 1;
+    return (uint64_t{n} * rank_bits_for(n) + 63) / 64 * sizeof(uint64_t) +
+           directory * sizeof(rank_type) + blocks * block_bytes;
+  }
+
   rank_type rank(rank_type pos) const { return ranks_.get(pos); }
 
   auto around(rank_type pos) const { return active_.around(pos); }
@@ -659,6 +680,46 @@ bool show_nilsimsa_progress(size_t hashes, size_t passes, size_t window) {
   constexpr uint64_t kMinEstimatedCandidates = 10'000'000;
   return uint64_t{hashes} * passes * (2 * window) >= kMinEstimatedCandidates;
 }
+
+// Defaults and budgets for automatic Nilsimsa parameters. The work is in units
+// of candidate comparisons. Each step of the walk costs about `passes * (2 *
+// window + kLookupCost)` units, as finding the current rank in a projection
+// costs about as much as scoring `kLookupCost` candidates.
+struct nilsimsa_level_defaults {
+  size_t passes;
+  size_t window;
+  uint64_t memory_budget;
+  uint64_t work_budget;
+};
+
+constexpr std::array<nilsimsa_level_defaults,
+                     fragment_order_options::kMaxNilsimsaLevel>
+    nilsimsa_levels{{
+        {
+            .passes = 8,
+            .window = 24,
+            .memory_budget = 256_MiB,
+            .work_budget = 4'000'000'000,
+        },
+        {
+            .passes = 16,
+            .window = 24,
+            .memory_budget = 512_MiB,
+            .work_budget = 8'000'000'000,
+        },
+        {
+            .passes = 32,
+            .window = 128,
+            .memory_budget = 1_GiB,
+            .work_budget = 24'000'000'000,
+        },
+    }};
+
+constexpr uint64_t kLookupCost = 20;
+
+// Going below these makes the ordering much worse.
+constexpr size_t kMinAutoPasses = 4;
+constexpr size_t kMinAutoWindow = 8;
 
 struct walk_state {
   std::span<hash_type const* const> hashes;
@@ -984,15 +1045,11 @@ order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
     passes = 1;
   }
 
-  auto const bits = static_cast<uint8_t>(std::bit_width(n));
+  auto const bits = rank_bits_for(n);
 
   result.rank_bits = bits;
   result.key_bits = 64 - bits;
-
-  // Aim for 64--128 ranks per bucket on uniformly distributed prefixes.
-  if (!small) {
-    result.prefix_bits = std::min(16U, static_cast<unsigned>(bits - 7));
-  }
+  result.prefix_bits = prefix_bits_for(n);
 
   using clock = std::chrono::steady_clock;
 
@@ -1059,6 +1116,68 @@ order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
 
   return result;
 }
+
+nilsimsa_parameters
+resolve_nilsimsa_parameters(size_t unique_hashes, unsigned level,
+                            std::optional<size_t> passes,
+                            std::optional<size_t> window) {
+  if (level < 1 || level > nilsimsa_levels.size()) {
+    throw std::invalid_argument(
+        fmt::format("invalid Nilsimsa level: {}", level));
+  }
+
+  auto const& defaults = nilsimsa_levels[level - 1];
+  auto const n = std::max<uint64_t>(unique_hashes, 1);
+  nilsimsa_parameters rv;
+
+  if (passes) {
+    rv.passes = *passes;
+    rv.passes_source = nilsimsa_parameters::source::option;
+  } else {
+    auto const max_passes =
+        defaults.memory_budget / sorted_projection::estimate_usage_in_bytes(n);
+    rv.passes = std::max(std::min<size_t>(kMinAutoPasses, defaults.passes),
+                         std::min<size_t>(max_passes, defaults.passes));
+    rv.passes_source = rv.passes < defaults.passes
+                           ? nilsimsa_parameters::source::memory_budget
+                           : nilsimsa_parameters::source::level;
+  }
+
+  if (window) {
+    rv.window = *window;
+    rv.window_source = nilsimsa_parameters::source::option;
+  } else {
+    auto const step_work =
+        defaults.work_budget / (n * std::max<uint64_t>(rv.passes, 1));
+    auto const max_window =
+        step_work > kLookupCost ? (step_work - kLookupCost) / 2 : 0;
+    rv.window = std::max(std::min<size_t>(kMinAutoWindow, defaults.window),
+                         std::min<size_t>(max_window, defaults.window));
+    rv.window_source = rv.window < defaults.window
+                           ? nilsimsa_parameters::source::work_budget
+                           : nilsimsa_parameters::source::level;
+  }
+
+  return rv;
+}
+
+namespace {
+
+std::string_view to_string(nilsimsa_parameters::source src) {
+  switch (src) {
+  case nilsimsa_parameters::source::level:
+    return "level default";
+  case nilsimsa_parameters::source::option:
+    return "explicit";
+  case nilsimsa_parameters::source::memory_budget:
+    return "limited by memory budget";
+  case nilsimsa_parameters::source::work_budget:
+    return "limited by work budget";
+  }
+  return "unknown";
+}
+
+} // namespace
 
 template <typename LoggerPolicy>
 class similarity_ordering_ final : public similarity_ordering::impl {
@@ -1226,9 +1345,19 @@ void similarity_ordering_<LoggerPolicy>::order_impl(
 
     preparing.reset();
 
+    auto const params = resolve_nilsimsa_parameters(index.size(), opts_.level,
+                                                    opts_.passes, opts_.window);
+
+    LOG_INFO << opts_.context
+             << fmt::format("using Nilsimsa level {} for {} unique hashes: "
+                            "passes={} ({}), window={} ({})",
+                            opts_.level, index.size(), params.passes,
+                            to_string(params.passes_source), params.window,
+                            to_string(params.window_source));
+
     auto tv = LOG_TIMED_VERBOSE;
-    res = order_nilsimsa_hashes(hashes, opts_.passes, opts_.window, opts_.seed,
-                                opts_.prog, opts_.context);
+    res = order_nilsimsa_hashes(hashes, params.passes, params.window,
+                                opts_.seed, opts_.prog, opts_.context);
     tv << opts_.context << "nilsimsa ordering: " << index.size()
        << " unique hashes, " << res.comparisons << " comparisons, distance "
        << res.total_distance;

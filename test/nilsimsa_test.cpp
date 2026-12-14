@@ -26,9 +26,11 @@
 #include <bit>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -284,6 +286,79 @@ TEST(nilsimsa_ordering, invalid_options) {
   EXPECT_THROW(order_nilsimsa_hashes(empty, 33, 8), std::invalid_argument);
   EXPECT_THROW(order_nilsimsa_hashes(empty, 8, 0), std::invalid_argument);
   EXPECT_THROW(order_nilsimsa_hashes(empty, 8, 129), std::invalid_argument);
+}
+
+TEST(nilsimsa_ordering, automatic_parameters) {
+  using source = nilsimsa_parameters::source;
+
+  auto const resolve = [](size_t n, unsigned level,
+                          std::optional<size_t> passes = std::nullopt,
+                          std::optional<size_t> window = std::nullopt) {
+    auto const p = resolve_nilsimsa_parameters(n, level, passes, window);
+    return std::pair{p.passes, p.window};
+  };
+
+  // Up to a few million hashes, the levels use their defaults.
+  for (size_t n : {0, 1, 1'000, 1'000'000, 2'000'000}) {
+    EXPECT_EQ(resolve(n, 1), std::pair(size_t{8}, size_t{24})) << n;
+    EXPECT_EQ(resolve(n, 2), std::pair(size_t{16}, size_t{24})) << n;
+    EXPECT_EQ(resolve(n, 3), std::pair(size_t{32}, size_t{128})) << n;
+  }
+
+  {
+    auto const p = resolve_nilsimsa_parameters(1'000'000, 3);
+    EXPECT_EQ(p.passes_source, source::level);
+    EXPECT_EQ(p.window_source, source::level);
+  }
+
+  // Larger inputs reduce the window first, then the passes...
+  EXPECT_EQ(resolve(5'000'000, 3), std::pair(size_t{32}, size_t{65}));
+
+  {
+    auto const p = resolve_nilsimsa_parameters(12'000'000, 3);
+    EXPECT_EQ(p.passes, 25U);
+    EXPECT_EQ(p.window, 30U);
+    EXPECT_EQ(p.passes_source, source::memory_budget);
+    EXPECT_EQ(p.window_source, source::work_budget);
+  }
+
+  EXPECT_EQ(resolve(12'000'000, 2), std::pair(size_t{12}, size_t{17}));
+  EXPECT_EQ(resolve(12'000'000, 1), std::pair(size_t{6}, size_t{17}));
+
+  // ...but never below the minimum.
+  for (unsigned level = 1; level <= 3; ++level) {
+    EXPECT_EQ(resolve(200'000'000, level), std::pair(size_t{4}, size_t{8}));
+  }
+
+  // The passes never increase with the number of hashes. The window may
+  // increase slightly when the passes are reduced.
+  for (unsigned level = 1; level <= 3; ++level) {
+    auto const defaults = resolve(1, level);
+    auto prev = defaults;
+    for (size_t n = 2; n < 300'000'000; n += std::max<size_t>(1, n / 3)) {
+      auto const cur = resolve(n, level);
+      EXPECT_LE(cur.first, prev.first) << level << " " << n;
+      EXPECT_LE(cur.second, defaults.second) << level << " " << n;
+      prev = cur;
+    }
+  }
+
+  // Explicit values are always used as-is...
+  {
+    auto const p = resolve_nilsimsa_parameters(200'000'000, 3, 32, 128);
+    EXPECT_EQ(p.passes, 32U);
+    EXPECT_EQ(p.window, 128U);
+    EXPECT_EQ(p.passes_source, source::option);
+    EXPECT_EQ(p.window_source, source::option);
+  }
+
+  // ...and the other value is determined based on them.
+  EXPECT_EQ(resolve(12'000'000, 3, 32), std::pair(size_t{32}, size_t{21}));
+  EXPECT_EQ(resolve(12'000'000, 1, std::nullopt, 64),
+            std::pair(size_t{6}, size_t{64}));
+
+  EXPECT_THROW(resolve_nilsimsa_parameters(1'000, 0), std::invalid_argument);
+  EXPECT_THROW(resolve_nilsimsa_parameters(1'000, 4), std::invalid_argument);
 }
 
 namespace {

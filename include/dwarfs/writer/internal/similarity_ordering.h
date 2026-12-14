@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -71,10 +72,25 @@ class similarity_element_view {
 struct similarity_ordering_options {
   std::string context;
   progress* prog{nullptr};
-  size_t passes{fragment_order_options::kDefaultNilsimsaPasses};
-  size_t window{fragment_order_options::kDefaultNilsimsaWindow};
+  unsigned level{fragment_order_options::kDefaultNilsimsaLevel};
+  std::optional<size_t> passes;
+  std::optional<size_t> window;
   uint64_t seed{0};
 };
+
+struct nilsimsa_parameters {
+  enum class source { level, option, memory_budget, work_budget };
+
+  size_t passes{0};
+  size_t window{0};
+  source passes_source{source::level};
+  source window_source{source::level};
+};
+
+nilsimsa_parameters
+resolve_nilsimsa_parameters(size_t unique_hashes, unsigned level,
+                            std::optional<size_t> passes = std::nullopt,
+                            std::optional<size_t> window = std::nullopt);
 
 // Order canonical ranks using their caller-owned fingerprints.
 struct nilsimsa_ordering_result {

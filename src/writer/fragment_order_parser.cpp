@@ -88,18 +88,25 @@ fragment_order_parser::parse(std::string_view arg) const {
                    << "' is deprecated and ignored";
         }
       }
-      rv.nilsimsa_passes =
-          om.get_size("passes", fragment_order_options::kDefaultNilsimsaPasses);
-      rv.nilsimsa_window =
-          om.get_size("window", fragment_order_options::kDefaultNilsimsaWindow);
+      rv.nilsimsa_level = om.get<unsigned>(
+          "level", fragment_order_options::kDefaultNilsimsaLevel);
+      rv.nilsimsa_passes = om.get_optional<size_t>("passes");
+      rv.nilsimsa_window = om.get_optional<size_t>("window");
       rv.nilsimsa_seed = om.get<uint64_t>("seed", uint64_t{0});
-      if (rv.nilsimsa_passes < 1 || rv.nilsimsa_passes > 32) {
+      if (rv.nilsimsa_level < 1 ||
+          rv.nilsimsa_level > fragment_order_options::kMaxNilsimsaLevel) {
         throw std::runtime_error(
-            fmt::format("invalid passes value: {}", rv.nilsimsa_passes));
+            fmt::format("invalid level value: {}", rv.nilsimsa_level));
       }
-      if (rv.nilsimsa_window < 1 || rv.nilsimsa_window > 128) {
+      if (rv.nilsimsa_passes &&
+          (*rv.nilsimsa_passes < 1 || *rv.nilsimsa_passes > 32)) {
         throw std::runtime_error(
-            fmt::format("invalid window value: {}", rv.nilsimsa_window));
+            fmt::format("invalid passes value: {}", *rv.nilsimsa_passes));
+      }
+      if (rv.nilsimsa_window &&
+          (*rv.nilsimsa_window < 1 || *rv.nilsimsa_window > 128)) {
+        throw std::runtime_error(
+            fmt::format("invalid window value: {}", *rv.nilsimsa_window));
       }
     } break;
 
@@ -147,10 +154,17 @@ fragment_order_parser::to_string(fragment_order_options const& opts) const {
   case fragment_order_mode::SIMILARITY:
     return "similarity";
 
-  case fragment_order_mode::NILSIMSA:
-    return fmt::format("nilsimsa:passes={}:window={}:seed={}",
-                       opts.nilsimsa_passes, opts.nilsimsa_window,
-                       opts.nilsimsa_seed);
+  case fragment_order_mode::NILSIMSA: {
+    auto rv = fmt::format("nilsimsa:level={}", opts.nilsimsa_level);
+    if (opts.nilsimsa_passes) {
+      rv += fmt::format(":passes={}", *opts.nilsimsa_passes);
+    }
+    if (opts.nilsimsa_window) {
+      rv += fmt::format(":window={}", *opts.nilsimsa_window);
+    }
+    rv += fmt::format(":seed={}", opts.nilsimsa_seed);
+    return rv;
+  }
 
   case fragment_order_mode::EXPLICIT:
     return fmt::format("explicit:file={}", opts.explicit_order_file);
