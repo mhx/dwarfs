@@ -1076,7 +1076,7 @@ auto similarity_ordering_<LoggerPolicy>::find_duplicates(
   duplicates_map dm;
 
   {
-    auto tt = LOG_TIMED_TRACE;
+    auto tv = LOG_TIMED_VERBOSE;
 
     // Break ties canonically, so each group of identical hashes starts with
     // its canonical representative and is already in canonical order.
@@ -1090,11 +1090,11 @@ auto similarity_ordering_<LoggerPolicy>::find_duplicates(
           nilsimsa_preparation_context::phase::finding_duplicates);
     }
 
-    tt << opts_.context << "sort index of " << index.size() << " elements";
+    tv << opts_.context << "sort index of " << index.size() << " elements";
   }
 
   {
-    auto tt = LOG_TIMED_TRACE;
+    auto tv = LOG_TIMED_VERBOSE;
 
     if (!index.empty()) {
       auto src = index.begin();
@@ -1111,7 +1111,7 @@ auto similarity_ordering_<LoggerPolicy>::find_duplicates(
       index.erase(++dst, index.end());
     }
 
-    tt << opts_.context << "find duplicates: " << index.size() << " unique / "
+    tv << opts_.context << "find duplicates: " << index.size() << " unique / "
        << dm.size() << " groups";
   }
 
