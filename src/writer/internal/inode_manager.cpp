@@ -394,6 +394,7 @@ auto inode_manager_<LoggerPolicy>::ordered_span(fragment_category cat,
     similarity_ordering_options soo;
     soo.context = prefix;
     soo.prog = &prog_;
+    soo.level = opts.nilsimsa_level;
     soo.passes = opts.nilsimsa_passes;
     soo.window = opts.nilsimsa_window;
     soo.seed = opts.nilsimsa_seed;

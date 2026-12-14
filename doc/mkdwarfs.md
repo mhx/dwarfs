@@ -493,8 +493,9 @@ Most other options are concerned with compression tuning:
   typically better than `similarity`, but can be significantly slower to
   determine a good ordering. Ordering uses a deterministic locality-sensitive
   algorithm with bounded candidate searches, which also scales to large numbers
-  of unique files. The `passes` and `window` options trade time and memory
-  for compression quality. See [Nilsimsa Ordering](#nilsimsa-ordering)
+  of unique files. The `level` option selects how much time and memory to
+  trade for compression quality, the `passes` and `window` options allow for
+  more fine-grained control. See [Nilsimsa Ordering](#nilsimsa-ordering)
   for details. The legacy `max-children` and `max-cluster-size` options are
   deprecated and will be ignored with a warning. They will be removed in a
   future release.
@@ -1509,29 +1510,48 @@ step, the closest remaining entries in each sorted projection are considered as
 candidates, scored using the full 256-bit Hamming distance with canonical rank
 as tie-breaker. The final 256 entries are searched exhaustively.
 
-The defaults are a good compromise between speed and quality, although higher
-compression level defaults can use more aggressive settings.
+- `level` (1–3, default 1) selects the defaults for `passes` and `window`, and
+  the budgets for memory and time used to adjust these defaults for very large
+  inputs. Compression levels 8 and 9 use levels 2 and 3, respectively. All
+  other compression levels use level 1.
 
-- `passes` (1–32, default 8) sets the number of projections. More projections
-  increase memory use and candidate diversity.
+- `passes` (1–32) sets the number of projections. More projections increase
+  memory use and candidate diversity.
 
-- `window` (1–128, default 24) sets the number of entries examined on each
-  side of the current fingerprint, in each projection. Increasing the window
-  costs time but does not increase projection storage.
+- `window` (1–128) sets the number of entries examined on each side of the
+  current fingerprint, in each projection. Increasing the window costs time
+  but does not increase projection storage.
 
 - `seed` (unsigned 64-bit integer, default 0) selects the seed for the random
   number generator used to generate the projection sequence. Changing the seed
   can produce different orderings, but the same seed will always produce the
   same ordering.
 
+Unless `passes` and `window` are set explicitly, they are determined by the
+level and the number of distinct fingerprints:
+
+| level | `passes` | `window` | memory budget | work budget |
+|------:|---------:|---------:|--------------:|------------:|
+|     1 |        8 |       24 |       256 MiB |          4G |
+|     2 |       16 |       24 |       512 MiB |          8G |
+|     3 |       32 |      128 |         1 GiB |         24G |
+
+`passes` is reduced if the projections would otherwise need more memory than
+the budget. `window` is reduced if the work, i.e. the estimated number of
+candidate comparisons, would exceed the budget. Neither is reduced below 4
+`passes` and a `window` of 8, though, as the ordering would get much worse.
+Up to a few million distinct fingerprints, the defaults are used. If only one
+of `passes` and `window` is set explicitly, the other one is still determined
+automatically by the level.
+
 For example, `--order=nilsimsa:passes=24:window=32` searches more candidates
 for potentially better compression. The deprecated `max-children` and
 `max-cluster-size` options are accepted for compatibility but ignored with a
 warning. They will be removed in a future release.
 
-For fixed options, run-time is O(n log n), where n is the number of distinct
-fingerprints. The storage is approximately `bit_width(n) + 3.5` bits per
-rank per projection, plus the directory and allocation rounding.
+For fixed `passes` and `window`, run-time is O(n log n), where n is the number
+of distinct fingerprints. The storage is approximately `bit_width(n) + 3.5` bits
+per rank per projection, plus the directory and allocation rounding.
 Ordering is single-threaded per category.
 
 ## MEMORY USAGE
