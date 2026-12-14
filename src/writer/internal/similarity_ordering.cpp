@@ -131,6 +131,60 @@ DWARFS_FORCE_INLINE void prefetch([[maybe_unused]] void const* p) {
 #endif
 }
 
+// Sort `index` by descending `key()`, and by `less()` among equal keys.
+// Calling `less()` is *much* more expensive than using the key where
+// possible, so this speeds up the sort significantly.
+//
+// Each key is packed into one integer together with its index. Keys too large
+// to fit are saturated. This makes them compare equal, so `less()` still
+// orders them correctly. Returns the number of elements with equal keys.
+template <typename Index, typename KeyFn, typename LessFn>
+size_t sort_by_key(Index& index, KeyFn const& key, LessFn const& less) {
+  uint64_t max_index{0};
+
+  for (auto i : index) {
+    max_index = std::max<uint64_t>(max_index, i);
+  }
+
+  auto const index_bits = static_cast<unsigned>(std::bit_width(max_index));
+  auto const index_mask = (uint64_t{1} << index_bits) - 1;
+  auto const max_key = ~uint64_t{0} >> index_bits;
+  std::vector<uint64_t> entries;
+
+  entries.reserve(index.size());
+
+  for (auto i : index) {
+    auto const k = std::min<uint64_t>(key(i), max_key);
+    entries.push_back(((max_key - k) << index_bits) | i);
+  }
+
+  std::ranges::sort(entries);
+
+  size_t ties{0};
+
+  for (auto first = entries.begin(); first != entries.end();) {
+    auto const k = *first >> index_bits;
+    auto const last = std::find_if(first + 1, entries.end(), [&](auto e) {
+      return (e >> index_bits) != k;
+    });
+
+    if (last - first > 1) {
+      std::ranges::sort(first, last, [&](auto a, auto b) {
+        return less(a & index_mask, b & index_mask);
+      });
+      ties += last - first;
+    }
+
+    first = last;
+  }
+
+  for (size_t i = 0; i < entries.size(); ++i) {
+    index[i] = entries[i] & index_mask;
+  }
+
+  return ties;
+}
+
 // Fixed SplitMix64 stream and Fisher-Yates shuffle
 inline uint64_t next_random(uint64_t& state) {
   auto z = (state += 0x9e3779b97f4a7c15ULL);
@@ -1093,7 +1147,14 @@ void similarity_ordering_<LoggerPolicy>::order_impl(
   }
 
   // Canonical starting order and deterministic tie-breaking.
-  sort_index(index, [&ev](auto a, auto b) { return ev.order_less(a, b); });
+  {
+    auto tv = LOG_TIMED_VERBOSE;
+    auto const ties = sort_by_key(
+        index, [&ev](auto i) { return ev.order_key(i); },
+        [&ev](auto a, auto b) { return ev.order_less(a, b); });
+    tv << opts_.context << "sorted " << index.size() << " unique hashes, "
+       << ties << " with equal keys";
+  }
 
   if (preparing) {
     preparing->update(nilsimsa_preparation_context::phase::caching);
