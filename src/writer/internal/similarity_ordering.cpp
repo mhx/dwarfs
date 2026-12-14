@@ -55,6 +55,7 @@
 
 #include <dwarfs/compiler.h>
 #include <dwarfs/container/packed_int_vector.h>
+#include <dwarfs/error.h>
 #include <dwarfs/logger.h>
 
 #include <dwarfs/internal/worker_group.h>
@@ -144,55 +145,67 @@ DWARFS_FORCE_INLINE void prefetch_hash(hash_type const& hash) {
   prefetch(p + sizeof(hash_type) - 1);
 }
 
-// Sort `index` by descending `key()`, and by `less()` among equal keys.
-// Calling `less()` is *much* more expensive than using the key where
-// possible, so this speeds up the sort significantly.
-//
-// Each key is packed into one integer together with its index. Keys too large
-// to fit are saturated. This makes them compare equal, so `less()` still
-// orders them correctly. Returns the number of elements with equal keys.
-template <typename Index, typename KeyFn, typename LessFn>
-size_t sort_by_key(Index& index, KeyFn const& key, LessFn const& less) {
-  uint64_t max_index{0};
+// The sort key split in two halves, followed by the index.
+using sort_key_entry = std::array<uint32_t, 3>;
 
-  for (auto i : index) {
-    max_index = std::max<uint64_t>(max_index, i);
+// Type-erased index comparison, so the sorting code is only generated once.
+struct sort_key_less {
+  void const* less;
+  bool (*call)(void const* less, uint32_t a, uint32_t b);
+
+  bool operator()(sort_key_entry const& a, sort_key_entry const& b) const {
+    return call(less, a[2], b[2]);
   }
+};
 
-  auto const index_bits = static_cast<unsigned>(std::bit_width(max_index));
-  auto const index_mask = (uint64_t{1} << index_bits) - 1;
-  auto const max_key = ~uint64_t{0} >> index_bits;
-  std::vector<uint64_t> entries;
-
-  entries.reserve(index.size());
-
-  for (auto i : index) {
-    auto const k = std::min<uint64_t>(key(i), max_key);
-    entries.push_back(((max_key - k) << index_bits) | i);
-  }
-
+DWARFS_NOINLINE size_t sort_key_entries(std::vector<sort_key_entry>& entries,
+                                        sort_key_less const& less) {
   std::ranges::sort(entries);
 
   size_t ties{0};
 
   for (auto first = entries.begin(); first != entries.end();) {
-    auto const k = *first >> index_bits;
-    auto const last = std::find_if(first + 1, entries.end(), [&](auto e) {
-      return (e >> index_bits) != k;
-    });
+    auto const last =
+        std::find_if(first + 1, entries.end(), [&](auto const& e) {
+          return e[0] != (*first)[0] || e[1] != (*first)[1];
+        });
 
     if (last - first > 1) {
-      std::ranges::sort(first, last, [&](auto a, auto b) {
-        return less(a & index_mask, b & index_mask);
-      });
+      std::ranges::sort(first, last, less);
       ties += last - first;
     }
 
     first = last;
   }
 
+  return ties;
+}
+
+// Sort `index` by ascending `key()`, and by `less()` for equal keys. A smaller
+// key must imply `less()`. Calling `less()` is *much* more expensive than
+// using the key where possible, so this speeds up the sort significantly.
+// Returns the number of elements with equal keys.
+template <typename Index, typename KeyFn, typename LessFn>
+size_t sort_by_key(Index& index, KeyFn const& key, LessFn const& less) {
+  std::vector<sort_key_entry> entries;
+
+  entries.reserve(index.size());
+
+  for (auto const i : index) {
+    assert(i <= std::numeric_limits<uint32_t>::max());
+    auto const k = key(i);
+    entries.push_back({static_cast<uint32_t>(k >> 32), static_cast<uint32_t>(k),
+                       static_cast<uint32_t>(i)});
+  }
+
+  auto const ties = sort_key_entries(
+      entries,
+      {.less = &less, .call = [](void const* p, uint32_t a, uint32_t b) {
+         return (*static_cast<LessFn const*>(p))(a, b);
+       }});
+
   for (size_t i = 0; i < entries.size(); ++i) {
-    index[i] = entries[i] & index_mask;
+    index[i] = entries[i][2];
   }
 
   return ties;

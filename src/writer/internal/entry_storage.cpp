@@ -2366,6 +2366,24 @@ class entry_storage_ final : public entry_storage::entry_impl {
     }
   }
 
+  std::size_t entry_revpath_index(entry_id id) const override {
+    TRACE_CALL;
+
+    if constexpr (is_mutable) {
+      mutable_panic();
+    } else {
+#ifdef DWARFS_HANDLE_NATIVE_PATHS
+      // Native paths are compared as strings, so there's no useful index.
+      if (shared_.native_path_component_count() > 0) {
+        return 0;
+      }
+#endif
+
+      // This is what `entry_less_revpath()` compares first.
+      return get_path_storage_index_impl(id);
+    }
+  }
+
   std::vector<std::string> get_sorted_path_components() const override {
     TRACE_CALL;
 
@@ -3617,6 +3635,10 @@ class synchronized_entry_storage_ final : public entry_storage::entry_impl {
 
   bool entry_less_revpath(entry_id lhs, entry_id rhs) const override {
     return impl_.lock()->entry_less_revpath(lhs, rhs);
+  }
+
+  std::size_t entry_revpath_index(entry_id id) const override {
+    return impl_.lock()->entry_revpath_index(id);
   }
 
   std::vector<std::string> get_sorted_path_components() const override {
