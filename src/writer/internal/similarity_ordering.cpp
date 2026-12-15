@@ -114,8 +114,8 @@ DWARFS_FORCE_INLINE int distance_neon(hash_type const& a, hash_type const& b) {
 #endif
 
 using rank_type = uint32_t;
-constexpr auto invalid_rank = std::numeric_limits<rank_type>::max();
-constexpr size_t exact_tail = 256;
+constexpr auto kInvalidRank = std::numeric_limits<rank_type>::max();
+constexpr size_t kExactTail = 256;
 
 // Prefetch distances for the two dependent loads needed to score a candidate,
 // in number of candidates, for the hash pointer and the hash it points to.
@@ -164,7 +164,7 @@ unsigned rank_bits_for(size_t n) {
 
 unsigned prefix_bits_for(size_t n) {
   // Aim for 64--128 ranks per bucket on uniformly distributed prefixes.
-  return n <= exact_tail ? 0 : std::min(16U, rank_bits_for(n) - 7);
+  return n <= kExactTail ? 0 : std::min(16U, rank_bits_for(n) - 7);
 }
 
 // The sort key split in two halves, followed by the index.
@@ -349,11 +349,11 @@ class active_positions {
  public:
   explicit active_positions(size_t n)
       : blocks_{n / 64 + (n % 64 != 0)} {
-    assert(n != 0 && n <= invalid_rank);
+    assert(n != 0 && n <= kInvalidRank);
 
     for (rank_type i = 0; i < blocks_.size(); ++i) {
-      blocks_[i] = {~UINT64_C(0), i == 0 ? invalid_rank : i - 1,
-                    i + 1 == blocks_.size() ? invalid_rank : i + 1};
+      blocks_[i] = {~UINT64_C(0), i == 0 ? kInvalidRank : i - 1,
+                    i + 1 == blocks_.size() ? kInvalidRank : i + 1};
     }
 
     if (auto const tail = n % 64; tail != 0) {
@@ -371,11 +371,11 @@ class active_positions {
     b.mask &= ~(uint64_t{1} << (pos % 64));
 
     if (b.mask == 0) {
-      if (b.prev != invalid_rank) {
+      if (b.prev != kInvalidRank) {
         blocks_[b.prev].next = b.next;
       }
 
-      if (b.next != invalid_rank) {
+      if (b.next != kInvalidRank) {
         blocks_[b.next].prev = b.prev;
       }
 
@@ -399,7 +399,7 @@ class active_positions {
   template <bool Forward>
   rank_type take(cursor& c, rank_type end) const {
     if (c.mask == 0) {
-      if (c.block_index == invalid_rank) {
+      if (c.block_index == kInvalidRank) {
         return end;
       }
 
@@ -407,7 +407,7 @@ class active_positions {
 
       c.block_index = Forward ? b.next : b.prev;
 
-      if (c.block_index == invalid_rank) {
+      if (c.block_index == kInvalidRank) {
         return end;
       }
 
@@ -443,8 +443,8 @@ class active_positions {
 class sorted_projection {
  public:
   // Trades 12 bytes of block key per block for a shorter scan per lookup.
-  static constexpr unsigned block_bits = 6;
-  static constexpr size_t block_size = size_t{1} << block_bits;
+  static constexpr unsigned kBlockBits = 6;
+  static constexpr size_t kBlockSize = size_t{1} << kBlockBits;
 
   template <typename HashAt>
   sorted_projection(std::vector<uint64_t> const& keys,
@@ -454,7 +454,7 @@ class sorted_projection {
       , prefix_bits_{prefix_bits}
       , ranks_(rank_bits, keys.size())
       , directory_((size_t{1} << prefix_bits) + 1)
-      , block_keys_((keys.size() + block_size - 1) / block_size)
+      , block_keys_((keys.size() + kBlockSize - 1) / kBlockSize)
       , block_ranks_(block_keys_.size())
       , active_{keys.size()} {
     auto const rank_mask = (uint64_t{1} << rank_bits) - 1;
@@ -479,7 +479,7 @@ class sorted_projection {
     // The sort keys only keep the leading key bits, so we need to project
     // the first entry of each block again.
     for (size_t i = 0; i < block_keys_.size(); ++i) {
-      auto const rank = ranks_.get(i * block_size);
+      auto const rank = ranks_.get(i * kBlockSize);
       block_keys_[i] = project(hash_at(rank));
       block_ranks_[i] = rank;
     }
@@ -494,12 +494,12 @@ class sorted_projection {
   }
 
   static uint64_t estimate_usage_in_bytes(size_t n) {
-    constexpr uint64_t block_bytes = sizeof(uint64_t) + sizeof(rank_type) +
+    constexpr uint64_t kBlockBytes = sizeof(uint64_t) + sizeof(rank_type) +
                                      sizeof(uint64_t) + 2 * sizeof(rank_type);
     auto const blocks = (uint64_t{n} + 63) / 64;
     auto const directory = (uint64_t{1} << prefix_bits_for(n)) + 1;
     return (uint64_t{n} * rank_bits_for(n) + 63) / 64 * sizeof(uint64_t) +
-           directory * sizeof(rank_type) + blocks * block_bytes;
+           directory * sizeof(rank_type) + blocks * kBlockBytes;
   }
 
   rank_type rank(rank_type pos) const { return ranks_.get(pos); }
@@ -526,8 +526,8 @@ class sorted_projection {
     // Find the last block in the bucket's range whose first entry does not
     // sort after the rank. The first block always qualifies and never needs
     // to be compared.
-    auto lo = size_t{directory_[bucket]} / block_size;
-    auto hi = (size_t{directory_[bucket + 1]} - 1) / block_size;
+    auto lo = size_t{directory_[bucket]} / kBlockSize;
+    auto hi = (size_t{directory_[bucket + 1]} - 1) / kBlockSize;
 
     while (lo < hi) {
       auto const mid = lo + (hi - lo + 1) / 2;
@@ -539,12 +539,12 @@ class sorted_projection {
       }
     }
 
-    auto pos = lo * block_size;
+    auto pos = lo * kBlockSize;
 
     // A rank is present even after it has been marked inactive.
     while (ranks_.get(pos) != rank) {
       ++pos;
-      assert(pos < std::min((lo + 1) * block_size, ranks_.size()));
+      assert(pos < std::min((lo + 1) * kBlockSize, ranks_.size()));
     }
 
     return static_cast<rank_type>(pos);
@@ -741,7 +741,7 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
   auto const end = static_cast<rank_type>(s.hashes.size());
   rank_type current = 0;
   std::vector<rank_type> candidates;
-  candidates.reserve(std::max(s.lists.size() * 2 * s.window, exact_tail));
+  candidates.reserve(std::max(s.lists.size() * 2 * s.window, kExactTail));
 
   for (;;) {
     s.result.order.push_back(current);
@@ -757,7 +757,7 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
       break;
     }
 
-    rank_type best = invalid_rank;
+    rank_type best = kInvalidRank;
     int best_distance = std::numeric_limits<int>::max();
     auto const& query = hash_at(current);
 
@@ -771,7 +771,7 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
       }
     };
 
-    auto const exact = remaining <= exact_tail;
+    auto const exact = remaining <= kExactTail;
     // Once in the exact tail, only the first projection is ever consulted.
     auto const num_lists = exact ? size_t{1} : s.lists.size();
     std::array<active_positions::cursor, 32> left, right;
@@ -838,7 +838,7 @@ DWARFS_FORCE_INLINE void walk_impl(walk_state& s) {
 
     s.result.comparisons += count;
 
-    assert(best != invalid_rank);
+    assert(best != kInvalidRank);
     s.result.total_distance += best_distance;
     current = best;
   }
@@ -1029,7 +1029,7 @@ order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
     throw std::invalid_argument("invalid Nilsimsa ordering parameters");
   }
 
-  if (n > invalid_rank) {
+  if (n > kInvalidRank) {
     throw std::length_error("too many Nilsimsa ranks");
   }
 
@@ -1039,7 +1039,7 @@ order_nilsimsa_hashes(std::span<std::array<uint64_t, 4> const* const> hashes,
     return result;
   }
 
-  bool const small = n <= exact_tail;
+  bool const small = n <= kExactTail;
 
   if (small) {
     passes = 1;
