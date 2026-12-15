@@ -1072,14 +1072,12 @@ and LZMA columns show to what fraction it is possible to reduce the
 metadata size by additional compression. That fraction is relative to
 the corresponding packing option.
 
-    ---------|---------------|-----------|---------|---------
-     Packing | Metadata Size | Relative  | ZSTD    | LZMA
-    ---------|---------------|-----------|---------|---------
-     auto    |     5,301,177 |   100.00% |  57.33% |  49.29%
-     all     |     4,952,859 |    93.43% |  50.46% |  46.45%
-     none    |     6,337,294 |   119.55% |  47.70% |  41.37%
-     plain   |     6,430,275 |   121.30% |  48.36% |  41.37%
-    ---------|---------------|-----------|---------|---------
+| Packing | Metadata Size | Relative |   ZSTD |   LZMA |
+|---------|--------------:|---------:|-------:|-------:|
+| auto    |     5,301,177 |  100.00% | 57.33% | 49.29% |
+| all     |     4,952,859 |   93.43% | 50.46% | 46.45% |
+| none    |     6,337,294 |  119.55% | 47.70% | 41.37% |
+| plain   |     6,430,275 |  121.30% | 48.36% | 41.37% |
 
 So, the default (`auto`) is roughly 20% smaller than not using any
 packing (`none` or `plain`). Enabling `all` packing options doesn't
@@ -1596,13 +1594,11 @@ entry to store the owner.
 How much this ends up costing per file depends mostly on your input. Here are
 three examples, all built with `-l9`, but with compression itself disabled:
 
-    -----------|------------|------------|----------|----------|----------
-     Data Set  |      Files |     Inodes |  Storage | Per File | Peak Mem
-    -----------|------------|------------|----------|----------|----------
-     perl      |  1,927,501 |    144,675 |   77 MiB |     42 B |  220 MiB
-     debian    |    244,236 |    219,699 |   36 MiB |    156 B |  165 MiB
-     wiki      | 14,257,665 | 12,431,814 | 2471 MiB |    182 B |  2.7 GiB
-    -----------|------------|------------|----------|----------|----------
+| Data Set |      Files |     Inodes |  Storage | Per File | Peak Mem |
+|----------|-----------:|-----------:|---------:|---------:|---------:|
+| perl     |  1,927,501 |    144,675 |   77 MiB |     42 B |  220 MiB |
+| debian   |    244,236 |    219,699 |   36 MiB |    156 B |  165 MiB |
+| wiki     | 14,257,665 | 12,431,814 | 2471 MiB |    182 B |  2.7 GiB |
 
 "Peak Mem" is the largest amount of memory allocated by `mkdwarfs` at any
 point in the build. Resident memory can differ from this, depending on how
@@ -1628,14 +1624,11 @@ entry storage at the start of segmenting is typically smaller. It grows
 during segmenting as the segmenter finds chunks of duplicate data and needs
 to store these chunks in memory.
 
-    -----------|----------|----------|----------|----------
-     Data Set  | Start of segmenting |  End of Segmenting
-               |  Storage | Per File |  Storage | Per File
-    -----------|----------|----------|----------|----------
-     perl      |   65 MiB |     35 B |   75 MiB |     41 B
-     debian    |   16 MiB |     69 B |   18 MiB |     77 B
-     wiki      | 1136 MiB |     84 B | 1226 MiB |     90 B
-    -----------|----------|----------|----------|----------
+| Data Set | Storage @ start | Per File | Storage @ end | Per File |
+|----------|----------------:|---------:|--------------:|---------:|
+| perl     |          65 MiB |     35 B |        75 MiB |     41 B |
+| debian   |          16 MiB |     69 B |        18 MiB |     77 B |
+| wiki     |        1136 MiB |     84 B |      1226 MiB |     90 B |
 
 The three-fold spread between the `perl` and `wiki` data sets comes almost
 entirely from redundancy and names: the `perl` tree de-duplicates 1.93 million
@@ -1660,18 +1653,16 @@ is often dominated by the compression algorithm. Data that is only needed
 for one phase is released as soon as possible. Here's an example for the
 `wiki` dataset:
 
-    ------------------------------|------------
-     Phase                        |  Allocated
-    ------------------------------|------------
-     scanning                     |   2.58 GiB
-     freezing entries             |   2.53 GiB
-     finalizing inodes            |   2.72 GiB
-     compressing path components  |   2.28 GiB
-     freezing inodes              |   1.71 GiB
-     ordering                     |   2.18 GiB
-     segmenting                   |   1.57 GiB
-     building metadata            |   2.02 GiB
-    ------------------------------|------------
+| Phase                       | Allocated |
+|-----------------------------|----------:|
+| scanning                    |  2.58 GiB |
+| freezing entries            |  2.53 GiB |
+| finalizing inodes           |  2.72 GiB |
+| compressing path components |  2.28 GiB |
+| freezing inodes             |  1.71 GiB |
+| ordering                    |  2.18 GiB |
+| segmenting                  |  1.57 GiB |
+| building metadata           |  2.02 GiB |
 
 Three things are alive only temporarily and are worth knowing about:
 
@@ -1731,14 +1722,11 @@ are not carried through the rest of the build.
 Switching from `nilsimsa` to `similarity` can cost compression ratio, but
 how much exactly depends on the input.
 
-    ---------|----------|----------|----------|----------|--------|-------
-     Dataset |      nilsimsa       |     similarity      |  Peak  | Image
-             | End Scan |   Peak   | End Scan |   Peak   | Memory | Size
-    ---------|----------|----------|----------|----------|--------|-------
-     perl    |   77 MiB |  220 MiB |   73 MiB |  212 MiB |  -3.7% | +1.2%
-     debian  |   36 MiB |  165 MiB |   30 MiB |  154 MiB |  -6.7% | +0.6%
-     wiki    | 2471 MiB | 2788 MiB | 2137 MiB | 2454 MiB | -12.0% | +0.9%
-    ---------|----------|----------|----------|----------|--------|-------
+| Dataset | nilsimsa | similarity | Peak Memory | Image Size |
+|---------|---------:|-----------:|------------:|-----------:|
+| perl    |  220 MiB |    212 MiB |       -3.7% |      +1.2% |
+| debian  |  165 MiB |    154 MiB |       -6.7% |      +0.6% |
+| wiki    | 2788 MiB |   2454 MiB |      -12.0% |      +0.9% |
 
 So on `wiki`, `similarity` ordering cuts peak memory by 12% and costs less
 than 1% in image size. Segmentation savings drop quite a bit: on `wiki`,
@@ -1763,17 +1751,15 @@ data, so the dominant term is the block size times the lookback, i.e. the
 block size the more useful parameter to reason about rather than `-S` and `-B`
 individually.
 
-    ---------------|--------------|---------------|------------
-     Options       | Virtual Size | Lookup Tables | Block Data
-    ---------------|--------------|---------------|------------
-     -S24 -B1      |       16 MiB |       672 KiB |     16 MiB
-     -S22 -B4      |       16 MiB |       927 KiB |     16 MiB
-     -S26 -B1      |       64 MiB |       2.6 MiB |     64 MiB
-     -S24 -B4      |       64 MiB |       3.6 MiB |     64 MiB
-     -S30 -B1      |     1024 MiB |        42 MiB |   1024 MiB
-     -S26 -B16     |     1024 MiB |       106 MiB |   1024 MiB
-     -S24 -B64     |     1024 MiB |       298 MiB |   1024 MiB
-    ---------------|--------------|---------------|------------
+| Options   | Virtual Size | Lookup Tables | Block Data |
+|-----------|-------------:|--------------:|-----------:|
+| -S24 -B1  |       16 MiB |       672 KiB |     16 MiB |
+| -S22 -B4  |       16 MiB |       927 KiB |     16 MiB |
+| -S26 -B1  |       64 MiB |       2.6 MiB |     64 MiB |
+| -S24 -B4  |       64 MiB |       3.6 MiB |     64 MiB |
+| -S30 -B1  |     1024 MiB |        42 MiB |   1024 MiB |
+| -S26 -B16 |     1024 MiB |       106 MiB |   1024 MiB |
+| -S24 -B64 |     1024 MiB |       298 MiB |   1024 MiB |
 
 At a constant virtual block size, segmenter memory is roughly constant, and
 it is the block data that dominates. The lookup tables do grow as `-B`

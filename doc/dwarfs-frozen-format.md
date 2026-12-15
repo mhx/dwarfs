@@ -138,15 +138,13 @@ Signed integers are stored as the low `N` bits of their two's-complement
 representation, where `N` is the minimum width that preserves the value under
 sign extension. Examples are:
 
-```
-    value       width       stored bits, least significant first
-
-       0          0         no bits
-       1          2         10
-       2          3         010
-      -1          1         1
-      -2          2         01
-```
+| value | width | stored bits, least significant first |
+|------:|------:|--------------------------------------|
+|     0 |     0 | no bits                              |
+|     1 |     2 | `10`                                 |
+|     2 |     3 | `010`                                |
+|    -1 |     1 | `1`                                  |
+|    -2 |     2 | `01`                                 |
 
 The textual bit strings above are written in memory traversal order. In normal
 most-significant-bit-first binary notation the stored representation of `1`
