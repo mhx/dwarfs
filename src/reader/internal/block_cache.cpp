@@ -32,6 +32,9 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include <iterator>
+#include <list>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -61,9 +64,174 @@
 #include <dwarfs/reader/internal/cached_block.h>
 #include <dwarfs/reader/internal/periodic_executor.h>
 
+namespace dwarfs::reader {
+
+struct block_cache_pool::impl {
+  using block_ptr = std::shared_ptr<internal::cached_block>;
+  struct entry {
+    internal::pool_member* owner;
+    size_t number;
+    block_ptr block;
+  };
+
+  explicit impl(size_t capacity)
+      : max_bytes{capacity} {}
+
+  size_t const max_bytes;
+  size_t bytes{0};
+  std::mutex mx;
+  std::list<entry> lru;
+};
+
+block_cache_pool::block_cache_pool(size_t max_bytes)
+    : impl_{std::make_shared<impl>(max_bytes)} {}
+
+size_t block_cache_pool::max_bytes() const { return impl_->max_bytes; }
+
+} // namespace dwarfs::reader
+
 namespace dwarfs::reader::internal {
 
 using namespace dwarfs::internal;
+
+// One namespace per reader. The pool mutex protects both the LRU and all
+// member indices. Callers may hold their own reader lock, but eviction never
+// takes another reader lock or calls into another reader.
+class pool_member {
+  using block_ptr = std::shared_ptr<cached_block>;
+  using iterator = std::list<block_cache_pool::impl::entry>::iterator;
+
+ public:
+  explicit pool_member(block_cache_pool const& pool)
+      : pool_{pool.impl_} {}
+
+  pool_member(pool_member const&) = delete;
+  pool_member& operator=(pool_member const&) = delete;
+
+  ~pool_member() { clear(); }
+
+  void clear() {
+    {
+      std::lock_guard lock(pool_->mx);
+      for (auto const& [no, pos] : index_) {
+        pool_->bytes -= pos->block->uncompressed_size();
+        retired_.splice(retired_.end(), pool_->lru, pos);
+      }
+      index_.clear();
+    }
+    retired_.clear();
+  }
+
+  block_ptr find(size_t no, bool promote) {
+    std::lock_guard lock(pool_->mx);
+    if (auto it = index_.find(no); it != index_.end()) {
+      if (promote) {
+        pool_->lru.splice(pool_->lru.begin(), pool_->lru, it->second);
+      }
+      return it->second->block;
+    }
+    if (auto it = evicted_.find(no); it != evicted_.end()) {
+      auto block = it->second.lock();
+      evicted_.erase(it);
+      if (block) {
+        insert(no, block);
+        ++reinserted_;
+        return block;
+      }
+    }
+    return {};
+  }
+
+  void set(size_t no, block_ptr block) {
+    std::lock_guard lock(pool_->mx);
+    evicted_.erase(no);
+    if (auto it = index_.find(no); it != index_.end()) {
+      // A worker extended a partially decompressed resident block.
+      assert(it->second->block == block);
+      pool_->lru.splice(pool_->lru.begin(), pool_->lru, it->second);
+    } else {
+      insert(no, std::move(block));
+    }
+  }
+
+  // Never run the residency check (mincore) under the pool lock.
+  std::vector<std::pair<size_t, block_ptr>> snapshot() const {
+    std::lock_guard lock(pool_->mx);
+    std::vector<std::pair<size_t, block_ptr>> blocks;
+    blocks.reserve(index_.size());
+    for (auto const& [no, pos] : index_) {
+      blocks.emplace_back(no, pos->block);
+    }
+    return blocks;
+  }
+
+  bool erase(size_t no) {
+    std::lock_guard lock(pool_->mx);
+    if (auto it = index_.find(no); it != index_.end()) {
+      remove(it->second);
+      return true;
+    }
+    return false;
+  }
+
+  size_t evictions() const { return evictions_; }
+  size_t reinserted() const { return reinserted_; }
+
+ private:
+  void remember(size_t no, block_ptr const& block) {
+    // Avoid rescanning all outstanding ranges on every eviction.
+    if (evicted_.size() >= next_sweep_) {
+      erase_if(evicted_, [](auto const& p) { return p.second.expired(); });
+      next_sweep_ = 2 * evicted_.size() + 16;
+    }
+    evicted_.emplace(no, block);
+  }
+
+  void remove(iterator pos) {
+    if (pos->block.use_count() > 1) {
+      // Outstanding block_ranges can still supply the block on a later hit.
+      remember(pos->number, pos->block);
+    }
+    index_.erase(pos->number);
+    pool_->bytes -= pos->block->uncompressed_size();
+    // Drop our reference before the owner can close and destroy its logger.
+    pool_->lru.erase(pos);
+  }
+
+  void insert(size_t no, block_ptr block) {
+    auto const size = block->uncompressed_size();
+    if (size > pool_->max_bytes) {
+      // Serve the request without displacing smaller blocks.
+      remember(no, block);
+      return;
+    }
+    while (pool_->bytes > pool_->max_bytes - size) {
+      auto pos = std::prev(pool_->lru.end());
+      auto& victim = *pos->owner;
+      victim.remove(pos);
+      ++victim.evictions_;
+    }
+    pool_->lru.emplace_front(this, no, std::move(block));
+    try {
+      index_.emplace(no, pool_->lru.begin());
+    } catch (...) {
+      pool_->lru.pop_front();
+      throw;
+    }
+    pool_->bytes += size;
+  }
+
+  std::shared_ptr<block_cache_pool::impl> const pool_;
+  // Construct the list up front: some implementations allocate a sentinel.
+  // This lets us release blocks outside the pool lock without allocating at
+  // shutdown.
+  std::list<block_cache_pool::impl::entry> retired_;
+  phmap::flat_hash_map<size_t, iterator> index_;
+  phmap::flat_hash_map<size_t, std::weak_ptr<cached_block>> evicted_;
+  size_t next_sweep_{16};
+  size_t evictions_{0};
+  size_t reinserted_{0};
+};
 
 namespace {
 
@@ -269,6 +437,10 @@ class block_cache_ final : public block_cache::impl {
             options.sequential_access_detector_threshold)}
       , os_{os}
       , options_(options) {
+    if (options.pool) {
+      member_ = std::make_unique<pool_member>(*options.pool);
+      return;
+    }
     cache_.set_prune_hook(
         [this](size_t block_no, std::shared_ptr<cached_block>&& block) {
           on_block_removed("evicted", block_no, std::move(block));
@@ -291,6 +463,12 @@ class block_cache_ final : public block_cache::impl {
 
     if (!blocks_created_.load()) {
       return;
+    }
+
+    if (member_) {
+      member_->clear();
+      blocks_evicted_ = member_->evictions();
+      blocks_reinserted_ = member_->reinserted();
     }
 
     LOG_DEBUG << "cached blocks:";
@@ -358,6 +536,10 @@ class block_cache_ final : public block_cache::impl {
   void set_block_size(size_t size) override {
     DWARFS_CHECK(size > 0, "block size is zero");
 
+    if (member_) {
+      return;
+    }
+
     auto max_blocks = std::max<size_t>(options_.max_bytes / size, 1);
 
     if (!block_.empty() && max_blocks > block_.size()) {
@@ -396,6 +578,11 @@ class block_cache_ final : public block_cache::impl {
         auto const now = tidy_clock_now();
         for (auto const& entry : cache_) {
           entry.second->touch(now);
+        }
+        if (member_) {
+          for (auto const& [no, block] : member_->snapshot()) {
+            block->touch(now);
+          }
         }
       }
 
@@ -524,19 +711,12 @@ class block_cache_ final : public block_cache::impl {
       return;
     }
 
-    // If this block was previously evicted, but isn't yet expired,
-    // we can just reinsert it into the cache.
-    try_reinsert_evicted_block(block_no);
-
     // See if it's cached (fully or partially decompressed)
-    auto ic = cache_.find(block_no);
-
-    if (ic != cache_.end()) {
+    if (auto block = find_block(block_no)) {
       // Nice, at least the block is already there.
 
       LOG_TRACE << "block " << block_no << " found in cache";
 
-      auto block = ic->second;
       touch_if_expiry_time(*block);
 
       if (range_end <= block->range_end()) {
@@ -558,7 +738,9 @@ class block_cache_ final : public block_cache::impl {
 
     LOG_TRACE << "block " << block_no << " not found";
 
-    cleanup_evicted_blocks();
+    if (!member_) {
+      cleanup_evicted_blocks();
+    }
 
     start_request_set(lock, block_no, {}, offset, range_end,
                       std::move(promise));
@@ -569,10 +751,7 @@ class block_cache_ final : public block_cache::impl {
       if (auto next = seq_access_detector_->prefetch()) {
         std::unique_lock lock(mx_);
 
-        try_reinsert_evicted_block(*next);
-
-        if (cache_.find(*next, false) == cache_.end() &&
-            active_.find(*next) == active_.end()) {
+        if (active_.find(*next) == active_.end() && !find_block(*next, false)) {
           sequential_prefetches_.fetch_add(1, std::memory_order_relaxed);
           LOG_TRACE << "prefetching block " << *next;
           start_request_set(lock, *next, {}, 0,
@@ -625,7 +804,11 @@ class block_cache_ final : public block_cache::impl {
     }
   }
 
-  void try_reinsert_evicted_block(size_t block_no) const {
+  std::shared_ptr<cached_block>
+  find_block(size_t block_no, bool promote = true) const {
+    if (member_) {
+      return member_->find(block_no, promote);
+    }
     if (auto it = evicted_blocks_.find(block_no); it != evicted_blocks_.end()) {
       if (auto block = it->second.lock()) {
         LOG_TRACE << "re-inserting previously evicted block " << block_no
@@ -637,6 +820,8 @@ class block_cache_ final : public block_cache::impl {
         blocks_reinserted_.fetch_add(1, std::memory_order_relaxed);
       }
     }
+    auto it = cache_.find(block_no, promote);
+    return it == cache_.end() ? nullptr : it->second;
   }
 
   static std::unique_ptr<sequential_access_detector>
@@ -791,8 +976,12 @@ class block_cache_ final : public block_cache::impl {
 
         LOG_DEBUG << "inserting block " << block_no << " into cache";
 
-        cache_.set(block_no, std::move(block));
-        evicted_blocks_.erase(block_no);
+        if (member_) {
+          member_->set(block_no, std::move(block));
+        } else {
+          cache_.set(block_no, std::move(block));
+          evicted_blocks_.erase(block_no);
+        }
         active_.erase(block_no);
         return;
       }
@@ -846,6 +1035,14 @@ class block_cache_ final : public block_cache::impl {
 
   template <typename Pred>
   void remove_block_if(Pred const& predicate) {
+    if (member_) {
+      for (auto const& [no, block] : member_->snapshot()) {
+        if (!active_.contains(no) && predicate(*block) && member_->erase(no)) {
+          ++blocks_tidied_;
+        }
+      }
+      return;
+    }
     auto it = cache_.begin();
 
     while (it != cache_.end()) {
@@ -894,6 +1091,7 @@ class block_cache_ final : public block_cache::impl {
 
   mutable std::mutex mx_;
   mutable lru_type cache_;
+  std::unique_ptr<pool_member> member_;
   mutable fast_map_type<size_t, std::weak_ptr<cached_block>> evicted_blocks_;
   mutable fast_map_type<size_t, std::shared_ptr<block_request_set>> active_;
   std::mutex mx_tidy_config_;

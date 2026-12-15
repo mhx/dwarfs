@@ -228,3 +228,8 @@ constexpr std::array const cache_options{
 
 INSTANTIATE_TEST_SUITE_P(block_cache, options_test,
                          ::testing::ValuesIn(cache_options));
+
+INSTANTIATE_TEST_SUITE_P(shared_block_cache, options_test,
+                         ::testing::Values(block_cache_options{
+                             .num_workers = 4,
+                             .pool = reader::block_cache_pool{256 * 1024}}));

@@ -40,8 +40,11 @@ std::ostream& operator<<(std::ostream& os, block_cache_options const& opts) {
                         : "worker";
   os << fmt::format("max_bytes={}, num_workers={}, decompress_ratio={}, "
                     "disable_block_integrity_check={}, block_init_mode={}",
-                    opts.max_bytes, opts.num_workers, opts.decompress_ratio,
+                    opts.capacity(), opts.num_workers, opts.decompress_ratio,
                     opts.disable_block_integrity_check, mode);
+  if (opts.pool) {
+    os << ", shared";
+  }
   return os;
 }
 
