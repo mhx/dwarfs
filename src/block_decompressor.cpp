@@ -48,6 +48,9 @@ constexpr container::sorted_array_map decompressors{
 #ifdef DWARFS_HAVE_LIBZSTD
     std::pair{compression_type::ZSTD,
               &detail::decompressor_factory_for<compression_type::ZSTD>},
+    std::pair{
+        compression_type::CD_ECC_CODER,
+        &detail::decompressor_factory_for<compression_type::CD_ECC_CODER>},
 #endif
 #ifdef DWARFS_HAVE_LIBLZ4
     std::pair{compression_type::LZ4,

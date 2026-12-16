@@ -270,6 +270,7 @@ class categorizer_registry {
 namespace detail {
 
 void binary_categorizer_factory_registrar(categorizer_registry&);
+void cdimage_categorizer_factory_registrar(categorizer_registry&);
 void fits_categorizer_factory_registrar(categorizer_registry&);
 void hotness_categorizer_factory_registrar(categorizer_registry&);
 void incompressible_categorizer_factory_registrar(categorizer_registry&);

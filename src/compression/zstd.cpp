@@ -51,6 +51,7 @@
 #include <dwarfs/option_map.h>
 
 #include "base.h"
+#include "zstd_workspace.h"
 
 #if ZSTD_VERSION_MAJOR > 1 ||                                                  \
     (ZSTD_VERSION_MAJOR == 1 && ZSTD_VERSION_MINOR >= 4)
@@ -314,6 +315,9 @@ class zstd_block_compressor final : public block_compressor::impl {
   {
   }
 
+  explicit zstd_block_compressor(int level)
+      : level_{level} {}
+
   zstd_block_compressor(zstd_block_compressor const& rhs) = default;
 
   std::unique_ptr<block_compressor::impl> clone() const override {
@@ -337,16 +341,17 @@ class zstd_block_compressor final : public block_compressor::impl {
   }
 
   size_t estimate_memory_usage(size_t data_size) const override {
+    return estimate_workspace(data_size) + data_size;
+  }
+
+  size_t estimate_workspace(size_t data_size) const {
 #ifdef DWARFS_ZSTD_SUPPORTS_ESTIMATE_SIZE_BY_CCTX_PARAMS
     auto cp = zstd_cctx_params_create();
     set_compression_parameters(cp.get(), data_size);
-    auto const size =
-        zstd_checked("estimate memory usage",
-                     ZSTD_estimateCCtxSize_usingCCtxParams, cp.get());
-    return size + data_size;
+    return zstd_checked("estimate memory usage",
+                        ZSTD_estimateCCtxSize_usingCCtxParams, cp.get());
 #else
-    return estimate_zstd_memory_usage(level_, enable_ldm_, data_size) +
-           data_size;
+    return estimate_zstd_memory_usage(level_, enable_ldm_, data_size);
 #endif
   }
 
@@ -412,10 +417,10 @@ class zstd_block_compressor final : public block_compressor::impl {
   }
 
   int const level_;
-  bool const enable_ldm_;
+  bool const enable_ldm_{};
 
 #ifdef DWARFS_ZSTD_SUPPORTS_ESTIMATE_SIZE_BY_CCTX_PARAMS
-  extra_params_type const extra_params_;
+  extra_params_type const extra_params_{};
 #endif
 };
 
@@ -532,6 +537,10 @@ class zstd_decompressor_factory final
 };
 
 } // namespace
+
+size_t estimate_zstd_workspace(int level, size_t data_size) {
+  return zstd_block_compressor{level}.estimate_workspace(data_size);
+}
 
 REGISTER_COMPRESSOR_FACTORY(zstd_compressor_factory)
 REGISTER_DECOMPRESSOR_FACTORY(zstd_decompressor_factory)

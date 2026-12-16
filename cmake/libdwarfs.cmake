@@ -100,6 +100,7 @@ add_library(
 
   src/compression/base.cpp
   src/compression/null.cpp
+  src/compression/cdimage_ecc.cpp
   src/compression/zstd.cpp
   $<$<BOOL:${LIBLZMA_FOUND}>:src/compression/lzma.cpp>
   $<$<BOOL:${LIBLZ4_FOUND}>:src/compression/lz4.cpp>
@@ -229,6 +230,11 @@ add_library(
   src/writer/internal/unique_inode_id.cpp
 
   src/writer/categorizer/binary_categorizer.cpp
+  src/writer/categorizer/cdimage_categorizer.cpp
+  src/writer/categorizer/cdimage/cue_sheet.cpp
+  src/writer/categorizer/cdimage/cue_index.cpp
+  src/writer/categorizer/cdimage/disc_sniffer.cpp
+  src/writer/categorizer/cdimage/track_layout.cpp
   src/writer/categorizer/fits_categorizer.cpp
   src/writer/categorizer/hotness_categorizer.cpp
   src/writer/categorizer/incompressible_categorizer.cpp

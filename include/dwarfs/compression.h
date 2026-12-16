@@ -41,7 +41,8 @@
   DWARFS_COMPRESSION_TYPE(BROTLI, 5) SEPARATOR                           \
   DWARFS_COMPRESSION_TYPE(FLAC,   6) SEPARATOR                           \
   DWARFS_COMPRESSION_TYPE(RICEPP, 7) SEPARATOR                           \
-  DWARFS_COMPRESSION_TYPE(ZXC,    8)
+  DWARFS_COMPRESSION_TYPE(ZXC,    8) SEPARATOR                           \
+  DWARFS_COMPRESSION_TYPE(CD_ECC_CODER, 9)
 // clang-format on
 
 namespace dwarfs {

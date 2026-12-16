@@ -47,6 +47,7 @@ int main(int argc, char** argv) {
   std::shared_ptr<file_access const> fa = create_file_access_generic();
 
   catmgr->add(catreg.create(lgr, "pcmaudio", fa));
+  catmgr->add(catreg.create(lgr, "cdimage", fa));
 
   auto const& ops = internal::get_native_memory_mapping_ops();
 
