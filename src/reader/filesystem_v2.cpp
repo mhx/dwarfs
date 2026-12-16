@@ -434,7 +434,7 @@ class filesystem_ final {
   std::optional<superblock_editor> get_superblock_editor() const;
 
   size_t get_max_cache_blocks() const {
-    return options_.block_cache.max_bytes / meta_.block_size();
+    return options_.block_cache.capacity() / meta_.block_size();
   }
 
   std::shared_ptr<filesystem_info const>

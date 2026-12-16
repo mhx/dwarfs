@@ -30,8 +30,36 @@
 
 #include <cstddef>
 #include <iosfwd>
+#include <memory>
+#include <optional>
 
 namespace dwarfs::reader {
+
+namespace internal {
+class pool_member;
+}
+
+/**
+ * Copies of this handle share one byte budget across independent filesystems.
+ * Only eviction is shared: block numbers and outstanding reads are local to
+ * each filesystem. A reader that is idle need not retain any blocks.
+ *
+ * The limit covers uncompressed block capacity, not outstanding requests,
+ * references held by callers, or decompressor state.
+ */
+class block_cache_pool {
+ public:
+  explicit block_cache_pool(size_t max_bytes);
+  block_cache_pool(block_cache_pool const&) = default;
+  block_cache_pool& operator=(block_cache_pool const&) = default;
+
+  size_t max_bytes() const;
+
+ private:
+  friend class internal::pool_member;
+  struct impl;
+  std::shared_ptr<impl> impl_;
+};
 
 enum class block_cache_allocation_mode {
   MALLOC,
@@ -59,6 +87,11 @@ struct block_cache_options {
   block_cache_allocation_mode allocation_mode{
       block_cache_allocation_mode::MALLOC};
   block_cache_init_mode block_init_mode{block_cache_init_mode::CALLER};
+
+  // When supplied, this replaces the private cache and its max_bytes limit.
+  std::optional<block_cache_pool> pool{};
+
+  size_t capacity() const { return pool ? pool->max_bytes() : max_bytes; }
 };
 
 std::ostream& operator<<(std::ostream& os, block_cache_options const& opts);

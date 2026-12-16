@@ -64,8 +64,8 @@ using namespace dwarfs;
 
 namespace {
 
-std::string
-make_uncompressed_test_image(uint32_t num_blocks, size_t block_size) {
+std::string make_uncompressed_test_image(uint32_t num_blocks, size_t block_size,
+                                         char first = 'a') {
   std::string image;
 
   for (uint32_t i = 0; i < num_blocks; ++i) {
@@ -77,7 +77,7 @@ make_uncompressed_test_image(uint32_t num_blocks, size_t block_size) {
     hdr.type = static_cast<uint16_t>(section_type::BLOCK);
     hdr.compression = static_cast<uint16_t>(compression_type::NONE);
     hdr.length = block_size;
-    std::string const payload(block_size, static_cast<char>('a' + i));
+    std::string const payload(block_size, static_cast<char>(first + i));
 
     checksum xxh(checksum::xxh3_64);
     xxh.update(&hdr.number, sizeof(hdr) - offsetof(section_header_v2, number));
@@ -425,6 +425,160 @@ TEST_P(initialization_mode_test, read_joins_failing_prefetch) {
 INSTANTIATE_TEST_SUITE_P(block_cache, initialization_mode_test,
                          ::testing::Values(block_cache_init_mode::CALLER,
                                            block_cache_init_mode::WORKER));
+
+namespace {
+
+class pool_image {
+ public:
+  pool_image(reader::block_cache_pool const& pool, size_t size, char first)
+      : size_{size}
+      , mm_{test::make_mock_file_view(
+            make_uncompressed_test_image(5, size, first),
+            {.support_raw_bytes = false})}
+      , cache{lgr_,
+              os_,
+              mm_,
+              {.max_bytes = size,
+               .num_workers = 1,
+               .allocation_mode = reader::block_cache_allocation_mode::MMAP,
+               .pool = pool},
+              nullptr,
+              [this] { return now; }} {
+    for (size_t i = 0; i < 5; ++i) {
+      cache.insert(internal::fs_section(
+          mm_, i * (sizeof(section_header_v2) + size), mm_.size(), 2));
+    }
+    cache.set_block_size(size);
+  }
+
+  reader::block_range read(size_t no) {
+    auto range = cache.get(no, 0, size_).get();
+    // A future can be ready before publication. Join the worker to make
+    // LRU order deterministic across images.
+    cache.set_num_workers(1);
+    return range;
+  }
+
+  size_t allocations() const { return os_.allocations.load(); }
+
+ private:
+  size_t size_;
+  file_view mm_;
+  test::test_logger lgr_;
+  counting_allocation_os_access os_;
+
+ public:
+  std::chrono::steady_clock::time_point now{};
+  reader::internal::block_cache cache;
+};
+
+} // namespace
+
+TEST(block_cache, pool_shares_capacity_not_block_numbers) {
+  reader::block_cache_pool pool{3 * 4096};
+  pool_image a(pool, 4096, 'a');
+  pool_image b(pool, 4096, 'A');
+  EXPECT_EQ(a.read(0).data()[0], 'a');
+  EXPECT_EQ(b.read(0).data()[0], 'A');
+  a.read(1);
+  a.read(0); // B0 is now the least recently used block.
+  a.read(2);
+  for (auto i : {0, 1, 2}) {
+    a.read(i);
+  }
+  EXPECT_EQ(a.allocations(), 3);
+  b.read(0);
+  EXPECT_EQ(b.allocations(), 2);
+}
+
+TEST(block_cache, pool_accounts_in_bytes_and_skips_oversized_blocks) {
+  reader::block_cache_pool pool{3 * 4096};
+  pool_image small(pool, 4096, 'a');
+  pool_image large(pool, 8192, 'A');
+  pool_image huge(pool, 16384, '0');
+  small.read(0);
+  small.read(1);
+  small.read(2);
+  large.read(0); // Evicts two blocks from small.
+  huge.read(0);
+  huge.read(0);
+  small.read(2);
+  large.read(0);
+  EXPECT_EQ(huge.allocations(), 2);
+  EXPECT_EQ(large.allocations(), 1);
+  EXPECT_EQ(small.allocations(), 3);
+  small.read(0);
+  small.read(1);
+  EXPECT_EQ(small.allocations(), 5);
+}
+
+TEST(block_cache, pool_reuses_outstanding_ranges_after_eviction) {
+  reader::block_cache_pool pool{4096};
+  pool_image a(pool, 4096, 'a');
+  pool_image b(pool, 4096, 'A');
+  auto pin = a.read(0);
+  b.read(0);
+  EXPECT_EQ(pin.data()[0], 'a');
+  EXPECT_EQ(a.read(0).data(), pin.data());
+  EXPECT_EQ(a.allocations(), 1);
+  b.read(0);
+  EXPECT_EQ(b.allocations(), 2);
+  pin = {};
+  a.read(0);
+  EXPECT_EQ(a.allocations(), 2);
+}
+
+TEST(block_cache, pool_charges_capacity_before_full_decompression) {
+  constexpr size_t size = 4 * BUFSIZ;
+  reader::block_cache_pool pool{size};
+  pool_image a(pool, size, 'a');
+  pool_image b(pool, size / 2, 'A');
+  b.read(0);
+  auto prefix = a.cache.get(0, 0, 1).get();
+  a.cache.set_num_workers(1);
+  b.read(0);
+  EXPECT_EQ(b.allocations(), 2);
+  EXPECT_EQ(a.read(0).data(), prefix.data()); // Reinsert, then extend.
+  EXPECT_EQ(a.allocations(), 1);
+}
+
+TEST(block_cache, pool_tidy_and_close_are_reader_local) {
+  using namespace std::chrono_literals;
+  reader::block_cache_pool pool{2 * 4096};
+  pool_image a(pool, 4096, 'a');
+  a.read(0);
+  {
+    pool_image b(pool, 4096, 'A');
+    b.read(0);
+    b.cache.set_tidy_config(
+        {.strategy = reader::cache_tidy_strategy::EXPIRY_TIME,
+         .expiry_time = 1s});
+    b.now += 2s;
+    b.cache.tidy_now();
+    b.read(0);
+    EXPECT_EQ(b.allocations(), 2);
+  }
+  a.read(1); // Closing b must free its slot without evicting A0.
+  a.read(0);
+  EXPECT_EQ(a.allocations(), 2);
+}
+
+TEST(block_cache, pool_concurrent_readers) {
+  reader::block_cache_pool pool{2 * 4096};
+  auto run = [pool](char first) {
+    for (size_t round = 0; round < 10; ++round) {
+      pool_image image(pool, 4096, first);
+      for (size_t i = 0; i < 50; ++i) {
+        auto data = image.cache.get(i % 5, 0, 4096).get();
+        ASSERT_EQ(data.size(), 4096);
+        ASSERT_EQ(data.data()[0], first + i % 5);
+      }
+    }
+  };
+  auto other = std::async(std::launch::async, run, 'A');
+  run('a');
+  other.get();
+}
 
 TEST(block_cache, time_based_tidying_tracks_cache_hits) {
   using namespace std::chrono_literals;
