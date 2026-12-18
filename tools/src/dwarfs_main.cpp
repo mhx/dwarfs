@@ -508,7 +508,12 @@ void op_init(void* data, struct fuse_conn_info* /*conn*/) {
 }
 #else
 template <typename LoggerPolicy>
-void* op_init(struct fuse_conn_info* /*conn*/, struct fuse_config* /*cfg*/) {
+void* op_init([[maybe_unused]] struct fuse_conn_info* conn,
+              struct fuse_config* /*cfg*/) {
+#ifdef _WIN32
+  // WinFsp can reuse the attributes supplied by FUSE_FILL_DIR_PLUS.
+  conn->want |= conn->capable & FUSE_CAP_READDIRPLUS;
+#endif
   // TODO: config?
   auto userdata = fuse_get_context()->private_data;
   op_init_common<LoggerPolicy>(userdata);
