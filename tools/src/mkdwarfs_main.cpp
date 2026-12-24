@@ -270,38 +270,46 @@ categorize_defaults_type const& categorize_defaults_level(unsigned level) {
 
   static categorize_defaults_type const defaults_fast{
       // clang-format off
-      {"--order",       {"pcmaudio/waveform::revpath", "fits/image::revpath"}},
-      {"--window-size", {"pcmaudio/waveform::0", "fits/image::0"}},
+      {"--order",       {"pcmaudio/waveform::revpath", "cdimage/redbook::revpath", "fits/image::revpath"}},
+      {"--window-size", {"pcmaudio/waveform::0", "fits/image::0", "cdimage/redbook::9", "cdimage/data::8"}},
+      {"--max-lookback-blocks", {"cdimage/redbook::18", "cdimage/data::4"}},
       {"--compression", {
 #ifdef DWARFS_HAVE_FLAC
                          "pcmaudio/waveform::flac:level=3",
+                         "cdimage/redbook::flac:level=5",
 #else
                          "pcmaudio/waveform::zstd:level=3",
+                         "cdimage/redbook::zstd:level=5",
 #endif
 #ifdef DWARFS_HAVE_RICEPP
                          "fits/image::ricepp",
 #else
                          "fits/image::zstd:level=3",
 #endif
+                         "cdimage/data::cd-ecc-coder:level=16",
                         }},
       // clang-format on
   };
 
   static categorize_defaults_type const defaults_medium{
       // clang-format off
-      {"--order",       {"pcmaudio/waveform::revpath", "fits/image::revpath"}},
-      {"--window-size", {"pcmaudio/waveform::20", "fits/image::0"}},
+      {"--order",       {"pcmaudio/waveform::revpath", "cdimage/redbook::revpath", "fits/image::revpath"}},
+      {"--window-size", {"pcmaudio/waveform::20", "fits/image::0", "cdimage/redbook::9", "cdimage/data::8"}},
+      {"--max-lookback-blocks", {"cdimage/redbook::9", "cdimage/data::2"}},
       {"--compression", {
 #ifdef DWARFS_HAVE_FLAC
                          "pcmaudio/waveform::flac:level=5",
+                         "cdimage/redbook::flac:level=8",
 #else
                          "pcmaudio/waveform::zstd:level=5",
+                         "cdimage/redbook::zstd:level=8",
 #endif
 #ifdef DWARFS_HAVE_RICEPP
                          "fits/image::ricepp",
 #else
                          "fits/image::zstd:level=5",
 #endif
+                         "cdimage/data::cd-ecc-coder:level=22",
                         }},
       // clang-format on
   };
@@ -309,18 +317,22 @@ categorize_defaults_type const& categorize_defaults_level(unsigned level) {
   static categorize_defaults_type const defaults_slow{
       // clang-format off
       {"--order",       {"fits/image::revpath"}},
-      {"--window-size", {"pcmaudio/waveform::16", "fits/image::0"}},
+      {"--window-size", {"pcmaudio/waveform::16", "fits/image::0", "cdimage/redbook::9", "cdimage/data::8"}},
+      {"--max-lookback-blocks", {"cdimage/redbook::3", "cdimage/data::1"}},
       {"--compression", {
 #ifdef DWARFS_HAVE_FLAC
                          "pcmaudio/waveform::flac:level=8",
+                         "cdimage/redbook::flac:level=8",
 #else
                          "pcmaudio/waveform::zstd:level=8",
+                         "cdimage/redbook::zstd:level=8",
 #endif
 #ifdef DWARFS_HAVE_RICEPP
                          "fits/image::ricepp",
 #else
                          "fits/image::zstd:level=8",
 #endif
+                         "cdimage/data::cd-ecc-coder:level=22",
                         }},
       // clang-format on
   };
@@ -573,7 +585,7 @@ int mkdwarfs_main(int argc, sys_char** argv, iolayer const& iol) {
   opts.add("categorize", categorizer_list,
            fmt::format("enable categorizers in the given order ({})",
                        fmt::join(catreg.categorizer_names(), ", ")))
-      .implicit_value("fits,pcmaudio,binary,incompressible");
+      .implicit_value("fits,pcmaudio,binary,cdimage,incompressible");
   opts.add_multi("order", order,
                  "inode fragments order (" +
                      dwarfs::writer::fragment_order_parser::choices() + ")")

@@ -2175,3 +2175,29 @@ TEST(mkdwarfs_test, recompress_refuses_to_overwrite_input) {
   EXPECT_THAT(t.err(),
               ::testing::HasSubstr("refusing to overwrite input file system"));
 }
+
+TEST(mkdwarfs_test, categorize_cdimage_data_track) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  t.os->add_local_files(std::filesystem::path(TEST_DATA_DIR) / "cdimage" /
+                        "mode1_good");
+
+  ASSERT_EQ(0, t.run({"-i", "/", "-o", "test.dwarfs", "--categorize=cdimage",
+                      "--order=path"}))
+      << t.err();
+
+  auto fs = t.fs_from_file("test.dwarfs");
+  auto dev = fs.find("/game.bin");
+  ASSERT_TRUE(dev);
+
+  auto info = fs.get_inode_info(dev->inode());
+  ASSERT_TRUE(info.count("chunks") > 0);
+
+  std::set<std::string> categories;
+  for (auto chunk : info["chunks"]) {
+    ASSERT_TRUE(chunk.count("category") > 0);
+    categories.insert(chunk["category"].get<std::string>());
+  }
+
+  EXPECT_EQ(std::set<std::string>{"cdimage/data"}, categories);
+}

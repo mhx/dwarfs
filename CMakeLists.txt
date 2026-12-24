@@ -766,6 +766,14 @@ if(WITH_TESTS)
 
       # categorizers
       test/binary_categorizer_test.cpp
+      test/cd_ecc_coder_test.cpp
+      test/cdimage_categorizer_test.cpp
+      test/cdimage_content_test.cpp
+      test/cdimage_ecc_samples_test.cpp
+      test/cdimage_metadata_test.cpp
+      test/cdimage_cue_index_test.cpp
+      test/cdimage_sniffer_test.cpp
+      test/cdimage_layout_test.cpp
       test/fits_categorizer_test.cpp
       test/incompressible_categorizer_test.cpp
       test/pcmaudio_categorizer_test.cpp
