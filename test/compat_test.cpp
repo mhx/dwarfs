@@ -1104,7 +1104,7 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
        {walk_mode::normal, walk_mode::data_order, walk_mode::custom}) {
     std::map<std::string, file_stat> entries;
     std::vector<int> inodes;
-    std::vector<int> first_blocks;
+    std::vector<uint32_t> first_blocks;
 
     auto cb = [&](auto e) {
       auto iv = e.inode();
@@ -1112,9 +1112,8 @@ void check_compat(test::test_logger& lgr [[maybe_unused]],
       inodes.push_back(stbuf.ino());
       EXPECT_TRUE(entries.emplace(e.unix_path(), stbuf).second);
       if (iv.is_regular_file()) {
-        auto i = fs.get_inode_info(iv);
-        if (!i["chunks"].empty()) {
-          first_blocks.push_back(i["chunks"][0]["block"].template get<int>());
+        if (auto const block = fs.get_first_data_block(fs.open(iv))) {
+          first_blocks.push_back(*block);
         }
       }
     };

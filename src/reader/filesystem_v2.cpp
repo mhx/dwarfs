@@ -277,6 +277,8 @@ class filesystem_ final {
   bool has_valid_section_index() const;
   void walk(std::function<void(dir_entry_view)> const& func) const;
   void walk_data_order(std::function<void(dir_entry_view)> const& func) const;
+  std::optional<uint32_t>
+  get_first_data_block(uint32_t inode, std::error_code& ec) const;
   dir_entry_view_iterable directory_entries() const;
   dir_entry_view_iterable
   entries_in_data_order(dir_entry_predicate const& predicate) const;
@@ -468,6 +470,7 @@ class filesystem_ final {
   PERFMON_CLS_TIMER_DECL(find_path)
   PERFMON_CLS_TIMER_DECL(find_inode)
   PERFMON_CLS_TIMER_DECL(find_inode_name)
+  PERFMON_CLS_TIMER_DECL(get_first_data_block)
   PERFMON_CLS_TIMER_DECL(getattr)
   PERFMON_CLS_TIMER_DECL(get_duplication_info)
   PERFMON_CLS_TIMER_DECL(get_device_ec)
@@ -561,6 +564,7 @@ filesystem_<LoggerPolicy>::filesystem_(
     PERFMON_CLS_TIMER_INIT(find_path)
     PERFMON_CLS_TIMER_INIT(find_inode)
     PERFMON_CLS_TIMER_INIT(find_inode_name)
+    PERFMON_CLS_TIMER_INIT(get_first_data_block)
     PERFMON_CLS_TIMER_INIT(getattr)
     PERFMON_CLS_TIMER_INIT(get_duplication_info)
     PERFMON_CLS_TIMER_INIT(get_device_ec)
@@ -1071,6 +1075,19 @@ void filesystem_<LoggerPolicy>::walk_data_order(
 }
 
 template <typename LoggerPolicy>
+std::optional<uint32_t>
+filesystem_<LoggerPolicy>::get_first_data_block(uint32_t inode,
+                                                std::error_code& ec) const {
+  PERFMON_CLS_SCOPED_SECTION(get_first_data_block)
+  auto const iv = std::in_range<int>(inode) ? meta_.find(inode) : std::nullopt;
+  if (!iv || !iv->is_regular_file()) {
+    ec = std::make_error_code(std::errc::invalid_argument);
+    return std::nullopt;
+  }
+  return meta_.get_chunks(inode, ec).first_data_block();
+}
+
+template <typename LoggerPolicy>
 dir_entry_view_iterable filesystem_<LoggerPolicy>::directory_entries() const {
   return meta_.directory_entries();
 }
@@ -1402,6 +1419,10 @@ class filesystem_full_
       std::function<void(dir_entry_view)> const& func) const override {
     fs().walk_data_order(func);
   }
+  std::optional<uint32_t>
+  get_first_data_block(uint32_t inode, std::error_code& ec) const override {
+    return fs().get_first_data_block(inode, ec);
+  }
   duplication_info
   get_duplication_info(inode_view iv, std::error_code& ec) const override {
     return fs().get_duplication_info(iv, ec);
@@ -1638,6 +1659,17 @@ bool filesystem_v2::has_valid_section_index() const {
 void filesystem_v2::walk_data_order(
     std::function<void(dir_entry_view)> const& func) const {
   full_().walk_data_order(func);
+}
+
+std::optional<uint32_t>
+filesystem_v2::get_first_data_block(uint32_t inode, std::error_code& ec) const {
+  return full_().get_first_data_block(inode, ec);
+}
+
+std::optional<uint32_t>
+filesystem_v2::get_first_data_block(uint32_t inode) const {
+  return call_ec_throw(
+      [&](std::error_code& ec) { return get_first_data_block(inode, ec); });
 }
 
 duplication_info

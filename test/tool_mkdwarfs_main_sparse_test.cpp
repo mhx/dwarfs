@@ -241,6 +241,41 @@ void verify_boundary_hole_files(reader::filesystem_v2 const& fs) {
 
 } // namespace
 
+TEST(mkdwarfs_test, first_data_block) {
+  auto t = mkdwarfs_tester::create_empty();
+  t.add_root_dir();
+  std::mt19937_64 rng{42};
+  t.os->add_file("/data", 4_KiB, true);
+  t.os->add_file("/empty", std::string{});
+  t.os->add_file("/hole", {{extent_kind::hole, 1_MiB}});
+  t.os->add_file("/sparse", {
+                                {extent_kind::hole, 1_MiB},
+                                {extent_kind::data, 4_KiB, &rng},
+                            });
+  ASSERT_EQ(0, t.run("-i / -o - -l0 -S10 --order=path")) << t.err();
+  auto fs = t.fs_from_stdout();
+
+  auto const inode = [&fs](auto path) {
+    return fs.open(fs.find(path).value().inode());
+  };
+  EXPECT_EQ(fs.get_first_data_block(inode("/data")), 0u);
+  EXPECT_EQ(fs.get_first_data_block(inode("/empty")), std::nullopt);
+  EXPECT_EQ(fs.get_first_data_block(inode("/hole")), std::nullopt);
+
+  auto const info = fs.get_inode_info(fs.find("/sparse").value().inode());
+  ASSERT_EQ(info["chunks"][0]["kind"], "hole");
+  ASSERT_EQ(info["chunks"][1]["kind"], "data");
+  EXPECT_EQ(fs.get_first_data_block(inode("/sparse")),
+            info["chunks"][1]["block"].get<uint32_t>());
+
+  std::error_code ec;
+  EXPECT_FALSE(fs.get_first_data_block(fs.root().inode().inode_num(), ec));
+  EXPECT_EQ(ec, std::errc::invalid_argument);
+  EXPECT_EQ(fs.get_first_data_block(inode("/empty"), ec), std::nullopt);
+  EXPECT_FALSE(ec);
+  EXPECT_THROW(fs.get_first_data_block(UINT32_MAX), std::system_error);
+}
+
 TEST(mkdwarfs_test, build_with_sparse_files_no_sparse) {
   std::string const image_file = "test.dwarfs";
   std::mt19937_64 rng{42};
