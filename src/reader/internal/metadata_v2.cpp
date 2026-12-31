@@ -2322,11 +2322,8 @@ dir_entry_view_iterable metadata_v2_data::entries_in_data_order(
 
             DWARFS_CHECKF(!ec, "get_chunk_range({}): {}", ino, ec.message());
 
-            for (auto const& chunk : cr) {
-              if (chunk.is_data()) {
-                key |= uint64_t{chunk.block()} << 32;
-                break;
-              }
+            if (auto const block = cr.first_data_block()) {
+              key |= uint64_t{*block} << 32;
             }
           }
         }

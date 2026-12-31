@@ -384,6 +384,15 @@ class chunk_range {
 
   bool empty() const { return end_ == begin_; }
 
+  std::optional<uint32_t> first_data_block() const {
+    for (auto const& chunk : *this) {
+      if (chunk.is_data()) {
+        return chunk.block();
+      }
+    }
+    return std::nullopt;
+  }
+
  private:
   chunk_range() = default;
 

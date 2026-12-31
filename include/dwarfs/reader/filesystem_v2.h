@@ -475,6 +475,12 @@ class filesystem_v2 final : public filesystem_v2_lite {
 
   bool has_valid_section_index() const;
   void walk_data_order(std::function<void(dir_entry_view)> const& func) const;
+  // Return the block number of the first data chunk in file order.
+  // Like entries_in_data_order(), skip leading holes. Empty and hole-only
+  // files have no data block. An invalid or non-regular inode is an error.
+  std::optional<uint32_t>
+  get_first_data_block(uint32_t inode, std::error_code& ec) const;
+  std::optional<uint32_t> get_first_data_block(uint32_t inode) const;
   duplication_info
   get_duplication_info(inode_view iv, std::error_code& ec) const;
   duplication_info get_duplication_info(inode_view iv) const;
@@ -534,6 +540,8 @@ class filesystem_v2 final : public filesystem_v2_lite {
     virtual filesystem_digests digests() const = 0;
     virtual std::string filesystem_label() const = 0;
     virtual std::optional<std::string> filesystem_uuid() const = 0;
+    virtual std::optional<uint32_t>
+    get_first_data_block(uint32_t inode, std::error_code& ec) const = 0;
   };
 
  private:
