@@ -1284,7 +1284,7 @@ TEST(mkdwarfs_test, rebuild_with_new_large_hole_marker_boundary_holes) {
 
 TEST(mkdwarfs_test, sparse_file_with_non_byte_granularity) {
 #ifndef DWARFS_HAVE_FLAC
-  SKIP_TEST() << "FLAC support is required for this test";
+  GTEST_SKIP() << "FLAC support is required for this test";
 #else
   std::string const image_file = "test.dwarfs";
   std::mt19937_64 rng{42};
