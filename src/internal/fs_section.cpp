@@ -28,13 +28,13 @@
 
 #include <atomic>
 #include <cstddef>
-#include <mutex>
 #include <utility>
 
 #include <fmt/format.h>
 
 #include <dwarfs/checksum.h>
 #include <dwarfs/error_fmt.h>
+#include <dwarfs/scope_exit.h>
 #include <dwarfs/util.h>
 
 #include <dwarfs/internal/fs_section.h>
@@ -369,7 +369,8 @@ class fs_section_v2_lazy final : public fs_section::impl {
  private:
   fs_section::impl const& section() const;
 
-  std::once_flag mutable sec_init_flag_;
+  enum class init_state { empty, loading, ready };
+  std::atomic<init_state> mutable state_{init_state::empty};
   std::unique_ptr<fs_section::impl const> mutable sec_;
   std::optional<file_view> mutable mm_;
   section_type const type_;
@@ -444,21 +445,39 @@ fs_section_v2_lazy::fs_section_v2_lazy(file_view const& mm,
 }
 
 fs_section::impl const& fs_section_v2_lazy::section() const {
-  std::call_once(sec_init_flag_, [this] {
-    auto sec = std::make_unique<fs_section_v2>(*mm_, offset_, image_end_);
-    if (sec->type() != type_) [[unlikely]] {
-      DWARFS_THROWF(runtime_error,
-                    "section type mismatch: expected {} from index, got {}",
-                    get_section_name(type_), get_section_name(sec->type()));
+  // Reading or validating the header can throw. With some pthread_once
+  // implementations (e.g. glibc BZ #18435), throwing out of std::call_once
+  // leaves all subsequent readers waiting forever.
+  for (;;) {
+    auto state = state_.load();
+    if (state == init_state::ready) {
+      return *sec_;
     }
-    if (sec->length() != this->length()) [[unlikely]] {
-      DWARFS_THROWF(runtime_error,
-                    "section length mismatch: expected {} from index, got {}",
-                    this->length(), sec->length());
+    if (state == init_state::loading) {
+      state_.wait(state);
+    } else if (state_.compare_exchange_strong(state, init_state::loading)) {
+      break;
     }
-    sec_ = std::move(sec);
-    mm_.reset();
-  });
+  }
+
+  scope_exit publish{[this] {
+    state_.store(sec_ ? init_state::ready : init_state::empty);
+    state_.notify_all();
+  }};
+
+  auto sec = std::make_unique<fs_section_v2>(*mm_, offset_, image_end_);
+  if (sec->type() != type_) [[unlikely]] {
+    DWARFS_THROWF(runtime_error,
+                  "section type mismatch: expected {} from index, got {}",
+                  get_section_name(type_), get_section_name(sec->type()));
+  }
+  if (sec->length() != this->length()) [[unlikely]] {
+    DWARFS_THROWF(runtime_error,
+                  "section length mismatch: expected {} from index, got {}",
+                  this->length(), sec->length());
+  }
+  sec_ = std::move(sec);
+  mm_.reset();
 
   return *sec_;
 }

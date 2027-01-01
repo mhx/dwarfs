@@ -590,6 +590,20 @@ TEST(block_cache, residency_check_uses_published_range) {
 }
 #endif
 
+TEST(fs_section, repeated_lazy_header_failure) {
+  auto const image = make_uncompressed_test_image(1, 16);
+  auto const mm = test::make_mock_file_view(image);
+  // The index claims this block is a metadata section.
+  internal::fs_section const section(mm, section_type::METADATA_V2, 0,
+                                     image.size(), mm.size(), 2);
+
+  for (int i = 0; i < 2; ++i) {
+    EXPECT_THAT([&] { static_cast<void>(section.compression()); },
+                ::testing::ThrowsMessage<dwarfs::runtime_error>(
+                    ::testing::HasSubstr("section type mismatch")));
+  }
+}
+
 TEST(block_cache, uncompressed_block_integrity) {
   constexpr size_t block_size{4096};
   constexpr size_t section_size = sizeof(section_header_v2) + block_size;
